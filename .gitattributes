@@ -1,0 +1,46 @@
+# 换行与文本/二进制判定
+#
+# 本项目是 Windows-only 的 UWP 工程（VS/MSBuild + PowerShell 脚本），
+# 工作区与仓库内统一用 CRLF，避免 VS 保存时整文件换行抖动。
+* text=auto eol=crlf
+
+# —— 文本（显式声明，便于 diff 正常高亮）——
+*.cs       text
+*.xaml     text
+*.csproj   text
+*.sln      text
+*.manifest text
+*.appxmanifest text
+*.ps1      text
+*.cmd      text
+*.bat      text
+*.js       text
+*.json     text
+*.md       text
+*.xml      text
+*.txt      text
+*.go       text
+*.mod      text
+.gitignore text
+.gitattributes text
+
+# —— 二进制（禁止换行转换，diff 只显示“二进制文件不同”）——
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.ico  binary
+*.ttf  binary
+*.otf  binary
+*.mp4  binary
+*.mp3  binary
+*.exe  binary
+*.dll  binary
+*.pdb  binary
+*.pfx  binary
+*.cer  binary
+*.appx binary
+*.msix binary
+*.appxbundle binary
+*.appxsym binary

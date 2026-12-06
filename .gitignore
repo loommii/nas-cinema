@@ -1,0 +1,61 @@
+# ============ 构建产物 / 缓存（不入库）============
+bin/
+obj/
+AppPackages/
+AppPackagesStore/
+dist/
+BundleArtifacts/
+.vs/
+*.user
+*.suo
+*.appxrecipe
+*.appxsym
+*.appxbundle
+*.msix
+*.appx
+*.msixupload
+*.appxupload
+project.lock.json
+project.fragment.lock.json
+
+# ============ 签名证书（私钥绝不入库）============
+*.pfx
+*.cer
+certs/
+
+# ============ 运行时日志 / 设备凭据（不入库）============
+*.log
+dev-session.txt
+xbox-csrf.txt
+xbox-cookie.txt
+
+# ============ 本地临时素材（APK / 反编译产物 / 截图，不入库）============
+tmp/
+
+# ============ 图标切图的中间产物与原图备份（本地保留，不入库）============
+logo-work/
+
+# ============ 工具产物 ============
+tools/headerserver/*.exe
+
+# ============ 编辑器 / 系统 ============
+.idea/
+.DS_Store
+Thumbs.db
+
+# ============ 商店身份（每个开发者不同，不入库）============
+scripts/store-identity.json
+
+# ============ Authx 签名口令（官方内置常量，逆向所得，不入库）============
+# 仓库只保留 FnTvXbox/Assets/authx.example.json 模板；build-player.ps1 缺文件直接报错。
+FnTvXbox/Assets/authx.json
+
+# ============ 播放器自测产物（源码与脚本入库，PNG/exe/obj 不入库）============
+FnTvXbox/selfcheck/integrate/out/
+FnTvXbox/selfcheck/render/out/
+
+# ============ 多智能体协作的本地状态（任务板/邮箱，不入库）============
+.agent-teams/
+
+# pfx 口令（不入库，见 AGENTS.md 规则 8d）
+certs/pfx.txt

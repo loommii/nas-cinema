@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerAudio.cpp（GPL-2.0-or-later）。
+//
+// 补丁（相对 Kodi，逐条）：
+//   1. CDVDFactoryCodec::CreateAudioCodec → m_codecFactory 注入（见 PlayerFactory.h）。
+//   2. 直通整段删除：allowpassthrough / CAEStreamInfo::GetPassthroughStreamType /
+//      SwitchCodecIfNeeded / GetPassthroughStreamType / NeedPassthrough（B 方案不出直通）。
+//   3. downmix 矩阵与 centerMixLevel 计算删除（无混音路径，声道直出）。
+//   4. GetMaxPassthroughOffSyncDuration 使用常量 50 ms（Kodi 的 advancedsettings 默认值）。
+//   5. CAEUtil::GetStdChannelsString → 本地 ChannelsToString（只用于播放信息）。
+//   6. CLog::Log 的 {} 占位符改用 LogF。
+
+#include "kodi/player/VideoPlayerAudio.h"
+
+#include "kodi/audio/AudioFormatCheck.h"
+#include "kodi/platform/KodiLog.h"
+#include "kodi/platform/MathUtils.h"
+#include "kodi/platform/ServiceBroker.h"
+#include "kodi/platform/StringUtils.h"
+#include "kodi/platform/TimeUtils.h"
+#include "kodi/player/ProcessInfo.h"
+
+#include <cmath>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+
+// windows.h 的 min/max 宏会打断 std::min/std::max（契约与 sink 头都会间接包含它）
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
+
+using namespace std::chrono_literals;
+
+namespace
+{
+// CAEUtil::GetStdChannelsString 的最小替身（只用于播放信息的 "2.0"/"5.1" 这类字符串）
+std::string ChannelsToString(const CAEChannelInfo& layout)
+{
+  return std::to_string(layout.Count()) + " ch";
+}
+
+// Kodi 的 SYNC 类型（VideoPlayerAudio.cpp:598-609 的 synctypes 数组按同序）
+constexpr int SYNC_DISCON = 0;
+constexpr int SYNC_RESAMPLE = 1;
+} // namespace
+
+class CDVDMsgAudioCodecChange : public CDVDMsg
+{
+public:
+  CDVDMsgAudioCodecChange(const CDVDStreamInfo& hints, std::unique_ptr<IAudioCodec> codec)
+    : CDVDMsg(GENERAL_STREAMCHANGE), m_codec(std::move(codec)), m_hints(hints)
+  {
+  }
+  ~CDVDMsgAudioCodecChange() override = default;
+
+  std::unique_ptr<IAudioCodec> m_codec;
+  CDVDStreamInfo m_hints;
+};
+
+CVideoPlayerAudio::CVideoPlayerAudio(IClock* pClock,
+                                     CDVDMessageQueue& parent,
+                                     CProcessInfo& processInfo,
+                                     AudioCodecFactory codecFactory)
+  : CThread("VideoPlayerAudio"),
+    IDVDStreamPlayerAudio(processInfo),
+    m_pClock(pClock),
+    m_messageQueue("audio"),
+    m_messageParent(parent),
+    m_codecFactory(std::move(codecFactory)),
+    m_engine(std::make_unique<CActiveAE>())
+{
+  m_audioClock = 0;
+  m_speed = DVD_PLAYSPEED_NORMAL;
+  m_stalled = true;
+  m_paused = false;
+  m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+  m_synctype = SYNC_DISCON;
+  m_prevsynctype = -1;
+  m_prevskipped = false;
+  m_maxspeedadjust = 0.0;
+
+  // 18 MB：18 Mbit/s（TrueHD 峰值）跑 8 秒
+  m_messageQueue.SetMaxDataSize(18 * 1024 * 1024);
+
+  m_engine->Initialize();
+  // 与 Kodi 一致：AE 负责造流（IAE::MakeStream），并把 IClock 交给它读
+  m_audioSink.reset(static_cast<CAudioSinkAE*>(m_engine->MakeSink(m_pClock)));
+}
+
+CVideoPlayerAudio::~CVideoPlayerAudio()
+{
+  StopThread();
+}
+
+bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+{
+  CLog::LogF(LOGINFO, "Finding audio codec for: {}", static_cast<int>(hints.codec));
+
+  if (!m_codecFactory)
+  {
+    CLog::LogF(LOGERROR, "CVideoPlayerAudio::OpenStream - no audio codec factory injected");
+    return false;
+  }
+
+  std::unique_ptr<IAudioCodec> codec = m_codecFactory(hints, m_processInfo);
+  if (!codec)
+  {
+    CLog::LogF(LOGERROR, "Unsupported audio codec");
+    return false;
+  }
+
+  if (m_messageQueue.IsInited())
+    m_messageQueue.Put(std::make_shared<CDVDMsgAudioCodecChange>(hints, std::move(codec)), 0);
+  else
+  {
+    OpenStream(hints, std::move(codec));
+    m_messageQueue.Init();
+    CLog::LogF(LOGINFO, "Creating audio thread");
+    Create();
+  }
+  return true;
+}
+
+void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<IAudioCodec> codec)
+{
+  m_pAudioCodec = std::move(codec);
+
+  m_processInfo.ResetAudioCodecInfo();
+
+  // 保存流提示
+  m_streaminfo.Assign(hints, true);
+
+  // 用解码器报的格式补全 hint（有些容器不给采样率/声道数）
+  const AEAudioFormat codecFormat = m_pAudioCodec->GetFormat();
+  const int channelsFromCodec = static_cast<int>(codecFormat.m_channelLayout.Count());
+  const int samplerateFromCodec = static_cast<int>(codecFormat.m_sampleRate);
+
+  if (channelsFromCodec > 0)
+    m_streaminfo.channels = channelsFromCodec;
+  if (samplerateFromCodec > 0)
+    m_streaminfo.samplerate = samplerateFromCodec;
+
+  m_audioClock = 0;
+  m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
+
+  m_prevsynctype = -1;
+  m_synctype = SYNC_DISCON;
+
+  // Kodi VideoPlayerAudio.cpp:135-138：用显示时钟或实时流时走重采样纠偏
+  bool useDisplayAsClock = false;
+  if (auto* sc = CServiceBroker::GetSettingsComponent())
+    useDisplayAsClock =
+        sc->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+
+  if (useDisplayAsClock || m_processInfo.IsRealtimeStream())
+    m_synctype = SYNC_RESAMPLE;
+  m_baseSynctype = m_synctype;
+
+  if (m_synctype == SYNC_DISCON)
+    CLog::LogF(LOGINFO, "Allowing max Out-Of-Sync Value of {} ms", m_disconAdjustTimeMs);
+
+  m_prevskipped = false;
+  m_maxspeedadjust = 5.0;
+
+  m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+  m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+}
+
+void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
+{
+  const bool bWait = bWaitForBuffers && m_speed > 0 && !m_engine->IsSuspended();
+
+  if (bWait)
+    m_messageQueue.WaitUntilEmpty();
+
+  m_messageQueue.Abort();
+  // 音频线程可能正卡在 CDVDAudio::AddPackets 的重试循环里（每 1 ms 一轮、最长等 ~1 s 超时）：
+  // 先把它打断，StopThread 才能立刻收尾（t30 的另一半）。
+  m_audioSink->AbortAddPackets();
+
+  CLog::LogF(LOGINFO, "Waiting for audio thread to exit");
+
+  StopThread();
+  CLog::LogF(LOGDEBUG, "Audio thread exited");
+
+  CLog::LogF(LOGINFO, "Closing audio device");
+  if (bWait)
+  {
+    m_bStop = false;
+    m_audioSink->Drain();
+    m_bStop = true;
+  }
+  // 非等待路径不调 m_audioSink->Flush()：`CActiveAE::FlushStream()` 会把 sink 标成
+  // 「需要重建」，而 18 ms 后 `Destroy(true)` 又把它拆掉 —— 主机日志实测「Closing audio device」
+  // 之后紧接着出现 `AESinkXAudio: initialized` + `rebuilding resampler`，建出一个没人用的 voice
+  // （t30）。已提交音频由随后的 `CloseStream`/`Deinitialize` 丢掉，不必先 Flush 一次。
+
+  m_audioSink->Destroy(true);
+
+  m_messageQueue.End();
+
+  CLog::LogF(LOGINFO, "Deleting audio codec");
+  if (m_pAudioCodec)
+  {
+    m_pAudioCodec->Dispose();
+    m_pAudioCodec.reset();
+  }
+}
+
+void CVideoPlayerAudio::OnStartup()
+{
+}
+
+void CVideoPlayerAudio::UpdatePlayerInfo()
+{
+  std::ostringstream s;
+  s << "aq:" << std::setw(2) << std::min(99, m_messageQueue.GetLevel()) << "%";
+  s << ", Kb/s:" << std::fixed << std::setprecision(2) << m_audioStats.GetBitrate() / 1024.0;
+
+  if (m_synctype == SYNC_DISCON)
+    s << ", a/v corrections (" << m_disconAdjustTimeMs << "ms): " << m_disconAdjustCounter;
+  else if (m_synctype == SYNC_RESAMPLE)
+    s << ", rr:" << std::fixed << std::setprecision(5) << 1.0 / m_audioSink->GetResampleRatio();
+
+  SInfo info;
+  info.info = s.str();
+  info.pts = m_audioSink->GetPlayingPts();
+  info.passthrough = false;
+
+  std::unique_lock<CCriticalSection> lock(m_info_section);
+  m_info = info;
+}
+
+void CVideoPlayerAudio::Process()
+{
+  CLog::LogF(LOGINFO, "running thread: CVideoPlayerAudio::Process()");
+
+  DVDAudioFrame audioframe = {};
+  audioframe.nb_frames = 0;
+  audioframe.framesOut = 0;
+  m_audioStats.Start();
+  m_disconAdjustCounter = 0;
+
+  bool onlyPrioMsgs = false;
+
+  while (!m_bStop)
+  {
+    std::shared_ptr<CDVDMsg> pMsg;
+    auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::duration<double, std::ratio<1>>(m_audioSink->GetCacheTime()));
+
+    int priority = 1;
+    // 需要新音频帧吗？
+    if (m_syncState == IDVDStreamPlayer::SYNC_STARTING ||
+        m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) ||
+        m_speed < DVD_PLAYSPEED_PAUSE ||
+        (m_speed > DVD_PLAYSPEED_NORMAL && m_pClock && m_audioClock < m_pClock->GetClock()))
+      priority = 0;
+
+    if (m_syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
+      priority = 1;
+
+    if (m_paused)
+      priority = 1;
+
+    if (onlyPrioMsgs)
+    {
+      priority = 1;
+      timeout = 0ms;
+    }
+
+    MsgQueueReturnCode ret = m_messageQueue.Get(pMsg, timeout, priority);
+
+    onlyPrioMsgs = false;
+
+    if (MSGQ_IS_ERROR(ret))
+    {
+      if (!m_messageQueue.ReceivedAbortRequest())
+        CLog::LogF(LOGERROR, "MSGQ_IS_ERROR returned true ({})", static_cast<int>(ret));
+
+      break;
+    }
+    else if (ret == MSGQ_TIMEOUT)
+    {
+      if (ProcessDecoderOutput(audioframe))
+      {
+        onlyPrioMsgs = true;
+        continue;
+      }
+
+      // 只等优先消息时，这不算 stall
+      if (priority)
+        continue;
+
+      if (m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+          !m_stalled && m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+      {
+        if (m_syncTimer.IsTimePast())
+        {
+          CLog::LogF(LOGINFO, "CVideoPlayerAudio::Process - stream stalled");
+          m_stalled = true;
+        }
+      }
+      if (timeout == 0ms)
+        CThread::Sleep(10ms);
+
+      continue;
+    }
+
+    // 处理消息
+    if (pMsg->IsType(CDVDMsg::GENERAL_SYNCHRONIZE))
+    {
+      if (std::static_pointer_cast<CDVDMsgGeneralSynchronize>(pMsg)->Wait(100ms, SYNCSOURCE_AUDIO))
+        CLog::LogF(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_SYNCHRONIZE");
+      else
+        m_messageQueue.Put(pMsg, 1); // 放回优先队列，先处理别的
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_RESYNC))
+    {
+      // 播放控制让我们按它给的时钟开始
+      const double pts = std::static_pointer_cast<CDVDMsgDouble>(pMsg)->m_value;
+      CLog::LogF(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_RESYNC({:f}), level: {}, cache: {:f}",
+                 pts, m_messageQueue.GetLevel(), m_audioSink->GetDelay());
+
+      const double delay = m_audioSink->GetDelay();
+      if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+      {
+        m_audioSink->Flush();
+      }
+      m_audioClock = pts + delay;
+      if (m_speed != DVD_PLAYSPEED_PAUSE)
+        m_audioSink->Resume();
+      m_syncState = IDVDStreamPlayer::SYNC_INSYNC;
+      m_syncTimer.Set(3000ms);
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
+    {
+      if (m_pAudioCodec)
+        m_pAudioCodec->Reset();
+      m_audioSink->Flush();
+      m_stalled = true;
+      m_audioClock = 0;
+      audioframe.nb_frames = 0;
+      m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
+    {
+      const bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+      m_audioSink->Flush();
+      m_stalled = true;
+      m_audioClock = 0;
+      audioframe.nb_frames = 0;
+
+      if (sync)
+      {
+        m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+        m_audioSink->Pause();
+      }
+
+      if (m_pAudioCodec)
+        m_pAudioCodec->Reset();
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_EOF))
+    {
+      CLog::LogF(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_EOF");
+    }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
+    {
+      const double speed = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
+
+      const float rate = static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL;
+      if (m_processInfo.IsTempoAllowed(rate))
+      {
+        if (speed != m_speed)
+        {
+          if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+          {
+            m_audioSink->Resume();
+            m_stalled = false;
+          }
+        }
+        // 倍速交给音频引擎的 atempo（保持音调）：sink 只记录「用户选的倍速」，
+        // 纠偏仍走 rr → swr。两者在引擎里彻底分开（见 CActiveAE::SetStreamSpeed）。
+        m_audioSink->SetSpeed(rate);
+        // 倍速期间开 resample 纠偏（SyncStream 的 rr 只在 resampleMode 下计算）；
+        // 回 1.0 时恢复开流时的原始 synctype。
+        const bool wantResample =
+            std::abs(rate - 1.0f) > 1e-3f || m_baseSynctype == SYNC_RESAMPLE;
+        const int want = wantResample ? SYNC_RESAMPLE : SYNC_DISCON;
+        if (m_synctype != want)
+        {
+          m_synctype = want;
+          SetSyncType();
+        }
+      }
+      else
+      {
+        m_audioSink->Pause();
+      }
+      m_speed = static_cast<int>(speed);
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
+    {
+      auto msg = std::static_pointer_cast<CDVDMsgAudioCodecChange>(pMsg);
+      OpenStream(msg->m_hints, std::move(msg->m_codec));
+      msg->m_codec = nullptr;
+    }
+    else if (pMsg->IsType(CDVDMsg::GENERAL_PAUSE))
+    {
+      m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+      CLog::LogF(LOGDEBUG, "CVideoPlayerAudio - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
+    }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
+    {
+      SStateMsg msg;
+      msg.player = VideoPlayer_AUDIO;
+      msg.syncState = m_syncState;
+      m_messageParent.Put(
+          std::make_shared<CDVDMsgType<SStateMsg>>(CDVDMsg::PLAYER_REPORT_STATE, msg));
+    }
+    else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+    {
+      DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+      const bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+
+      if (bPacketDrop)
+      {
+        if (m_syncState != IDVDStreamPlayer::SYNC_STARTING)
+        {
+          m_audioSink->Drain();
+          m_audioSink->Flush();
+          audioframe.nb_frames = 0;
+        }
+        m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+        continue;
+      }
+
+      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
+          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+      {
+        continue;
+      }
+
+      if (!m_pAudioCodec->AddData(*pPacket))
+      {
+        m_messageQueue.PutBack(pMsg);
+        onlyPrioMsgs = true;
+        continue;
+      }
+
+      m_audioStats.AddSampleBytes(pPacket->iSize);
+      UpdatePlayerInfo();
+
+      if (ProcessDecoderOutput(audioframe))
+      {
+        onlyPrioMsgs = true;
+      }
+    }
+  }
+}
+
+bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame& audioframe)
+{
+  if (audioframe.nb_frames <= audioframe.framesOut)
+  {
+    audioframe.hasDownmix = false;
+
+    m_pAudioCodec->GetData(audioframe);
+
+    if (audioframe.nb_frames == 0)
+      return false;
+
+    audioframe.hasTimestamp = true;
+    if (audioframe.pts == DVD_NOPTS_VALUE)
+    {
+      audioframe.pts = m_audioClock;
+      audioframe.hasTimestamp = false;
+    }
+    else
+    {
+      m_audioClock = audioframe.pts;
+    }
+
+    // 解码器可能上报非法格式（AE_FMT_INVALID，见 t20）。此时不能交给 sink / AE / XAudio2：
+    // 丢掉这一帧、只记一条 ERROR，无音频继续播视频（Kodi 的 CDVDAudio::Create 失败语义）。
+    // 必须把 nb_frames/framesOut 清零，否则 ProcessDecoderOutput 会一直复用这一帧
+    // （audioframe.nb_frames > framesOut 恒成立）→ 播放线程空转，主线程被看门狗记成卡死。
+    if (!KodiAudio::IsValidAudioFormat(audioframe.format))
+    {
+      if (!m_formatInvalid)
+      {
+        m_formatInvalid = true;
+        CLog::LogF(LOGERROR,
+                   "CVideoPlayerAudio - decoder reported invalid audio format (dataFormat={}, {} Hz, "
+                   "{} ch) — dropping audio, video continues",
+                   static_cast<int>(audioframe.format.m_dataFormat), audioframe.format.m_sampleRate,
+                   static_cast<int>(audioframe.format.m_channelLayout.Count()));
+      }
+      audioframe.nb_frames = 0;
+      audioframe.framesOut = 0;
+      // 这里不设 m_stalled：m_stalled 是 CVideoPlayer::HandlePlaySpeed 的输入，会被当成
+      // 「音频停摆」而触发缓存/重同步判断。格式非法不是停摆（永远不会有音频），
+      // 由 m_formatInvalid 记账、让视频单独播即可。
+      return false;
+    }
+
+    // 刚拿到采样率（或采样率变了）：让 sink 重建
+    if (audioframe.format.m_sampleRate &&
+        m_streaminfo.samplerate != static_cast<int>(audioframe.format.m_sampleRate))
+    {
+      m_streaminfo.samplerate = audioframe.format.m_sampleRate;
+    }
+
+    // 解码出一帧：格式不匹配就重建 sink（Kodi VideoPlayerAudio.cpp:507-522）
+    if (!m_audioSink->IsValidFormat(audioframe))
+    {
+      if (m_speed)
+        m_audioSink->Drain();
+
+      m_audioSink->Destroy(false);
+
+      if (!m_audioSink->Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
+      {
+        // 建 sink 失败（设备忙 / 格式不支持）：同样吃掉这一帧，否则上层会无限重试同一帧
+        CLog::LogF(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+        audioframe.nb_frames = 0;
+        audioframe.framesOut = 0;
+        // 同上：不设 m_stalled（那是「音频停摆」信号，会被 HandlePlaySpeed 拿去判缓存），
+        // 只吃掉这一帧，避免上层无限重试。
+        return false;
+      }
+
+      m_prevsynctype = -1;
+
+      if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
+        m_audioSink->Resume();
+    }
+
+    m_audioSink->SetDynamicRangeCompression(
+        static_cast<long>(m_processInfo.GetVideoSettings().m_VolumeAmplification * 100));
+
+    SetSyncType();
+  }
+
+  if (m_synctype == SYNC_DISCON)
+  {
+    // clock feedback 路径：误差超阈值才动时钟，并把修正量交给 sink（VideoPlayerAudio.cpp:536-549）
+    const double syncerror = m_audioSink->GetSyncError();
+
+    if (std::abs(syncerror) > DVD_MSEC_TO_TIME(m_disconAdjustTimeMs))
+    {
+      const double correction = m_pClock->ErrorAdjust(syncerror, "CVideoPlayerAudio::OutputPacket");
+      if (correction != 0)
+      {
+        m_audioSink->SetSyncErrorCorrection(-correction);
+        m_disconAdjustCounter++;
+      }
+    }
+  }
+
+  const int framesOutput = static_cast<int>(m_audioSink->AddPackets(audioframe));
+
+  // 猜下一个 pts
+  if (audioframe.nb_frames > 0)
+    m_audioClock += audioframe.duration * (static_cast<double>(framesOutput) / audioframe.nb_frames);
+
+  audioframe.framesOut += framesOutput;
+
+  // 告诉父线程：音频已经起来
+  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING)
+  {
+    const double cachetotal = m_audioSink->GetCacheTotal();
+    const double cachetime = m_audioSink->GetCacheTime();
+    if (cachetotal > 0.0 && cachetime >= cachetotal * 0.75)
+    {
+      m_syncState = IDVDStreamPlayer::SYNC_WAITSYNC;
+      m_stalled = false;
+      SStartMsg msg;
+      msg.player = VideoPlayer_AUDIO;
+      msg.cachetotal = m_audioSink->GetMaxDelay() * DVD_TIME_BASE;
+      msg.cachetime = m_audioSink->GetDelay();
+      msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
+      m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+
+      m_streaminfo.channels = static_cast<int>(audioframe.format.m_channelLayout.Count());
+      m_processInfo.SetAudioChannels(ChannelsToString(audioframe.format.m_channelLayout));
+      m_processInfo.SetAudioSampleRate(static_cast<int>(audioframe.format.m_sampleRate));
+      m_processInfo.SetAudioBitsPerSample(audioframe.bits_per_sample);
+      m_processInfo.SetAudioDecoderName(m_pAudioCodec->GetName());
+      m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+    }
+  }
+
+  return true;
+}
+
+void CVideoPlayerAudio::SetSyncType()
+{
+  // Kodi VideoPlayerAudio.cpp:586-610（去掉 passthrough 分支）
+  double maxspeedadjust = 0.0;
+  if (m_synctype == SYNC_RESAMPLE)
+    maxspeedadjust = m_maxspeedadjust;
+
+  if (m_pClock)
+    m_pClock->SetMaxSpeedAdjust(maxspeedadjust);
+
+  if (m_synctype != m_prevsynctype)
+  {
+    const char* synctypes[] = {"clock feedback", "resample", "invalid"};
+    const int synctype = (m_synctype >= 0 && m_synctype <= 1) ? m_synctype : 2;
+    CLog::LogF(LOGDEBUG, "CVideoPlayerAudio:: synctype set to {}: {}", m_synctype, synctypes[synctype]);
+    m_prevsynctype = m_synctype;
+    m_audioSink->SetResampleMode(m_synctype == SYNC_RESAMPLE ? 1 : 0);
+  }
+}
+
+void CVideoPlayerAudio::OnExit()
+{
+  CLog::LogF(LOGINFO, "thread end: CVideoPlayerAudio::OnExit()");
+}
+
+void CVideoPlayerAudio::SetSpeed(int speed)
+{
+  if (m_messageQueue.IsInited())
+    m_messageQueue.Put(std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SETSPEED, speed), 1);
+  else
+    m_speed = speed;
+}
+
+void CVideoPlayerAudio::Flush(bool sync)
+{
+  m_messageQueue.Flush();
+  m_messageQueue.Put(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_FLUSH, sync), 1);
+
+  m_audioSink->AbortAddPackets();
+}
+
+bool CVideoPlayerAudio::AcceptsData() const
+{
+  return !m_messageQueue.IsFull();
+}
+
+bool CVideoPlayerAudio::HasData() const
+{
+  return m_messageQueue.GetDataSize() > 0;
+}
+
+int CVideoPlayerAudio::GetLevel() const
+{
+  return m_messageQueue.GetLevel();
+}
+
+bool CVideoPlayerAudio::IsInited() const
+{
+  return m_messageQueue.IsInited();
+}
+
+void CVideoPlayerAudio::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority)
+{
+  m_messageQueue.Put(std::move(pMsg), priority);
+}
+
+void CVideoPlayerAudio::FlushMessages()
+{
+  m_messageQueue.Flush();
+}
+
+void CVideoPlayerAudio::SetDynamicRangeCompression(long drc)
+{
+  m_audioSink->SetDynamicRangeCompression(drc);
+}
+
+std::string CVideoPlayerAudio::GetPlayerInfo()
+{
+  std::unique_lock<CCriticalSection> lock(m_info_section);
+  return m_info.info;
+}
+
+int CVideoPlayerAudio::GetAudioChannels()
+{
+  return m_streaminfo.channels;
+}
+
+double CVideoPlayerAudio::GetCurrentPts()
+{
+  return m_audioSink->GetPlayingPts();
+}

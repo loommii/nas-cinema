@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 移植自 Kodi 21.1-Omega cores/VideoPlayer/Process/ProcessInfo.cpp（GPL-2.0-or-later）。
+
+#include "kodi/player/ProcessInfo.h"
+
+#include "kodi/platform/KodiLog.h"
+#include "kodi/platform/ServiceBroker.h"
+
+#include <algorithm>
+#include <mutex>
+
+CProcessInfo* CProcessInfo::CreateInstance()
+{
+  return new CProcessInfo();
+}
+
+CProcessInfo::CProcessInfo() = default;
+
+// ---------------------------------------------------------------- 视频解码信息
+
+void CProcessInfo::ResetVideoCodecInfo()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+
+  m_videoIsHWDecoder = false;
+  m_videoDecoderName = "unknown";
+  m_videoDeintMethod = "unknown";
+  m_videoPixelFormat = "unknown";
+  m_videoStereoMode.clear();
+  m_videoWidth = 0;
+  m_videoHeight = 0;
+  m_videoFPS = 0.0f;
+  m_videoDAR = 0.0f;
+  m_videoIsInterlaced = false;
+  m_deintMethods.clear();
+  m_deintMethods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE);
+  m_deintMethodDefault = EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE;
+}
+
+void CProcessInfo::SetVideoDecoderName(const std::string& name, bool isHw)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoDecoderName = name;
+  m_videoIsHWDecoder = isHw;
+}
+
+std::string CProcessInfo::GetVideoDecoderName()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoDecoderName;
+}
+
+bool CProcessInfo::IsVideoHwDecoder()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoIsHWDecoder;
+}
+
+void CProcessInfo::SetVideoDeintMethod(const std::string& method)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoDeintMethod = method;
+}
+
+std::string CProcessInfo::GetVideoDeintMethod()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoDeintMethod;
+}
+
+void CProcessInfo::SetVideoPixelFormat(const std::string& pixFormat)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoPixelFormat = pixFormat;
+}
+
+std::string CProcessInfo::GetVideoPixelFormat()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoPixelFormat;
+}
+
+void CProcessInfo::SetVideoStereoMode(const std::string& mode)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoStereoMode = mode;
+}
+
+std::string CProcessInfo::GetVideoStereoMode()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoStereoMode;
+}
+
+void CProcessInfo::SetVideoDimensions(int width, int height)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoWidth = width;
+  m_videoHeight = height;
+}
+
+void CProcessInfo::GetVideoDimensions(int& width, int& height)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  width = m_videoWidth;
+  height = m_videoHeight;
+}
+
+void CProcessInfo::SetVideoFps(float fps)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoFPS = fps;
+}
+
+float CProcessInfo::GetVideoFps()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoFPS;
+}
+
+void CProcessInfo::SetVideoDAR(float dar)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoDAR = dar;
+}
+
+float CProcessInfo::GetVideoDAR()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoDAR;
+}
+
+void CProcessInfo::SetVideoInterlaced(bool interlaced)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoIsInterlaced = interlaced;
+}
+
+bool CProcessInfo::GetVideoInterlaced()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoIsInterlaced;
+}
+
+EINTERLACEMETHOD CProcessInfo::GetFallbackDeintMethod()
+{
+  // Windows/Xbox 上硬解可用的回退是 DXVA_AUTO（Kodi ProcessInfoWin10.cpp:29-32 给的是 AUTO）
+  return EINTERLACEMETHOD::VS_INTERLACEMETHOD_AUTO;
+}
+
+void CProcessInfo::UpdateDeinterlacingMethods(std::list<EINTERLACEMETHOD>& methods)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+
+  m_deintMethods = methods;
+
+  for (auto& deint : m_renderInfo.m_deintMethods)
+  {
+    if (!Supports(deint))
+      m_deintMethods.push_back(deint);
+  }
+
+  if (!Supports(EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE))
+    m_deintMethods.push_front(EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE);
+}
+
+bool CProcessInfo::Supports(EINTERLACEMETHOD method) const
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+
+  auto it = std::find(m_deintMethods.begin(), m_deintMethods.end(), method);
+  return it != m_deintMethods.end();
+}
+
+void CProcessInfo::SetDeinterlacingMethodDefault(EINTERLACEMETHOD method)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_deintMethodDefault = method;
+}
+
+EINTERLACEMETHOD CProcessInfo::GetDeinterlacingMethodDefault() const
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_deintMethodDefault;
+}
+
+std::vector<AVPixelFormat> CProcessInfo::GetPixFormats()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_pixFormats;
+}
+
+void CProcessInfo::SetPixFormats(std::vector<AVPixelFormat>& formats)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_pixFormats = formats;
+}
+
+// ---------------------------------------------------------------- 音频解码信息
+
+void CProcessInfo::ResetAudioCodecInfo()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioDecoderName = "unknown";
+  m_audioChannels = "unknown";
+  m_audioSampleRate = 0;
+  m_audioBitsPerSample = 0;
+}
+
+void CProcessInfo::SetAudioDecoderName(const std::string& name)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioDecoderName = name;
+}
+
+std::string CProcessInfo::GetAudioDecoderName()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioDecoderName;
+}
+
+void CProcessInfo::SetAudioChannels(const std::string& channels)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioChannels = channels;
+}
+
+std::string CProcessInfo::GetAudioChannels()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioChannels;
+}
+
+void CProcessInfo::SetAudioSampleRate(int sampleRate)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioSampleRate = sampleRate;
+}
+
+int CProcessInfo::GetAudioSampleRate()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioSampleRate;
+}
+
+void CProcessInfo::SetAudioBitsPerSample(int bitsPerSample)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioBitsPerSample = bitsPerSample;
+}
+
+int CProcessInfo::GetAudioBitsPerSample()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioBitsPerSample;
+}
+
+// ---------------------------------------------------------------- 渲染信息
+
+void CProcessInfo::SetRenderClockSync(bool enabled)
+{
+  std::unique_lock<CCriticalSection> lock(m_renderSection);
+  m_isClockSync = enabled;
+}
+
+bool CProcessInfo::IsRenderClockSync()
+{
+  std::unique_lock<CCriticalSection> lock(m_renderSection);
+  return m_isClockSync;
+}
+
+void CProcessInfo::UpdateRenderInfo(CRenderInfo& info)
+{
+  std::unique_lock<CCriticalSection> lock(m_renderSection);
+  m_renderInfo = info;
+}
+
+void CProcessInfo::UpdateRenderBuffers(int queued, int discard, int free)
+{
+  std::unique_lock<CCriticalSection> lock(m_renderSection);
+  m_renderBufQueued = queued;
+  m_renderBufDiscard = discard;
+  m_renderBufFree = free;
+}
+
+void CProcessInfo::GetRenderBuffers(int& queued, int& discard, int& free)
+{
+  std::unique_lock<CCriticalSection> lock(m_renderSection);
+  queued = m_renderBufQueued;
+  discard = m_renderBufDiscard;
+  free = m_renderBufFree;
+}
+
+std::vector<AVPixelFormat> CProcessInfo::GetRenderFormats()
+{
+  // DXVA-HD 能吃的格式清单（Kodi ProcessInfoWin10.cpp:34-46）
+  return {
+      AV_PIX_FMT_D3D11VA_VLD, AV_PIX_FMT_NV12,   AV_PIX_FMT_YUV420P,
+      AV_PIX_FMT_P010,        AV_PIX_FMT_YUV420P10, AV_PIX_FMT_P016,
+      AV_PIX_FMT_YUV420P16,
+  };
+}
+
+// ---------------------------------------------------------------- 播放状态
+
+void CProcessInfo::SeekFinished(int64_t offset)
+{
+  CLog::LogF(LOGDEBUG, "CProcessInfo::SeekFinished - offset: {}", offset);
+  SetStateSeeking(false);
+}
+
+void CProcessInfo::SetStateSeeking(bool active)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_stateSeeking = active;
+}
+
+bool CProcessInfo::IsSeeking()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_stateSeeking;
+}
+
+void CProcessInfo::SetStateRealtime(bool state)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_realTimeStream = state;
+}
+
+bool CProcessInfo::IsRealtimeStream()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_realTimeStream;
+}
+
+void CProcessInfo::SetSpeed(float speed)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_speed = speed;
+}
+
+void CProcessInfo::SetNewSpeed(float speed)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_newSpeed = speed;
+}
+
+float CProcessInfo::GetNewSpeed()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_newSpeed;
+}
+
+void CProcessInfo::SetFrameAdvance(bool fa)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_frameAdvance = fa;
+}
+
+bool CProcessInfo::IsFrameAdvance()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_frameAdvance;
+}
+
+void CProcessInfo::SetTempo(float tempo)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_tempo = tempo;
+}
+
+void CProcessInfo::SetNewTempo(float tempo)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_newTempo = tempo;
+}
+
+float CProcessInfo::GetNewTempo()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_newTempo;
+}
+
+float CProcessInfo::MinTempoPlatform()
+{
+  return 0.75f;
+}
+
+float CProcessInfo::MaxTempoPlatform()
+{
+  return 1.55f;
+}
+
+bool CProcessInfo::IsTempoAllowed(float tempo)
+{
+  // Kodi 的判据（ProcessInfo.cpp:593-600）：
+  //   tempo > MinTempoPlatform() && (tempo < MaxTempoPlatform() || tempo < m_maxTempo)
+  // 平台默认 0.75–1.55，但 AdvancedSettings 的 m_maxTempo（默认 1.55，可配到 2.1）是
+  // 「用户显式允许的上限」。官方 APK 的倍速档位是 0.5/0.75/1.0/1.25/1.5/1.75/2.0
+  // （`C1739m40.java:14`），要全程有声就必须按 m_maxTempo=2.0 放行。
+  // 下限同理：Kodi 的 MinTempoPlatform 是 0.75，但官方 APK 有 0.5x 档。
+  // 这里把区间定成官方的 [0.5, 2.0]（闭合），与 Kodi 默认值的差异即此。
+  return tempo >= 0.5f && tempo <= 2.0f;
+}
+
+void CProcessInfo::SetLevelVQ(int level)
+{
+  m_levelVQ = level;
+}
+
+int CProcessInfo::GetLevelVQ()
+{
+  return m_levelVQ;
+}
+
+void CProcessInfo::SetGuiRender(bool gui)
+{
+  m_renderGuiLayer = gui;
+}
+
+bool CProcessInfo::GetGuiRender()
+{
+  return m_renderGuiLayer;
+}
+
+void CProcessInfo::SetVideoRender(bool video)
+{
+  m_renderVideoLayer = video;
+}
+
+bool CProcessInfo::GetVideoRender()
+{
+  return m_renderVideoLayer;
+}
+
+void CProcessInfo::SetPlayTimes(time_t start, int64_t current, int64_t min, int64_t max)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_startTime = start;
+  m_time = current;
+  m_timeMin = min;
+  m_timeMax = max;
+}
+
+int64_t CProcessInfo::GetMaxTime()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_timeMax;
+}
+
+// ---------------------------------------------------------------- 设置
+
+CVideoSettings CProcessInfo::GetVideoSettings()
+{
+  std::unique_lock<CCriticalSection> lock(m_settingsSection);
+  return m_videoSettings;
+}
+
+void CProcessInfo::SetVideoSettings(const CVideoSettings& settings)
+{
+  std::unique_lock<CCriticalSection> lock(m_settingsSection);
+  m_videoSettings = settings;
+}

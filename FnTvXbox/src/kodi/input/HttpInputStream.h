@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// 输入层的 HTTP 实现：IInputStream + 每请求 Authx 签名，归类 c（重写）。
+//
+// 对应 Kodi DVDInputStreams/DVDInputStreamHttp.cpp（它把工作交给 CCurlFile）。
+// 我们用 UWP 的 Windows::Web::Http::HttpClient，只因为 AppContainer 里
+// WinHTTP/WinInet 的桌面 API 被 WINAPI_FAMILY 裁掉，而 ffmpeg 自带的 http 协议
+// 又拿不到每请求签名。
+//
+// 硬约束：每个 Range 请求都必须重新算一次 Authx（含探测读与 seek 后的请求）。
+// 签名只在 Fill() 里生成，不缓存到成员上。
+//
+// 缓冲模型：Read 直接读进调用方的缓冲（WinRT 的 ReadAsync 支持就地填），
+// 我们只保留一个「本次最多读多少」的上限 m_chunkBuffer.size()，不做二级缓存 ——
+// ffmpeg 自己已有 AVIOContext 缓冲，再叠一层会让 seek 后的失效逻辑变复杂（曾因此崩过）。
+// Seek 只改 m_position 并把 body 置空，真正的 Range 请求推迟到下一次 Read。
+#pragma once
+
+#include "kodi/contracts/Demuxer.h"
+#include "kodi/input/Authx.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace KodiInput
+{
+// DEVHOOKS 专用故障注入（主机验证「瞬时 5xx 能自愈」用）。
+//
+// 用法：由 App 在 DEVHOOKS 构建里填好（见 integration-engineer 的接入点），
+// 生产构建恒为默认值（不注入）。
+//
+// 语义：对起始偏移落在 offset 上的 Range 请求，前 syntheticFailureCount 次
+// 直接返回合成的 500（不发真实请求），第 N+1 次起正常放行 —— 这样主机上能
+// 看到「合成 500 → 退避重试 → 继续播放不 EOF」的完整链路。
+//
+// 按偏移而不是按请求序号匹配：播到一半的 5xx 一定发生在某个确定的文件偏移上
+// （日志里是 `http 500 at 6511998808`），按偏移才复现得准；按序号在 seek 后会错位。
+struct HttpFaultInjection
+{
+  int64_t offset{-1};             // 命中偏移；< 0 = 不注入
+  int syntheticFailureCount{0};   // 该偏移上前几次返回合成 500
+  int syntheticStatus{500};       // 合成状态码（5xx / 429 都算瞬时）
+};
+
+struct HttpOptions
+{
+  AuthxCredentials credentials; // 为空 = 不发 Authx（本机自测/无鉴权源）
+  std::string token;            // Authorization 头的值；为空不发
+  std::vector<std::pair<std::string, std::string>> extraHeaders;
+
+  // 每个 Range 请求的字节数。太小则请求数（=签名次数）暴涨；太大则 seek 后浪费带宽。
+  // 256 KB 约等于 4K 高码率下 1 秒的数据量。
+  int chunkSize{256 * 1024};
+
+  // 单次请求的等待上限。ffmpeg 的中断回调只在它自己的调用间隙生效，
+  // 卡在 socket 上的那次等待只能靠这个超时兜住（20 s 读超时）。
+  int requestTimeoutMs{20000};
+
+  // 瞬时错误重试。总预算与退避阶梯做成可配置只为自测缩短耗时，
+  // 生产路径用默认值。
+  int retryBudgetMs{30000};
+  bool retryEnabled{true};
+
+  HttpFaultInjection faultInjection;
+};
+
+class CHttpInputStream : public IInputStream
+{
+public:
+  CHttpInputStream(std::string url, HttpOptions options);
+  ~CHttpInputStream() override;
+
+  CHttpInputStream(const CHttpInputStream&) = delete;
+  CHttpInputStream& operator=(const CHttpInputStream&) = delete;
+
+  bool Open() override;
+  void Close() override;
+
+  int Read(uint8_t* buf, int buf_size) override;
+  int64_t Seek(int64_t offset, int whence) override;
+  int64_t GetLength() override;
+
+  std::string& GetContent() override { return m_content; }
+  std::string GetFileName() override { return m_url; }
+
+  bool IsEOF() override;
+  void Abort() override;
+  int GetBlockSize() override { return m_options.chunkSize; }
+  bool IsRealtime() override { return !m_rangeSupported; }
+
+  // HLS 的每个子请求（子播放列表 / 分片 / init 段 / 密钥）都复用本类，
+  // 同样每请求签一次 Authx。ffmpeg 传进来的 URL 已展开成绝对地址。
+  std::shared_ptr<IInputStream> CreateNested(const std::string& absoluteUrl) override;
+  bool SupportsNested() override { return true; }
+
+  // 诊断：至今一共发过多少个 HTTP 请求（= Authx 签名次数）
+  int GetRequestCount() const { return m_requestCount; }
+  // 诊断：因瞬时错误而重试的次数（合成 500 的验证就看它）
+  int GetRetryCount() const { return m_retryCount; }
+  // 服务端是否支持 Range（206）
+  bool IsRangeSupported() const { return m_rangeSupported; }
+  // 最近一次失败原因（自测用；正常路径为空）
+  const std::string& GetLastError() const { return m_lastError; }
+
+  // ---------------------------------------------------------------- 自测可断言的纯函数
+  // 暴露出来是为了能不起应用就验证重试策略本身（PC 上不允许跑播放器）。
+  static bool IsTransientHttpStatus(int status);
+  static bool IsTransientHResult(int32_t code);
+  // 第 attempt 次重试的退避时长（attempt 从 0 起）；超出阶梯则封顶
+  static int RetryBackoffMs(int attempt);
+
+  // 故障注入命中判定：本次请求的字节区间 [from, from+requestLen) 是否覆盖 offset。
+  //
+  // 不用「起点相等」：起点只在恰好对齐时才等于注入偏移，而
+  // `ReadAsync(..., Partial)` 可能少给字节（m_position 按实得量推进）、ffmpeg
+  // 打开阶段还会 seek 到非对齐位置，起点相等在真机上基本不可达。
+  // 抽成静态函数是为了能单测（真机验证靠一次长跑，代价太高）。
+  static bool FaultInjectionHits(int64_t from, int64_t requestLen, int64_t offset);
+
+private:
+  struct Impl;
+
+  // 发一次 Range 请求（含签名）并把响应体挂到 m_impl->body。
+  // 返回三态，让调用方决定是否重试 —— 见 .cpp 里的 FillResult。
+  enum class FillResult
+  {
+    Ok,         // 拿到响应体，可以读
+    Eof,        // 416 / 越过末尾，正常结束
+    Permanent,  // 401/403/404 之类，重试没意义
+    Transient,  // 5xx/429/连接重置/超时，值得退避重试
+  };
+
+  FillResult FillOnce();
+  // 带退避重试的 Fill：FillOnce 返回 Transient 时按阶梯重试同一个 Range
+  bool Fill();
+  // 可被 Abort 打断的睡眠；返回 false = 期间被中止
+  bool InterruptibleSleep(int milliseconds);
+
+  // 可被 Abort() 打断的异步等待。
+  //
+  // op.get() 是不可打断的阻塞等待，只有 op.Cancel() 能让它以取消异常返回。
+  // 实测：主线程 CloseFile() → StopThread() 等播放线程，而播放线程正卡在
+  // ReadAsync 的 get() 上，只能等 requestTimeoutMs（20 s）到点由看门狗 Cancel，
+  // 主线程看门狗（5 s）就会报「疑似卡死」。Kodi 没这个问题，因为 libcurl 的读
+  // 在关闭时能被中断。
+  //
+  // 做法：把当前在途操作的取消器存进 Impl，Abort() 从另一个线程调用它。
+  // 模板实现在 .cpp（只在那个编译单元实例化，不需要暴露 Impl）。
+  template<typename TOp>
+  auto AwaitCancelable(TOp const& op, int timeoutMs) -> decltype(op.get());
+
+  std::string m_url;
+  HttpOptions m_options;
+  std::string m_content;
+  std::string m_lastError;
+
+  int64_t m_position{0};
+  int64_t m_length{-1};
+  bool m_eof{false};
+  bool m_opened{false};
+  bool m_rangeSupported{true};
+  int m_requestCount{0};
+  int m_retryCount{0};
+
+  // 中止标志：Abort() 置位，退避睡眠与重试循环据此立即退出，
+  // 关闭不能卡在 30 s 预算上。
+  std::atomic<bool> m_aborted{false};
+
+  std::unique_ptr<Impl> m_impl;
+};
+} // namespace KodiInput

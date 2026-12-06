@@ -1,0 +1,818 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 源：xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp 的流枚举与选择部分
+// （:1491-2494）。归类 b。补丁清单见 DVDDemuxFFmpeg.cpp 文件头（两个文件共用）。
+//
+// 为什么拆成两个 .cpp：上游 2570 行，单文件超出可审阅的尺度。
+// 拆分边界取「生命周期/读包」与「流与元数据」两件事，两边互不引用对方的状态。
+
+#include "kodi/demux/DVDDemuxFFmpeg.h"
+
+#include "kodi/demux/DemuxUtils.h"
+
+#include "kodi/platform/KodiLog.h"
+#include "kodi/platform/StringUtils.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+extern "C" {
+#include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
+#include <libavutil/mastering_display_metadata.h>
+#include <libavutil/pixdesc.h>
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:66-82：wmv/asf 的立体模式写法映射到 matroska 的写法。
+// 类型在 DVDDemuxFFmpeg.h 里前向声明（ConvertCodecToInternalStereoMode 的形参），
+// 定义放在这里 —— 只有本文件用到它。
+struct StereoModeConversionMap
+{
+  const char* name;
+  const char* mode;
+};
+
+namespace
+{
+const StereoModeConversionMap WmvToInternalStereoModeMap[] = {
+    {"SideBySideRF", "right_left"},
+    {"SideBySideLF", "left_right"},
+    {"OverUnderRT", "bottom_top"},
+    {"OverUnderLT", "top_bottom"},
+    {},
+};
+
+// 对应上游 :1896-1899：title 里带 BCP-47 子标签时用它当语言码。
+// 上游调 g_LangCodeExpander（几百条映射表），这里只认「xx-YY / xx_YY 取前两位」，
+// 认不出就回落到 metadata 的 language（前三位）。
+std::string LanguageCodeFromTitle(const std::string& title)
+{
+  if (title.size() < 2)
+    return std::string();
+
+  const char first = title[0];
+  const char second = title[1];
+  if (first < 'a' || first > 'z' || second < 'a' || second > 'z')
+    return std::string();
+
+  if (title.size() >= 5 && (title[2] == '-' || title[2] == '_'))
+    return title.substr(0, 2);
+
+  return std::string();
+}
+
+// 6.1 把流的 side data 放在 codecpar->coded_side_data，旧的 av_stream_get_side_data 已 deprecated。
+// 两条路都查：mov/mkv 写 codecpar，个别封装器仍写 AVStream。
+const uint8_t* StreamSideData(const AVStream* stream, AVPacketSideDataType type, size_t* size)
+{
+  const AVPacketSideData* sd = av_packet_side_data_get(
+      stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, type);
+  if (sd)
+  {
+    if (size)
+      *size = sd->size;
+    return sd->data;
+  }
+
+  // 兼容旧路径（AVStream::side_data）：6.1 的 demuxer 已迁到 codecpar，
+  // 这里只为第三方封装器/测试代码留一条退路。FF_DISABLE_DEPRECATION_WARNINGS
+  // 是 ffmpeg 内部宏（libavutil/internal.h），不在公开头里，所以用 MSVC pragma 压掉。
+#pragma warning(push)
+#pragma warning(disable : 4996)
+  return av_stream_get_side_data(stream, type, size);
+#pragma warning(pop)
+}
+} // namespace
+
+// 对应 DVDDemuxFFmpeg.cpp:1491-1527
+double CDVDDemuxFFmpeg::SelectAspect(AVStream* st, bool& forced)
+{
+  // matroska 的 sample_aspect_ratio 最可信
+  if (m_bMatroska && st->sample_aspect_ratio.num != 0)
+  {
+    forced = true;
+    double dar = av_q2d(st->sample_aspect_ratio);
+    // 立体模式下要用编码器给的宽高比
+    AVDictionaryEntry* entry = av_dict_get(st->metadata, "stereo_mode", nullptr, 0);
+    if (entry)
+    {
+      if (strcmp(entry->value, "left_right") == 0 || strcmp(entry->value, "right_left") == 0)
+        dar /= 2;
+      else if (strcmp(entry->value, "top_bottom") == 0 ||
+               strcmp(entry->value, "bottom_top") == 0)
+        dar *= 2;
+    }
+    return dar;
+  }
+
+  // 流上写的是 1:1 或 0:0 时用编码器给的
+  if ((st->sample_aspect_ratio.den == 1 || st->sample_aspect_ratio.den == 0) &&
+      (st->sample_aspect_ratio.num == 1 || st->sample_aspect_ratio.num == 0) &&
+      st->codecpar->sample_aspect_ratio.num != 0)
+  {
+    forced = false;
+    return av_q2d(st->codecpar->sample_aspect_ratio);
+  }
+
+  if (st->sample_aspect_ratio.num != 0)
+  {
+    forced = true;
+    return av_q2d(st->sample_aspect_ratio);
+  }
+
+  forced = false;
+  return 0.0;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:1529-1587
+void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
+{
+  DisposeStreams();
+
+  // 把 ffmpeg 的流映射到我们自己的 stream map
+  if (m_pFormatContext->nb_programs)
+  {
+    if (program < m_pFormatContext->nb_programs)
+    {
+      m_program = program;
+      m_streamsInProgram = m_pFormatContext->programs[program]->nb_stream_indexes;
+      m_pFormatContext->programs[program]->discard = AVDISCARD_NONE;
+    }
+    else
+    {
+      m_program = UINT_MAX;
+    }
+
+    // 找第一个非空节目，其余标 discard
+    for (unsigned int i = 0; i < m_pFormatContext->nb_programs; i++)
+    {
+      if (m_program == UINT_MAX && m_pFormatContext->programs[i]->nb_stream_indexes > 0)
+        m_program = i;
+
+      if (i != m_program)
+        m_pFormatContext->programs[i]->discard = AVDISCARD_ALL;
+    }
+
+    if (m_program != UINT_MAX)
+    {
+      m_pFormatContext->programs[m_program]->discard = AVDISCARD_NONE;
+
+      for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
+      {
+        const int streamIdx = m_pFormatContext->programs[m_program]->stream_index[i];
+        m_pFormatContext->streams[streamIdx]->discard = AVDISCARD_NONE;
+        AddStream(streamIdx);
+      }
+
+      // 选中节目之外的流全部丢弃
+      for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+      {
+        m_pFormatContext->streams[i]->discard = AVDISCARD_NONE;
+        if (GetStream(static_cast<int>(i)) == nullptr)
+          m_pFormatContext->streams[i]->discard = AVDISCARD_ALL;
+      }
+    }
+  }
+  else
+  {
+    m_program = UINT_MAX;
+  }
+
+  // 没有节目（或全空）时把全部流都加上
+  if (m_program == UINT_MAX)
+  {
+    for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+      AddStream(static_cast<int>(i));
+  }
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:1589-1596
+void CDVDDemuxFFmpeg::DisposeStreams()
+{
+  for (auto& item : m_streams)
+    delete item.second;
+  m_streams.clear();
+  m_parsers.clear();
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:1598-1977
+CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+{
+  AVStream* pStream = m_pFormatContext->streams[streamIdx];
+  if (!pStream || pStream->discard == AVDISCARD_ALL)
+    return nullptr;
+
+  // GoPro 的修复用 meta 轨（'fdsc'）要丢掉（上游 :1603-1610）
+  if (pStream->codecpar->codec_tag == MKTAG('f', 'd', 's', 'c'))
+  {
+    CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::AddStream - discarding fdsc stream");
+    pStream->discard = AVDISCARD_ALL;
+    return nullptr;
+  }
+
+  CDemuxStream* stream = nullptr;
+
+  switch (pStream->codecpar->codec_type)
+  {
+    case AVMEDIA_TYPE_AUDIO:
+    {
+      auto* st = new CDemuxStreamAudioFFmpeg(pStream);
+      stream = st;
+      st->iChannels = pStream->codecpar->ch_layout.nb_channels;
+      st->iSampleRate = pStream->codecpar->sample_rate;
+      st->iBlockAlign = pStream->codecpar->block_align;
+      st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+      st->iBitsPerSample = pStream->codecpar->bits_per_raw_sample;
+      if (st->iBitsPerSample == 0)
+        st->iBitsPerSample = pStream->codecpar->bits_per_coded_sample;
+
+      // 契约没有 iChannelLayout/m_channelLayoutName，声道布局名落到 strAudioCodecName
+      char buf[32] = {};
+      AVChannelLayout layout = {};
+      av_channel_layout_from_mask(&layout, pStream->codecpar->ch_layout.u.mask);
+      av_channel_layout_describe(&layout, buf, sizeof(buf));
+      av_channel_layout_uninit(&layout);
+      st->strAudioCodecName = buf;
+
+      if (AVDictionaryEntry* title = av_dict_get(pStream->metadata, "title", nullptr, 0))
+        st->m_description = title->value;
+      break;
+    }
+    case AVMEDIA_TYPE_VIDEO:
+    {
+      auto* st = new CDemuxStreamVideoFFmpeg(pStream);
+      stream = st;
+
+      st->bVFR = (strcmp(m_pFormatContext->iformat->name, "flv") == 0);
+
+      // avi 里 h264 的 pts 一律不可信
+      if (m_bAVI && pStream->codecpar->codec_id == AV_CODEC_ID_H264)
+        st->bPTSInvalid = true;
+
+      const AVRational r_frame_rate = pStream->r_frame_rate;
+
+      // mkv 用 avg_frame_rate 更准
+      if (m_bMatroska && pStream->avg_frame_rate.den && pStream->avg_frame_rate.num)
+      {
+        st->iFpsRate = pStream->avg_frame_rate.num;
+        st->iFpsScale = pStream->avg_frame_rate.den;
+      }
+      else if (r_frame_rate.den && r_frame_rate.num)
+      {
+        st->iFpsRate = r_frame_rate.num;
+        st->iFpsScale = r_frame_rate.den;
+      }
+      else
+      {
+        st->iFpsRate = 0;
+        st->iFpsScale = 0;
+      }
+
+      st->interlaced = pStream->codecpar->field_order == AV_FIELD_TT ||
+                       pStream->codecpar->field_order == AV_FIELD_BB ||
+                       pStream->codecpar->field_order == AV_FIELD_TB ||
+                       pStream->codecpar->field_order == AV_FIELD_BT;
+
+      st->iWidth = pStream->codecpar->width;
+      st->iHeight = pStream->codecpar->height;
+      st->fAspect = SelectAspect(pStream, st->bForcedAspect);
+      if (pStream->codecpar->height)
+        st->fAspect *= static_cast<double>(pStream->codecpar->width) / pStream->codecpar->height;
+      st->iOrientation = 0;
+      st->iBitsPerPixel = pStream->codecpar->bits_per_coded_sample;
+      st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+
+      st->bitDepth = 8;
+      const AVPixFmtDescriptor* desc =
+          av_pix_fmt_desc_get(static_cast<AVPixelFormat>(pStream->codecpar->format));
+      if (desc != nullptr)
+        st->bitDepth = desc->comp[0].depth;
+
+      st->colorPrimaries = pStream->codecpar->color_primaries;
+      st->colorSpace = pStream->codecpar->color_space;
+      st->colorTransferCharacteristic = pStream->codecpar->color_trc;
+      st->colorRange = pStream->codecpar->color_range;
+      st->hdr_type = DetermineHdrType(pStream);
+
+      // HDR 静态元数据（渲染器的 tone map 要用）
+      size_t size = 0;
+      if (const uint8_t* side =
+              StreamSideData(pStream, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, &size);
+          side && size)
+      {
+        st->masteringMetaData = std::make_shared<AVMasteringDisplayMetadata>(
+            *reinterpret_cast<const AVMasteringDisplayMetadata*>(side));
+      }
+
+      if (const uint8_t* side = StreamSideData(pStream, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &size);
+          side && size)
+      {
+        st->contentLightMetaData = std::make_shared<AVContentLightMetadata>(
+            *reinterpret_cast<const AVContentLightMetadata*>(side));
+      }
+
+      // 手机竖拍视频的旋转角（上游 :1727-1737）
+      if (const uint8_t* displayMatrix =
+              StreamSideData(pStream, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
+          displayMatrix)
+      {
+        const double theta =
+            av_display_rotation_get(reinterpret_cast<const int32_t*>(displayMatrix));
+        if (!std::isnan(theta))
+          st->iOrientation = ((static_cast<int>(-theta) % 360) + 360) % 360;
+      }
+
+      std::string stereoMode = GetStereoModeFromMetadata(pStream->metadata);
+      if (stereoMode.empty())
+        stereoMode = GetStereoModeFromMetadata(m_pFormatContext->metadata);
+      if (!stereoMode.empty())
+        st->stereo_mode = stereoMode;
+
+      if (AVDictionaryEntry* title = av_dict_get(pStream->metadata, "title", nullptr, 0))
+        st->m_description = title->value;
+      break;
+    }
+    case AVMEDIA_TYPE_SUBTITLE:
+    {
+      // 字幕流要列出来（player 的选流逻辑要看到它）；解码与渲染在 player/render 一侧
+      stream = new CDemuxStream();
+      stream->type = STREAM_SUBTITLE;
+      break;
+    }
+    case AVMEDIA_TYPE_ATTACHMENT:
+    {
+      // MKV 附件（字体等）：不提取，只占位
+      stream = new CDemuxStream();
+      stream->type = STREAM_NONE;
+      break;
+    }
+    default:
+    {
+      // 跳过流分析时，未知流之后可能变成有效流（上游 :1835-1847）
+      if (m_streaminfo && IsTransportStreamReady())
+      {
+        CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::AddStream - discarding unknown stream with id: {}",
+                  pStream->index);
+        pStream->discard = AVDISCARD_ALL;
+        return nullptr;
+      }
+      stream = new CDemuxStream();
+      stream->type = STREAM_NONE;
+      break;
+    }
+  }
+
+  // 通用字段（上游 :1850-1906）
+  if (pStream->duration != static_cast<int64_t>(AV_NOPTS_VALUE))
+    stream->iDuration = static_cast<int>((pStream->duration / AV_TIME_BASE) & 0xFFFFFFFF);
+
+  stream->codec = pStream->codecpar->codec_id;
+  stream->codec_fourcc = pStream->codecpar->codec_tag;
+  stream->profile = pStream->codecpar->profile;
+  stream->level = pStream->codecpar->level;
+
+  stream->source = STREAM_SOURCE_DEMUX;
+  stream->pPrivate = pStream;
+  stream->demuxerId = m_demuxerId;
+
+  AVDictionaryEntry* langTag = av_dict_get(pStream->metadata, "language", nullptr, 0);
+  if (!langTag)
+  {
+    // avi 的音轨语言只在 RIFF 头里（IAS1..IAS9 / ILNG）
+    if ((strcmp(m_pFormatContext->iformat->name, "avi") == 0) &&
+        (pStream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
+    {
+      if ((streamIdx > 0) && (streamIdx < 10))
+      {
+        char riff_tag_string[5] = {'I', 'A', 'S', static_cast<char>(streamIdx + '0'), '\0'};
+        langTag = av_dict_get(m_pFormatContext->metadata, riff_tag_string, nullptr, 0);
+        if (!langTag && (streamIdx == 1))
+          langTag = av_dict_get(m_pFormatContext->metadata, "language", nullptr, 0);
+      }
+    }
+  }
+
+  if (langTag)
+  {
+    stream->language = std::string(langTag->value, 3);
+
+    // mkv v4 的 BCP-47 语言码 ffmpeg 读不到，Kodi 的做法是允许把语言码写进 title
+    if (AVDictionaryEntry* title = av_dict_get(pStream->metadata, "title", nullptr, 0))
+    {
+      const std::string langCode = LanguageCodeFromTitle(title->value);
+      if (!langCode.empty())
+        stream->language = langCode;
+    }
+  }
+
+  if (stream->type != STREAM_NONE && pStream->codecpar->extradata &&
+      pStream->codecpar->extradata_size > 0)
+  {
+    // 契约的 extraData 是 shared_ptr<uint8_t[]>；多留 padding 并清零，
+    // 因为下游（DXVA 的硬解协商）会把它直接塞给 AVCodecContext
+    const int total = pStream->codecpar->extradata_size;
+    const size_t bytes = static_cast<size_t>(total) + AV_INPUT_BUFFER_PADDING_SIZE;
+    stream->extraDataSize = total;
+    stream->extraData = std::shared_ptr<uint8_t[]>(new uint8_t[bytes]());
+    std::memcpy(stream->extraData.get(), pStream->codecpar->extradata, static_cast<size_t>(total));
+  }
+
+  stream->uniqueId = pStream->index;
+  stream->demuxerId = m_demuxerId;
+
+  AddStream(stream->uniqueId, stream);
+  return stream;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:1979-1998
+void CDVDDemuxFFmpeg::AddStream(int streamIdx, CDemuxStream* stream)
+{
+  auto res = m_streams.insert(std::make_pair(streamIdx, stream));
+  if (res.second)
+  {
+    stream->uniqueId = streamIdx;
+  }
+  else
+  {
+    delete res.first->second;
+    res.first->second = stream;
+  }
+  CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::AddStream ID: {}", streamIdx);
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2133-2192
+bool CDVDDemuxFFmpeg::IsProgramChange()
+{
+  if (m_program == UINT_MAX)
+    return false;
+
+  if (m_program == 0 && !m_pFormatContext->nb_programs)
+    return false;
+
+  if (m_program != m_newProgram)
+  {
+    m_program = m_newProgram;
+    return true;
+  }
+
+  if (m_pFormatContext->programs[m_program]->nb_stream_indexes != m_streamsInProgram)
+    return true;
+
+  if (m_program >= m_pFormatContext->nb_programs)
+    return true;
+
+  for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
+  {
+    const int idx = m_pFormatContext->programs[m_program]->stream_index[i];
+    if (m_pFormatContext->streams[idx]->discard >= AVDISCARD_ALL)
+      continue;
+
+    CDemuxStream* stream = GetStream(idx);
+    if (!stream)
+      return true;
+    if (m_pFormatContext->streams[idx]->codecpar->codec_id != stream->codec)
+      return true;
+
+    if (m_pFormatContext->streams[idx]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+    {
+      auto* audiostream = dynamic_cast<CDemuxStreamAudioFFmpeg*>(stream);
+      const int codecparChannels =
+          m_pFormatContext->streams[idx]->codecpar->ch_layout.nb_channels;
+      if (audiostream && codecparChannels != audiostream->iChannels)
+        return true;
+    }
+
+    if (m_pFormatContext->streams[idx]->codecpar->extradata_size != stream->extraDataSize)
+      return true;
+  }
+
+  return false;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2288-2352
+void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
+{
+  AVStream* st = m_pFormatContext->streams[pkt->stream_index];
+
+  if (st && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+  {
+    auto parser = m_parsers.find(st->index);
+    if (parser == m_parsers.end())
+    {
+      m_parsers.insert(std::make_pair(st->index, std::make_unique<CDemuxParserFFmpeg>()));
+      parser = m_parsers.find(st->index);
+
+      parser->second->m_parserCtx = av_parser_init(st->codecpar->codec_id);
+
+      const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+      if (codec == nullptr)
+      {
+        CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket - can't find decoder");
+        m_parsers.erase(parser);
+        return;
+      }
+      parser->second->m_codecCtx = avcodec_alloc_context3(codec);
+    }
+
+    CDemuxStream* stream = GetStream(st->index);
+    if (!stream)
+      return;
+
+    // 没有容器级 extradata 时（mpegts 常见），从第一帧里抽（上游 :2316-2350）
+    if (parser->second->m_parserCtx && parser->second->m_parserCtx->parser &&
+        !st->codecpar->extradata)
+    {
+      std::shared_ptr<uint8_t[]> extraData;
+      int extraDataSize = 0;
+      if (CDVDDemuxUtils::GetPacketExtradata(pkt, st->codecpar, extraData, extraDataSize))
+      {
+        // AVCodecParameters 用 av_free 释放，必须换一份 av_malloc 的副本
+        const size_t bytes =
+            static_cast<size_t>(extraDataSize) + AV_INPUT_BUFFER_PADDING_SIZE;
+        auto* copy = static_cast<uint8_t*>(av_mallocz(bytes));
+        if (copy)
+        {
+          std::memcpy(copy, extraData.get(), static_cast<size_t>(extraDataSize));
+          av_freep(&st->codecpar->extradata);
+          st->codecpar->extradata = copy;
+          st->codecpar->extradata_size = extraDataSize;
+        }
+
+        if (parser->second->m_parserCtx->parser->parser_parse)
+        {
+          parser->second->m_codecCtx->extradata = st->codecpar->extradata;
+          parser->second->m_codecCtx->extradata_size = st->codecpar->extradata_size;
+
+          const uint8_t* outbufptr = nullptr;
+          int bufSize = 0;
+          parser->second->m_parserCtx->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+          parser->second->m_parserCtx->parser->parser_parse(
+              parser->second->m_parserCtx, parser->second->m_codecCtx, &outbufptr, &bufSize,
+              pkt->data, pkt->size);
+          parser->second->m_codecCtx->extradata = nullptr;
+          parser->second->m_codecCtx->extradata_size = 0;
+
+          if (parser->second->m_parserCtx->width != 0)
+          {
+            st->codecpar->width = parser->second->m_parserCtx->width;
+            st->codecpar->height = parser->second->m_parserCtx->height;
+          }
+          else
+          {
+            CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket() invalid width/height");
+          }
+        }
+      }
+    }
+  }
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2354-2406
+TRANSPORT_STREAM_STATE CDVDDemuxFFmpeg::TransportStreamAudioState()
+{
+  AVStream* st = nullptr;
+  bool hasAudio = false;
+
+  if (m_program != UINT_MAX)
+  {
+    for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
+    {
+      const int idx = m_pFormatContext->programs[m_program]->stream_index[i];
+      st = m_pFormatContext->streams[idx];
+      if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+      {
+        if (idx == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE)
+        {
+          if (!m_startTime)
+          {
+            m_startTime =
+                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
+            m_seekStream = idx;
+          }
+          return TRANSPORT_STREAM_STATE::READY;
+        }
+        hasAudio = true;
+      }
+    }
+  }
+  else
+  {
+    for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+    {
+      st = m_pFormatContext->streams[i];
+      if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+      {
+        if (static_cast<int>(i) == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE)
+        {
+          if (!m_startTime)
+          {
+            m_startTime =
+                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
+            m_seekStream = static_cast<int>(i);
+          }
+          return TRANSPORT_STREAM_STATE::READY;
+        }
+        hasAudio = true;
+      }
+    }
+  }
+
+  if (hasAudio && m_startTime)
+    return TRANSPORT_STREAM_STATE::READY;
+
+  return hasAudio ? TRANSPORT_STREAM_STATE::NOTREADY : TRANSPORT_STREAM_STATE::NONE;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2408-2465
+TRANSPORT_STREAM_STATE CDVDDemuxFFmpeg::TransportStreamVideoState()
+{
+  AVStream* st = nullptr;
+  bool hasVideo = false;
+
+  if (m_program == 0 && !m_pFormatContext->nb_programs)
+    return TRANSPORT_STREAM_STATE::NONE;
+
+  if (m_program != UINT_MAX)
+  {
+    for (unsigned int i = 0; i < m_pFormatContext->programs[m_program]->nb_stream_indexes; i++)
+    {
+      const int idx = m_pFormatContext->programs[m_program]->stream_index[i];
+      st = m_pFormatContext->streams[idx];
+      if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+      {
+        if (idx == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE &&
+            st->codecpar->extradata)
+        {
+          if (!m_startTime)
+          {
+            m_startTime =
+                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
+            m_seekStream = idx;
+          }
+          return TRANSPORT_STREAM_STATE::READY;
+        }
+        hasVideo = true;
+      }
+    }
+  }
+  else
+  {
+    for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+    {
+      st = m_pFormatContext->streams[i];
+      if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+      {
+        if (static_cast<int>(i) == m_pkt.pkt.stream_index && m_pkt.pkt.dts != AV_NOPTS_VALUE &&
+            st->codecpar->extradata)
+        {
+          if (!m_startTime)
+          {
+            m_startTime =
+                av_rescale(m_pkt.pkt.dts, st->time_base.num, st->time_base.den) - 0.000001;
+            m_seekStream = static_cast<int>(i);
+          }
+          return TRANSPORT_STREAM_STATE::READY;
+        }
+        hasVideo = true;
+      }
+    }
+  }
+
+  if (hasVideo && m_startTime)
+    return TRANSPORT_STREAM_STATE::READY;
+
+  return hasVideo ? TRANSPORT_STREAM_STATE::NOTREADY : TRANSPORT_STREAM_STATE::NONE;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2467-2480
+bool CDVDDemuxFFmpeg::IsTransportStreamReady()
+{
+  if (!m_checkTransportStream)
+    return true;
+
+  if (m_program == 0 && !m_pFormatContext->nb_programs)
+    return false;
+
+  TRANSPORT_STREAM_STATE state = TransportStreamVideoState();
+  if (state == TRANSPORT_STREAM_STATE::NONE)
+    state = TransportStreamAudioState();
+
+  return state == TRANSPORT_STREAM_STATE::READY;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2482-2494
+void CDVDDemuxFFmpeg::ResetVideoStreams()
+{
+  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+  {
+    AVStream* st = m_pFormatContext->streams[i];
+    if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+    {
+      av_freep(&st->codecpar->extradata);
+      st->codecpar->extradata_size = 0;
+    }
+  }
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2496-2552
+// 上游从 CURL 的完整 Content-Type 里解析 channels=/rate=（audio/l16;channels=2;rate=48000）。
+// input 层只给 MediaType、拿不到参数，所以保持调用方默认值 2/44100 ——
+// 这与「服务端没写参数」时上游的行为一致。
+void CDVDDemuxFFmpeg::GetL16Parameters(int& channels, int& samplerate)
+{
+  (void)channels;
+  (void)samplerate;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2251-2274
+std::string CDVDDemuxFFmpeg::GetStereoModeFromMetadata(AVDictionary* pMetadata)
+{
+  std::string stereoMode;
+
+  // matroska
+  AVDictionaryEntry* tag = av_dict_get(pMetadata, "stereo_mode", nullptr, 0);
+  if (tag && tag->value)
+    stereoMode = tag->value;
+
+  // asf / wmv
+  if (stereoMode.empty())
+  {
+    tag = av_dict_get(pMetadata, "Stereoscopic", nullptr, 0);
+    if (tag && tag->value)
+    {
+      tag = av_dict_get(pMetadata, "StereoscopicLayout", nullptr, 0);
+      if (tag && tag->value)
+        stereoMode = ConvertCodecToInternalStereoMode(tag->value, WmvToInternalStereoModeMap);
+    }
+  }
+
+  return stereoMode;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2276-2286
+std::string CDVDDemuxFFmpeg::ConvertCodecToInternalStereoMode(
+    const std::string& mode, const StereoModeConversionMap* conversionMap)
+{
+  size_t i = 0;
+  while (conversionMap[i].name)
+  {
+    if (mode == conversionMap[i].name)
+      return conversionMap[i].mode;
+    i++;
+  }
+  return "";
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2554-2570
+StreamHdrType CDVDDemuxFFmpeg::DetermineHdrType(AVStream* pStream)
+{
+  StreamHdrType hdrType = StreamHdrType::HDR_TYPE_NONE;
+
+  if (StreamSideData(pStream, AV_PKT_DATA_DOVI_CONF, nullptr))
+  {
+    hdrType = StreamHdrType::HDR_TYPE_DOLBYVISION;
+  }
+  else if (pStream->codecpar->color_trc == AVCOL_TRC_SMPTE2084)
+  {
+    hdrType = StreamHdrType::HDR_TYPE_HDR10;
+  }
+  else if (pStream->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67)
+  {
+    hdrType = StreamHdrType::HDR_TYPE_HLG;
+  }
+  // SMPTE2086 会被 ffmpeg 报成 unknown，所以再用「有没有静态元数据」兜一层
+  else if (StreamSideData(pStream, AV_PKT_DATA_MASTERING_DISPLAY_METADATA, nullptr))
+  {
+    hdrType = StreamHdrType::HDR_TYPE_HDR10;
+  }
+
+  return hdrType;
+}
+
+// 对应 DVDDemuxFFmpeg.cpp:2107-2131
+std::string CDVDDemuxFFmpeg::GetStreamCodecName(int iStreamId)
+{
+  CDemuxStream* stream = GetStream(iStreamId);
+  std::string strName;
+  if (stream)
+  {
+    // DTS 的子类型靠 profile 区分（音轨切换菜单要用）
+    if (stream->codec == AV_CODEC_ID_DTS)
+    {
+      if (stream->profile == FF_PROFILE_DTS_HD_MA)
+        return "dtshd_ma";
+      if (stream->profile == FF_PROFILE_DTS_HD_HRA)
+        return "dtshd_hra";
+      return "dca";
+    }
+
+    const AVCodec* codec = avcodec_find_decoder(stream->codec);
+    if (codec)
+      strName = avcodec_get_name(codec->id);
+  }
+  return strName;
+}
+
+
+

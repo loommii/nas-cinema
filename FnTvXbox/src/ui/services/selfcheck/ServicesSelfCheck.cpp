@@ -1,0 +1,2097 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// 服务层桌面自测（cl 直编控制台程序；带 FNT_SERVICES_SELFCHECK_MAIN 才编出 main）。
+//
+// 覆盖（对应 t67 验收项）：
+//   1) Authx：固定 nonce/timestamp/body 向量，把 C# FnAuthx 的拼接规则在测试里重算一遍；
+//      向量来源 = 用 .NET MD5 按 FnAuthx/FnApiClient 规则预生成。
+//   2) JSON：合法/非法样本（中文、转义、代理对、科学计数、大数组、深嵌套、截断）。
+//   3) 领域模型：首页分区/库/目录(parent_guid)/详情/季集/搜索/播放记录。
+//   4) 存储：session/accounts/servers/searchHistory 的键名与语义；Clear() 只删 token。
+//   5) 图片：真实 WebP 样本解码（宽高/BGRA/stride）、缓存硬上限与 LRU 淘汰、并发 ≤ 3。
+//   6) QR：规范经典样例（01234567 1-M）矩阵 + ZXing 独立参考矩阵（含哈希对照）。
+//   7) mDNS：查询报文与合成响应解析（含压缩指针）。
+//   8) IVodApi：用假 HTTP 传输层验证「每请求重签 / token 头 / Cookie / code=-2 只处理一次」。
+//
+// 素材（tmp/ 不入库）：
+//   <repo>/tmp/_apktool/res/mipmap-hdpi/ic_launcher.webp            480x480 有损
+//   <repo>/tmp/svc-ref/lossless.webp                               480x480 无损（ffmpeg 生成）
+//   <repo>/tmp/probe-test.mp4 之类不需要。
+// 用法：build-services-selfcheck.cmd [webp路径]
+
+#ifdef FNT_SERVICES_SELFCHECK_MAIN
+
+#include "ui/contracts/IVodApi.h"
+#include "ui/contracts/IUiServices.h"
+#include "ui/services/ApiCore.h"
+#include "ui/services/AssetLoader.h"
+#include "ui/services/Authx.h"
+#include "ui/services/LruCache.h"
+#include "ui/services/Json.h"
+#include "ui/services/Mdns.h"
+#include "ui/services/ModelMapper.h"
+#include "ui/services/Models.h"
+#include "ui/services/PngDecode.h"
+#include "ui/services/PosterLoader.h"
+#include "ui/services/Qr.h"
+#include "ui/services/SessionFacade.h"
+#include "ui/services/Stores.h"
+#include "ui/services/TextUtil.h"
+#include "ui/services/VodApi.h"
+#include "ui/services/WebpDecoder.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+namespace
+{
+
+int g_failures = 0;
+int g_checks = 0;
+
+void Check(bool condition, const char* what, std::string const& detail = std::string())
+{
+  ++g_checks;
+  std::printf("[%s] %s%s%s\n", condition ? "PASS" : "FAIL", what,
+              detail.empty() ? "" : " — ", detail.c_str());
+  if (!condition)
+    ++g_failures;
+}
+
+void CheckEq(std::string const& actual, std::string const& expected, const char* what)
+{
+  if (actual == expected)
+  {
+    Check(true, what);
+    return;
+  }
+  Check(false, what, "actual=[" + actual + "] expected=[" + expected + "]");
+}
+
+void Section(char const* title) { std::printf("\n== %s ==\n", title); }
+
+std::string ReadFile(std::string const& path, bool& ok)
+{
+  std::ifstream file(path, std::ios::binary);
+  if (!file)
+  {
+    ok = false;
+    return std::string();
+  }
+  std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  ok = !bytes.empty();
+  return bytes;
+}
+
+std::shared_ptr<const ui::ImageBuffer> MakeImage(int width, int height, uint8_t fill)
+{
+  auto image = std::make_shared<ui::ImageBuffer>();
+  image->width = width;
+  image->height = height;
+  image->stride = width * 4;
+  image->bgra = std::make_shared<const std::string>(static_cast<size_t>(width) * height * 4,
+                                                    static_cast<char>(fill));
+  return image;
+}
+
+// ---------------- 存储替身 ----------------
+
+class MemoryStorage final : public ui::IStorage
+{
+public:
+  bool GetString(std::string_view key, std::string& out) const override
+  {
+    auto it = values.find(std::string(key));
+    if (it == values.end())
+      return false;
+    out = it->second;
+    return true;
+  }
+  void SetString(std::string_view key, std::string const& value) override
+  {
+    values[std::string(key)] = value;
+  }
+  void Remove(std::string_view key) override { values.erase(std::string(key)); }
+  bool ReadFile(std::string_view name, std::string& out) const override
+  {
+    auto it = files.find(std::string(name));
+    if (it == files.end())
+      return false;
+    out = it->second;
+    return true;
+  }
+  bool WriteFile(std::string_view name, std::string const& data) override
+  {
+    files[std::string(name)] = data;
+    return true;
+  }
+
+  std::map<std::string, std::string> values;
+  std::map<std::string, std::string> files;
+};
+
+// ---------------- HTTP 替身 ----------------
+
+class FakeHttpClient final : public ui::IHttpClient
+{
+public:
+  struct Call
+  {
+    ui::HttpRequest request;
+  };
+
+  uint64_t SendAsync(ui::HttpRequest const& request, Callback cb) override
+  {
+    ui::HttpResponse response;
+    uint64_t id = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      calls.push_back(Call{request});
+      if (handler)
+        response = handler(request);
+      else
+        response.error = "no handler";
+      id = nextId++;
+    }
+    // 契约要求回调在工作线程；自测用同步回调（VodApi 不依赖线程切换）。
+    // 回调在锁外触发：登录链路会在回调里再发请求。
+    cb(std::move(response));
+    return id;
+  }
+
+  void Cancel(uint64_t) override {}
+
+  Call const* Find(std::string const& suffix) const
+  {
+    for (auto it = calls.rbegin(); it != calls.rend(); ++it)
+    {
+      auto const& call = *it;
+      if (call.request.url.find(suffix) != std::string::npos)
+        return &call;
+    }
+    return nullptr;
+  }
+
+  std::function<ui::HttpResponse(ui::HttpRequest const&)> handler;
+  std::vector<Call> calls;
+  std::mutex mutex;
+  uint64_t nextId = 1;
+};
+
+ui::HttpResponse JsonResponse(int code, std::string const& dataJson,
+                              std::string const& msg = std::string())
+{
+  ui::HttpResponse response;
+  response.transportOk = true;
+  response.status = 200;
+  response.body = std::string("{\"code\":") + std::to_string(code) + ",\"msg\":\"" + msg +
+                  "\",\"data\":" + (dataJson.empty() ? "null" : dataJson) + "}";
+  return response;
+}
+
+// ---------------- 海报门面的替身（t84） ----------------
+
+class FakeBitmap final : public ui::IBitmap
+{
+public:
+  FakeBitmap(int width, int height) : m_width(width), m_height(height) {}
+  int Width() const override { return m_width; }
+  int Height() const override { return m_height; }
+
+private:
+  int m_width = 0;
+  int m_height = 0;
+};
+
+class FakeBitmapFactory final : public ui::IBitmapFactory
+{
+public:
+  std::shared_ptr<ui::IBitmap> CreateFromBgra(ui::ImageBuffer const& image) override
+  {
+    ++uploads;
+    return std::make_shared<FakeBitmap>(image.width, image.height);
+  }
+  std::shared_ptr<ui::IBitmap> CreateSolid(ui::Color const&) override { return nullptr; }
+
+  std::atomic<int> uploads{0};
+};
+
+class FakeImageDecoder final : public ui::IImageDecoder
+{
+public:
+  void DecodeAsync(std::shared_ptr<const std::string> encoded, int maxWidth, int maxHeight,
+                   Callback cb) override
+  {
+    ++decodeCalls;
+    if (gateEnabled)
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      condition.wait(lock, [this]() { return gateOpen; });
+    }
+    if (delayMs > 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+    ui::ImageBuffer image;
+    image.width = 10;
+    image.height = 10;
+    image.stride = 40;
+    image.bgra = std::make_shared<const std::string>(400, 'x');
+    m_lastEncodedSize = encoded ? encoded->size() : 0;
+    if (cb)
+      cb(image);
+  }
+
+  void OpenGate()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      gateOpen = true;
+    }
+    condition.notify_all();
+  }
+
+  std::atomic<int> decodeCalls{0};
+  std::atomic<size_t> m_lastEncodedSize{0};
+  bool gateEnabled = false;
+  int delayMs = 0;
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool gateOpen = false;
+};
+
+// 最小 IUiServices 装配（Images/Qr/Discovery/Bitmaps 只做占位，VodApi 不用它们）。
+class TestServices final : public ui::IUiServices
+{
+public:
+  explicit TestServices(MemoryStorage& storage) : m_storage(storage) {}
+  ui::IHttpClient& Http() override { return http; }
+  ui::IJsonReader& Json() override { return json; }
+  ui::IStorage& Storage() override { return m_storage; }
+  ui::IImageDecoder& Images() override { return images; }
+  ui::IQrEncoder& Qr() override { return qr; }
+  ui::IServerDiscovery& Discovery() override { return discovery; }
+  ui::IBitmapFactory& Bitmaps() override { return bitmaps; }
+  ui::IPosterLoader& Posters() override { return posters; }
+
+  struct NullImages final : ui::IImageDecoder
+  {
+    void DecodeAsync(std::shared_ptr<const std::string>, int, int, Callback) override {}
+  };
+  struct NullQr final : ui::IQrEncoder
+  {
+    ui::QrMatrix Encode(std::string_view) override { return ui::QrMatrix{}; }
+  };
+  struct NullDiscovery final : ui::IServerDiscovery
+  {
+    void DiscoverAsync(int, Callback) override {}
+  };
+  struct NullBitmaps final : ui::IBitmapFactory
+  {
+    std::shared_ptr<ui::IBitmap> CreateFromBgra(ui::ImageBuffer const&) override { return nullptr; }
+    std::shared_ptr<ui::IBitmap> CreateSolid(ui::Color const&) override { return nullptr; }
+  };
+
+  FakeHttpClient http;
+  ui::services::JsonReader json;
+  MemoryStorage& m_storage;
+  NullImages images;
+  NullQr qr;
+  NullDiscovery discovery;
+  NullBitmaps bitmaps;
+  ui::NullPosterLoader posters; // 默认空实现：只验证 IUiServices::Posters 暴露面
+};
+
+// ---------------- 1) Authx ----------------
+
+void TestAuthx()
+{
+  Section("Authx 固定向量（与 C# FnAuthx 逐字节对照）");
+  ui::services::AuthxCredentials credentials;
+  credentials.apiKey = "012345678901234567890123456789";
+  credentials.apiSecret = "11111111-2222-3333-4444-555555555555";
+  ui::services::Authx authx(credentials);
+  const std::string nonce = "123456";
+  const std::string timestamp = "1700000000000";
+
+  struct Vector
+  {
+    char const* name;
+    char const* pathAndQuery;
+    char const* body;
+    char const* payload;
+    char const* expectedSign;
+  };
+  const Vector vectors[] = {
+      {"GET 无 query、无 body", "/v/api/v1/sys/config", "", "",
+       "87e00630f85a1dc1c22e21239831efcf"},
+      {"POST JSON body（ASCII）", "/v/api/v1/login", "{\"username\":\"admin\",\"password\":\"abc\"}",
+       "{\"username\":\"admin\",\"password\":\"abc\"}",
+       "4cb51fe02c3c9e0df77f356cf162df09"},
+      {"POST JSON body（UTF-8 中文）", "/v/api/v1/play/record",
+       "{\"item_guid\":\"g1\",\"title\":\"中文片名\"}",
+       "{\"item_guid\":\"g1\",\"title\":\"中文片名\"}",
+       "67672cf800f782815df6837ff27d5177"},
+      {"GET 单参数（解码后中文）", "/v/api/v1/search/list?q=%E5%AD%A6%E7%94%9F", "", "q=学生",
+       "292cc6fa8fbbfca819230cf3b9628703"},
+      {"GET 多参数（解码 + key 升序）", "/v/api/v1/tag/list?z=1&a=%E4%B8%AD%E6%96%87&m=x%20y", "",
+       "a=中文&m=x y&z=1", "aca816b20437f9679f34899489f1c550"},
+      {"GET 无 = 的项", "/v/api/v1/tag/list?flag&a=1", "", "a=1&flag",
+       "fdf8a2e3ec4ee079ece55ea93b501603"},
+      {"GET 同名参数保持相对顺序", "/v/api/v1/item/list?x=1&tag=b&tag=a", "",
+       "tag=b&tag=a&x=1", "9f50b5db63add6533e5f827f64708f85"},
+  };
+
+  for (auto const& vector : vectors)
+  {
+    // 1) 我们的实现：输入 URL 形式，解码/排序由实现负责。
+    const std::string header =
+        authx.HeaderWith(vector.pathAndQuery, vector.body, nonce, timestamp);
+    const std::string expected =
+        std::string("nonce=") + nonce + "&timestamp=" + timestamp + "&sign=" +
+        vector.expectedSign;
+    CheckEq(header, expected, (std::string("Authx 实现 — ") + vector.name).c_str());
+
+    // 2) 把 C# 的拼接规则在测试里重算一遍（payload 用预生成的期望值）：
+    const std::string pathOnly = [&]() {
+      std::string path = vector.pathAndQuery;
+      const size_t q = path.find('?');
+      if (q != std::string::npos)
+        path.resize(q);
+      return path;
+    }();
+    const std::string reference =
+        credentials.apiKey + "_" + pathOnly + "_" + nonce + "_" + timestamp + "_" +
+        ui::services::Md5Hex(vector.payload) + "_" + credentials.apiSecret;
+    CheckEq(ui::services::Md5Hex(reference), vector.expectedSign,
+            (std::string("C# 规则重算 — ") + vector.name).c_str());
+  }
+
+  // 每请求单独签名：nonce/timestamp 每次新取，不复用。
+  const std::string first = authx.Header("/v/api/v1/sys/config", "");
+  const std::string second = authx.Header("/v/api/v1/sys/config", "");
+  Check(first != second, "每请求单独签名（两次 Header 不同）", first + " / " + second);
+  const size_t nonceAt = first.find("nonce=");
+  const size_t amp = first.find('&');
+  const std::string nonceText =
+      nonceAt == std::string::npos || amp == std::string::npos
+          ? std::string()
+          : first.substr(nonceAt + 6, amp - nonceAt - 6);
+  const int nonceValue = std::atoi(nonceText.c_str());
+  Check(nonceValue >= 100000 && nonceValue <= 999999, "nonce 范围 100000..999999", nonceText);
+
+  // 工具算法已知向量。
+  CheckEq(ui::services::Md5Hex(""), "d41d8cd98f00b204e9800998ecf8427e", "MD5 空串");
+  CheckEq(ui::services::Md5Hex("abc"), "900150983cd24fb0d6963f7d28e17f72", "MD5 abc");
+  CheckEq(ui::services::Sha256Hex("abc"),
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 abc");
+  CheckEq(ui::services::Base64Encode("hello"), "aGVsbG8=", "Base64 hello");
+  CheckEq(ui::services::PercentDecode("a%20b%E4%B8%AD+"), "a b中+", "百分号解码（+ 不转空格）");
+  // 与 kodi/input/Url.cpp 的同一批固定向量（代码评审 P1-3）：两份 SortedQueryPayload
+  // 曾分叉（kodi 侧不解码 key、按编码后排序、无值项补 `=`）。这四条任何一边改坏都会红。
+  CheckEq(ui::services::SortedQueryPayload("b=2&a=1"), "a=1&b=2", "sorted: 普通键值");
+  CheckEq(ui::services::SortedQueryPayload("a%20b=1&a=2"), "a=2&a b=1",
+          "sorted: 编码 key 先解码再排");
+  CheckEq(ui::services::SortedQueryPayload("flag&a=1"), "a=1&flag", "sorted: 无值项不补等号");
+  CheckEq(ui::services::SortedQueryPayload(""), "", "sorted: 空 query");
+  CheckEq(ui::services::SortedQueryPayload("x=1&tag=b&tag=a"), "tag=b&tag=a&x=1",
+          "sorted: 同名参数保持相对顺序");
+  CheckEq(ui::services::PercentDecode("a%20"), "a ", "percent decode: 尾部 %XX");
+  CheckEq(ui::services::PercentDecode("a%2"), "a%2", "percent decode: 不完整的 %X 原样保留");
+  CheckEq(ui::services::UrlEncode("a b中/+"), "a%20b%E4%B8%AD%2F%2B", "百分号编码");
+}
+
+// ---------------- 2) JSON ----------------
+
+void TestJson()
+{
+  Section("JSON 解析");
+  {
+    auto root = ui::services::ParseJson(
+        "{\"msg\":\"\",\"code\":0,\"data\":{\"list\":[{\"guid\":\"g1\",\"title\":\"中文标题\","
+        "\"vote_average\":8.5}]}}");
+    Check(root != nullptr && root->IsObject(), "合法：顶层对象");
+    auto const* data = root ? root->Find("data") : nullptr;
+    auto const* list = data ? data->Find("list") : nullptr;
+    Check(list != nullptr && list->IsArray() && list->Size() == 1, "合法：嵌套数组");
+    auto const* item = list && list->Size() > 0 ? &list->At(0) : nullptr;
+    Check(item && item->Find("title") && item->Find("title")->AsString() == "中文标题",
+          "合法：UTF-8 中文");
+    Check(item && item->Find("vote_average") &&
+              std::fabs(item->Find("vote_average")->AsNumber() - 8.5) < 1e-9,
+          "合法：小数");
+  }
+  {
+    auto root = ui::services::ParseJson(
+        "{\"s\":\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\",\"u\":\"\\u4e2d\\u6587\","
+        "\"pair\":\"\\ud83d\\ude00\"}");
+    auto const* s = root ? root->Find("s") : nullptr;
+    Check(s && s->AsString() == "a\"b\\c/d\b\f\n\r\t", "合法：转义序列");
+    auto const* u = root ? root->Find("u") : nullptr;
+    Check(u && u->AsString() == "中文", "合法：\\uXXXX");
+    auto const* pair = root ? root->Find("pair") : nullptr;
+    Check(pair && pair->AsString() == "\xF0\x9F\x98\x80", "合法：代理对 → UTF-8");
+  }
+  {
+    auto root = ui::services::ParseJson("{\"a\":1e3,\"b\":-2.5E-2,\"c\":0.0,\"d\":-0}");
+    Check(root && root->Find("a")->AsNumber() == 1000.0, "合法：1e3");
+    Check(root && std::fabs(root->Find("b")->AsNumber() + 0.025) < 1e-12, "合法：-2.5E-2");
+    Check(root && root->Find("c")->AsNumber() == 0.0, "合法：0.0");
+  }
+  {
+    // 深嵌套（20 层）
+    std::string text;
+    for (int i = 0; i < 20; ++i)
+      text += "{\"a\":";
+    text += "1";
+    for (int i = 0; i < 20; ++i)
+      text += "}";
+    Check(ui::services::ParseJson(text) != nullptr, "合法：20 层嵌套");
+  }
+  {
+    // 大数组 100000 项
+    std::string text = "[";
+    for (int i = 0; i < 100000; ++i)
+    {
+      if (i)
+        text += ',';
+      text += std::to_string(i);
+    }
+    text += "]";
+    auto root = ui::services::ParseJson(text);
+    Check(root && root->IsArray() && root->Size() == 100000, "合法：100000 元素数组");
+    Check(root && root->At(99999).AsNumber() == 99999.0, "合法：大数组末元素");
+  }
+
+  struct Invalid
+  {
+    char const* name;
+    char const* text;
+  };
+  const Invalid invalid[] = {
+      {"空串", ""},
+      {"未闭合对象", "{"},
+      {"尾逗号数组", "[1,]"},
+      {"缺值", "{\"a\":}"},
+      {"尾逗号对象", "{\"a\":1,}"},
+      {"坏字面量", "tru"},
+      {"短 \\u", "\"\\u12\""},
+      {"多余尾随", "{\"a\":1} x"},
+      {"字符串内裸换行", "\"a\nb\""},
+      {"前导 +", "+1"},
+      {"前导零", "01"},
+      {"缺小数位", "1."},
+      {"缺整数位", ".5"},
+      {"孤立低代理", "\"\\udc00\""},
+      {"坏转义", "\"\\q\""},
+  };
+  for (auto const& sample : invalid)
+    Check(ui::services::ParseJson(sample.text) == nullptr, sample.name);
+
+  std::string deep;
+  for (int i = 0; i < 300; ++i)
+    deep += '[';
+  Check(ui::services::ParseJson(deep) == nullptr, "非法：超深嵌套不崩");
+
+  std::string binary("\x00\x01\xFF\xFE" "{}", 6);
+  Check(ui::services::ParseJson(binary) == nullptr, "非法：二进制垃圾不崩");
+}
+
+// ---------------- 3) 领域模型 ----------------
+
+void TestModels()
+{
+  Section("领域模型映射");
+  {
+    auto libs = ui::services::ParseJson(
+        "[{\"guid\":\"lib1\",\"title\":\"电影库\",\"posters\":[\"/p1.webp\",\"/p2.webp\"]}]");
+    auto mapped = ui::services::MapLibraries(libs.get());
+    Check(mapped.size() == 1 && mapped[0].guid == "lib1" && mapped[0].title == "电影库" &&
+              mapped[0].posters.size() == 2,
+          "库列表字段");
+  }
+  {
+    auto data = ui::services::ParseJson(
+        "{\"total\":12,\"mdb_name\":\"其他视频\",\"mdb_category\":\"Others\",\"list\":["
+        "{\"guid\":\"d1\",\"title\":\"目录 A\",\"type\":\"Directory\","
+        "\"poster_list\":[\"/a.webp\",\"/b.webp\"],\"parent_guid\":\"p1\"},"
+        "{\"guid\":\"v1\",\"title\":\"影片 B\",\"type\":\"Video\",\"poster\":\"/v.webp\","
+        "\"release_date\":\"2023-05-01\",\"duration\":7200,\"watch\":1,\"watched\":true,"
+        "\"is_favorite\":1,\"vote_average\":\"8.5\","
+        "\"media_stream\":{\"resolutions\":[\"4K\",\"1080P\"]}}]}");
+    auto page = ui::services::MapItemPage(data.get());
+    Check(page.total == 12 && page.title == "其他视频" && page.category == "Others", "分页头字段");
+    Check(page.items.size() == 2, "目录列表条目数");
+    Check(page.items[0].IsDirectory() && page.items[0].parentGuid == "p1" &&
+              page.items[0].posterList.size() == 2,
+          "目录条目（parent_guid + poster_list）");
+    Check(page.items[1].type == "Video" && page.items[1].duration == 7200 &&
+              page.items[1].watched && page.items[1].favorite &&
+              std::fabs(page.items[1].voteAverage - 8.5) < 1e-9 &&
+              page.items[1].releaseDate == "2023-05-01" &&
+              page.items[1].resolutions.size() == 2,
+          "视频条目字段");
+  }
+  {
+    auto detail = ui::services::ParseJson(
+        "{\"guid\":\"g1\",\"title\":\"详情\",\"type\":\"TV\",\"overview\":\"简介\","
+        "\"posters\":\"/p.webp\",\"backdrops\":\"/b.webp\",\"release_date\":\"2021-09-01\","
+        "\"logos\":\"/l.webp\",\"ancestor_name\":\"动漫\",\"original_title\":\"Original\","
+        "\"production_countries\":[\"JP\"],\"number_of_seasons\":2,"
+        "\"local_number_of_seasons\":1,\"local_number_of_episodes\":5,\"play_item_guid\":\"e1\","
+        "\"can_play\":1,"
+        "\"runtime\":112,\"content_ratings\":\"PG-13\",\"vote_average\":\"7.2\","
+        "\"is_watched\":1,\"is_favorite\":true,\"genres\":[{\"id\":\"1\",\"name\":\"剧情\"},12],"
+        "\"media_stream\":{\"resolutions\":[\"1080P\"]}}");
+    auto item = ui::services::MapMediaItem(*detail);
+    Check(item.title == "详情" && item.type == "TV" && item.overview == "简介", "详情基本字段");
+    Check(item.genreNames.size() == 1 && item.genreNames[0] == "剧情" && item.genreIds.size() == 2,
+          "详情 genres（对象 name + 数字 id）");
+    Check(static_cast<int>(item.runtimeMinutes) == 112 && item.contentRating == "PG-13",
+          "详情 runtime/content_ratings");
+    Check(std::fabs(item.voteAverage - 7.2) < 1e-9, "详情 vote_average 字符串");
+    Check(item.watched && item.favorite, "详情看/收藏标记");
+    Check(item.logo == "/l.webp" && item.ancestorName == "动漫" &&
+              item.originalTitle == "Original" && item.productionCountries.size() == 1 &&
+              item.productionCountries[0] == "JP",
+          "详情 TV 页字段（logos/ancestor/original/countries）");
+    Check(item.numberOfSeasons == 2 && item.localNumberOfSeasons == 1 &&
+              item.localNumberOfEpisodes == 5 && item.playItemGuid == "e1" && item.canPlay,
+          "详情 TV 页季集字段（local_seasons/local_episodes/play_item/can_play）");
+  }
+  {
+    auto values = ui::services::ParseJson(
+        "{\"a\":\"8.5\",\"b\":8.5,\"c\":\"0\",\"d\":\" 8.5 \",\"e\":\"+8.5\","
+        "\"f\":\"1e2\",\"g\":\"nan\",\"h\":\"abc\",\"i\":\"1e999\"}");
+    auto num = [&values](char const* key) {
+      return ui::services::json::NumText(values.get(), key);
+    };
+    Check(std::fabs(num("a") - 8.5) < 1e-9, "NumText：字符串小数");
+    Check(std::fabs(num("b") - 8.5) < 1e-9, "NumText：JSON number");
+    Check(num("c") == 0.0, "NumText：字符串 0");
+    Check(std::fabs(num("d") - 8.5) < 1e-9, "NumText：首尾空白");
+    Check(std::fabs(num("e") - 8.5) < 1e-9, "NumText：正号");
+    Check(std::fabs(num("f") - 100.0) < 1e-9, "NumText：科学计数");
+    Check(num("g") == 0.0 && num("h") == 0.0 && num("i") == 0.0,
+          "NumText：非法/非有限/溢出归零");
+  }
+  {
+    auto seasons = ui::services::ParseJson(
+        "[{\"guid\":\"s1\",\"title\":\"\",\"season_number\":2,\"poster\":\"/s.webp\"}]");
+    auto mapped = ui::services::MapSeasons(seasons.get());
+    Check(mapped.size() == 1 && mapped[0].seasonNumber == 2 && mapped[0].guid == "s1", "季列表");
+    auto episodes = ui::services::ParseJson(
+        "[{\"guid\":\"e1\",\"title\":\"第一集\",\"episode_number\":1,\"duration\":2700,"
+        "\"is_watched\":1,\"poster\":\"/e.webp\"}]");
+    auto eps = ui::services::MapEpisodes(episodes.get());
+    Check(eps.size() == 1 && eps[0].episodeNumber == 1 && eps[0].duration == 2700 &&
+              eps[0].watched,
+          "集列表");
+  }
+  {
+    auto search = ui::services::ParseJson(
+        "{\"list\":[{\"guid\":\"x1\",\"title\":\"搜索结果\",\"type\":\"Movie\","
+        "\"ancestor_name\":\"电影库\",\"poster\":\"/x.webp\"}]}");
+    // 搜索接口有时返回数组、有时 {list}；两种都要覆盖。
+    auto direct = ui::services::ParseJson(
+        "[{\"guid\":\"x2\",\"title\":\"直接数组\",\"type\":\"Movie\",\"poster\":\"/y.webp\"}]");
+    Check(ui::services::MapSearchResult(search.get()).items.size() == 1, "搜索 {list}");
+    Check(ui::services::MapSearchResult(direct.get()).items.size() == 1, "搜索数组");
+  }
+  {
+    auto records = ui::services::ParseJson(
+        "[{\"guid\":\"c1\",\"title\":\"继续看\",\"poster\":\"/c.webp\",\"ts\":123,"
+        "\"watched\":1,\"is_favorite\":1}]");
+    auto mapped = ui::services::MapPlayRecords(records.get());
+    Check(mapped.size() == 1 && mapped[0].ts == 123 && mapped[0].watched && mapped[0].favorite,
+          "播放记录");
+  }
+  {
+    auto libraries = ui::services::ParseJson("[{\"guid\":\"lib1\",\"title\":\"电影库\"}]");
+    auto plays = ui::services::ParseJson("[{\"guid\":\"c1\",\"title\":\"继续看\"}]");
+    auto fav = ui::services::ParseJson("{\"movieCount\":1,\"tvCount\":2,\"epiCount\":3,"
+                                       "\"personCount\":4}");
+    auto home = ui::services::MapHome(libraries.get(), plays.get(), fav.get());
+    Check(home.libraries.size() == 1 && home.continueWatching.size() == 1 &&
+              home.favoriteCount == 10,
+          "首页分区聚合");
+  }
+}
+
+// ---------------- 4) 存储 ----------------
+
+void TestStores()
+{
+  Section("存储（键名与 C# 版一致）");
+  MemoryStorage storage;
+  ui::services::SessionStore session(storage);
+  int savedCount = 0;
+  session.SetSavedHandler([&savedCount]() { ++savedCount; });
+
+  Check(session.Host().empty() && session.Token().empty() && !session.HasSession(), "初始为空");
+  session.Save("http://192.168.1.10:45346", "alice", "token-1");
+  Check(storage.values[ui::services::kKeyHost] == "http://192.168.1.10:45346",
+        "Save 写 fn_host");
+  Check(storage.values[ui::services::kKeyToken] == "token-1", "Save 写 fn_token");
+  Check(savedCount == 1, "Save 触发 Saved 事件（复位 token 失效标记）");
+
+  session.Clear();
+  Check(session.Host() == "http://192.168.1.10:45346" && session.User() == "alice",
+        "Clear 保留 host/user（N2）");
+  Check(session.Token().empty(), "Clear 只删 token");
+  Check(savedCount == 1, "Clear 不触发 Saved 事件");
+
+  session.UpdateToken("token-2");
+  Check(session.Token() == "token-2", "UpdateToken");
+
+}
+
+// ---------------- 8) IVodApi（假传输层） ----------------
+
+std::string ExtractHeader(ui::HttpRequest const& request, std::string const& name)
+{
+  for (auto const& header : request.headers)
+  {
+    if (header.first == name)
+      return header.second;
+  }
+  return std::string();
+}
+
+void TestVodApi()
+{
+  Section("IVodApi（假 HTTP 传输层）");
+  MemoryStorage storage;
+  TestServices services(storage);
+  auto session = ui::CreateSession(services);
+  ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+  auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+
+  std::atomic<int> authFailedCount{0};
+  api->SetAuthFailedHandler([&authFailedCount]() { ++authFailedCount; });
+
+  services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+    if (request.url.find("/v/api/v1/sys/version") != std::string::npos)
+      return JsonResponse(0, "{\"version\":\"0.9.8\"}");
+    if (request.url.find("/v/api/v1/sys/config") != std::string::npos)
+      return JsonResponse(0, "{\"server_name\":\"fnOS\"}");
+    if (request.url.find("/v/api/v2/user/loginByPassword") != std::string::npos)
+    {
+      // 密码必须是 SHA-256 小写十六进制（v2 协议）
+      if (request.body.find(ui::services::Sha256Hex("pw")) != std::string::npos)
+        return JsonResponse(0, "{\"token\":\"tok1\",\"valid\":true}");
+      return JsonResponse(-1, "null", "Invalid Params");
+    }
+    if (request.url.find("/v/api/v1/mediadb/list") != std::string::npos)
+      return JsonResponse(
+          0, "[{\"guid\":\"lib1\",\"title\":\"电影库\",\"category\":\"Movie\",\"posters\":[\"/p.webp\"]}]");
+    if (request.url.find("/v/api/v1/play/list") != std::string::npos)
+      return JsonResponse(0, "[{\"guid\":\"c1\",\"title\":\"继续看\",\"poster\":\"/c.webp\"}]");
+    if (request.url.find("/v/api/v1/item/list") != std::string::npos)
+      return JsonResponse(0,
+                          "{\"total\":2,\"list\":[{\"guid\":\"g1\",\"title\":\"影片\","
+                          "\"type\":\"Movie\",\"poster\":\"/g.webp\","
+                          "\"media_stream\":{\"resolutions\":[\"4K\"]}}]}");
+    if (request.url.find("/v/api/v1/favorite/list") != std::string::npos)
+      return JsonResponse(0, "{\"total\":1,\"list\":[]}");
+    if (request.url.find("/v/api/v1/item/g1") != std::string::npos)
+      return JsonResponse(0,
+                          "{\"guid\":\"g1\",\"title\":\"影片\",\"type\":\"TV\",\"overview\":\"简介\","
+                          "\"posters\":\"/g.webp\",\"backdrops\":\"/b.webp\","
+                          "\"logos\":\"/l.webp\",\"ancestor_name\":\"动漫\","
+                          "\"original_title\":\"Original\",\"production_countries\":[\"JP\"],"
+                          "\"release_date\":\"2022-01-02\",\"air_date\":\"2022-01-03\","
+                          "\"number_of_seasons\":2,\"local_number_of_seasons\":1,"
+                          "\"local_number_of_episodes\":5,\"play_item_guid\":\"e1\","
+                          "\"can_play\":1,\"vote_average\":8.0}");
+    if (request.url.find("/v/api/v1/season/list/g1") != std::string::npos)
+      return JsonResponse(0, "[{\"guid\":\"s1\",\"season_number\":1,\"vote_average\":\"4\"}]");
+    if (request.url.find("/v/api/v1/episode/list/s1") != std::string::npos)
+      return JsonResponse(0, "[{\"guid\":\"e1\",\"episode_number\":3,\"duration\":1500}]");
+    if (request.url.find("/v/api/v1/search/list") != std::string::npos)
+      return JsonResponse(0, "[{\"guid\":\"x1\",\"title\":\"搜索\",\"poster\":\"/x.webp\"}]");
+    if (request.url.find("/v/api/v1/play/info") != std::string::npos)
+      return JsonResponse(0,
+                          "{\"media_guid\":\"m1\",\"ts\":12.5,\"video_guid\":\"v1\","
+                          "\"audio_guid\":\"a1\",\"subtitle_guid\":\"_no_display_\","
+                          "\"direct_link_audio_index\":2,\"parent_guid\":\"s1\","
+                          "\"type\":\"Episode\","
+                          "\"play_config\":{\"skip_opening\":90,\"skip_ending\":45},"
+                          "\"item\":{\"duration\":7200,\"watched_ts\":12.5,"
+                          "\"title\":\"集名\",\"tv_title\":\"剧名\",\"episode_number\":3,"
+                          "\"season_number\":2,\"number_of_seasons\":4}}");
+    if (request.url.find("/v/api/v1/favorite/sum") != std::string::npos)
+      return JsonResponse(0, "{\"movieCount\":1,\"tvCount\":2}");
+    if (request.url.find("/v/api/v1/user/info") != std::string::npos)
+    {
+      if (ExtractHeader(request, "Authorization").find("expired") != std::string::npos)
+        return JsonResponse(-2, "null", "Auth Failed");
+      return JsonResponse(0, "{\"username\":\"alice\",\"is_admin\":1}");
+    }
+    if (request.url.find("/v/api/v1/person/list/g1") != std::string::npos)
+      return JsonResponse(0,
+                          "{\"list\":[{\"person_guid\":\"p1\",\"name\":\"演员\","
+                          "\"role\":\"主角\",\"profile_path\":\"/a.webp\"}]}");
+    return JsonResponse(0, "null");
+  };
+
+  // 登录（v2 + SHA-256），成功后写 session 与服务器簿记。
+  bool loginDone = false;
+  api->LoginAsync("192.168.1.10:45346", "alice", "pw",
+                  [&loginDone](ui::ApiResult result) { loginDone = result.transportOk && result.code == 0; });
+  Check(loginDone, "登录成功");
+  {
+    auto const* loginRequest = services.http.Find("/v/api/v2/user/loginByPassword");
+    Check(loginRequest &&
+              ExtractHeader(loginRequest->request, "Content-Type").find("application/json") !=
+                  std::string::npos,
+          "POST 带 Content-Type: application/json");
+  }
+  auto const* loginCall = services.http.Find("/v/api/v2/user/loginByPassword");
+  Check(loginCall != nullptr, "登录走 v2（服务器 0.9.8 ≥ 0.9.5）");
+  if (loginCall)
+  {
+    Check(loginCall->request.method == "POST" && !loginCall->request.body.empty(), "登录 POST body");
+    Check(ExtractHeader(loginCall->request, "Cookie") == "mode=relay", "Cookie: mode=relay");
+    Check(!ExtractHeader(loginCall->request, "Authx").empty(), "登录请求带 Authx");
+  }
+  Check(session->Host() == "192.168.1.10:45346", "ISession::Host 不含 scheme", session->Host());
+  Check(session->User() == "alice" && session->HasToken(), "登录写入 host/user/token");
+  Check(storage.values[ui::services::kKeyHost] == "http://192.168.1.10:45346",
+        "底层存储沿用 C# 的带 scheme 形态");
+  Check(storage.values[ui::services::kKeyToken] == "tok1", "token 已保存");
+
+  // 每请求重签 + 请求头：用记录下来的 nonce/timestamp 重算签名。
+  api->GetUserInfoAsync([](ui::ApiResult, ui::UserInfo) {});
+  auto const* infoCall = services.http.Find("/v/api/v1/user/info");
+  Check(infoCall != nullptr, "user/info 已发出");
+  if (infoCall)
+  {
+    const std::string authx = ExtractHeader(infoCall->request, "Authx");
+    const size_t nonceAt = authx.find("nonce=");
+    const size_t tsAt = authx.find("&timestamp=");
+    const size_t signAt = authx.find("&sign=");
+    Check(nonceAt == 0 && tsAt != std::string::npos && signAt != std::string::npos,
+          "Authx 头格式 nonce=…&timestamp=…&sign=…", authx);
+    if (nonceAt == 0 && tsAt != std::string::npos && signAt != std::string::npos)
+    {
+      const std::string nonce = authx.substr(6, tsAt - 6);
+      const std::string timestamp = authx.substr(tsAt + 11, signAt - tsAt - 11);
+      const std::string expected = ui::services::Authx(credentials)
+                                       .HeaderWith("/v/api/v1/user/info", "", nonce, timestamp);
+      CheckEq(authx, expected, "Authx 与按记录值重算一致（每请求签名）");
+    }
+    Check(ExtractHeader(infoCall->request, "Authorization") == "tok1", "Authorization 带 token");
+    Check(ExtractHeader(infoCall->request, "Content-Type").empty(), "GET 不带 Content-Type");
+  }
+
+  // 浏览：首页分区、库、目录、详情、季集、搜索、播放记录、播放地址。
+  {
+    bool done = false;
+    std::vector<ui::MediaSection> sections;
+    api->GetHomeSectionsAsync([&](ui::ApiResult result, std::vector<ui::MediaSection> value) {
+      done = result.code == 0;
+      sections = std::move(value);
+    });
+    Check(done && sections.size() == 2, "首页分区数（继续播放 + 库）");
+    if (sections.size() == 2)
+    {
+      Check(sections[0].title == "继续播放" && sections[0].items.size() == 1, "继续播放分区");
+      Check(sections[1].title == "电影库" && sections[1].items.size() == 1, "库分区");
+      Check(sections[1].items[0].posterUrl ==
+                "http://192.168.1.10:45346/v/api/v1/sys/img/g.webp?w=400",
+            "卡片海报 URL（host + sys/img + w=400）", sections[1].items[0].posterUrl);
+      Check(sections[1].items[0].badge == "4K", "分辨率角标 4K");
+    }
+  }
+  {
+    bool done = false;
+    std::vector<ui::MediaCard> cards;
+    api->GetMediaLibrariesAsync([&](ui::ApiResult result, std::vector<ui::MediaCard> value) {
+      done = result.code == 0;
+      cards = std::move(value);
+    });
+    Check(done && cards.size() == 1 && cards[0].title == "电影库", "库列表（mediadb/list）");
+    Check(cards.size() == 1 && cards[0].libraryKind == ui::LibraryKind::Movie,
+          "库列表带 category → LibraryKind");
+  }
+  {
+    bool done = false;
+    std::vector<ui::MediaCard> cards;
+    ui::ItemListQuery query = ui::MakeFolderQuery("d1");
+    api->GetItemsAsync(query, [&](ui::ApiResult result, std::vector<ui::MediaCard> value, int) {
+      done = result.code == 0;
+      cards = std::move(value);
+    });
+    auto const* call = services.http.Find("/v/api/v1/item/list");
+    Check(done && cards.size() == 1, "目录列表");
+    Check(call && call->request.body.find("\"parent_guid\":\"d1\"") != std::string::npos,
+          "目录列表 body 用 parent_guid（AGENTS 规则 7c）", call ? call->request.body : "");
+    Check(call && call->request.body.find("ancestor_guid") == std::string::npos,
+          "目录列表不带 ancestor_guid");
+    Check(call && call->request.body.find("exclude_grouped_video") == std::string::npos,
+          "目录列表不带 exclude_grouped_video");
+  }
+  {
+    // 首页每库行：官方 body 是五类 type + exclude + page_size 22 + create_time/DESC。
+    bool done = false;
+    api->GetItemsAsync(ui::MakeHomeRowQuery("lib1"),
+                       [&](ui::ApiResult result, std::vector<ui::MediaCard>, int) {
+                         done = result.code == 0;
+                       });
+    auto const* call = services.http.Find("/v/api/v1/item/list");
+    const std::string body = call ? call->request.body : "";
+    Check(done, "首页每库行请求成功");
+    Check(body.find("\"ancestor_guid\":\"lib1\"") != std::string::npos,
+          "首页行 body 用 ancestor_guid", body);
+    Check(body.find("\"type\":[\"Directory\",\"Movie\",\"Video\",\"TV\",\"LiveChannel\"]") !=
+              std::string::npos,
+          "首页行 tags.type 五类", body);
+    Check(body.find("\"exclude_grouped_video\":1") != std::string::npos,
+          "首页行 exclude_grouped_video=1", body);
+    Check(body.find("\"page_size\":22") != std::string::npos, "首页行 page_size=22", body);
+    Check(body.find("\"sort_column\":\"create_time\",\"sort_type\":\"DESC\"") != std::string::npos,
+          "首页行 create_time/DESC", body);
+  }
+  {
+    bool done = false;
+    api->GetItemsAsync(ui::MakeLibraryRootQuery("lib1", ui::LibraryKind::Tv),
+                       [&](ui::ApiResult result, std::vector<ui::MediaCard>, int) {
+                         done = result.code == 0;
+                       });
+    auto const* call = services.http.Find("/v/api/v1/item/list");
+    const std::string body = call ? call->request.body : "";
+    Check(done, "库根请求成功");
+    Check(body.find("\"type\":[\"Movie\",\"TV\",\"Directory\",\"Video\"]") != std::string::npos,
+          "库根 tags.type 四类", body);
+    Check(body.find("\"exclude_grouped_video\":1") != std::string::npos,
+          "库根 exclude_grouped_video=1", body);
+    Check(body.find("\"page_size\":50") != std::string::npos, "库根 page_size=50", body);
+  }
+  {
+    bool done = false;
+    api->GetItemsAsync(ui::MakeCategoryQuery("Video"),
+                       [&](ui::ApiResult result, std::vector<ui::MediaCard>, int) {
+                         done = result.code == 0;
+                       });
+    auto const* call = services.http.Find("/v/api/v1/item/list");
+    const std::string body = call ? call->request.body : "";
+    Check(done, "分类「其他」请求成功");
+    Check(body.find("\"type\":[\"Directory\",\"Video\"]") != std::string::npos,
+          "分类「其他」tags.type 两类", body);
+    Check(body.find("\"exclude_grouped_video\":1") != std::string::npos,
+          "分类「其他」exclude_grouped_video=1", body);
+    Check(body.find("ancestor_guid") == std::string::npos &&
+              body.find("parent_guid") == std::string::npos,
+          "分类「其他」不带 guid", body);
+  }
+  {
+    // 收藏列表：官方 `favorite/list` 只认 `tags.type`（字符串数组）；顶层 type 会被忽略。
+    // 排序走 `sort_column`/`sort_type`（官方 `C1909o30.c`），与 item/list 同一套字段名。
+    bool done = false;
+    api->GetFavoriteListAsync("Movie", 1, 50, ui::LibrarySort::Name, true, {},
+                              [&](ui::ApiResult result, std::vector<ui::MediaCard>, int total) {
+                                done = result.code == 0 && total == 1;
+                              });
+    auto const* call = services.http.Find("/v/api/v1/favorite/list");
+    const std::string body = call ? call->request.body : "";
+    Check(done, "收藏列表请求成功");
+    Check(body.find("\"tags\":{\"type\":[\"Movie\"]}") != std::string::npos,
+          "收藏列表 body：type 放进 tags 且是字符串数组（服务端按它过滤）", body);
+    Check(body.find("\"type\":\"Movie\"") == std::string::npos,
+          "收藏列表 body：type 不在顶层（顶层会被忽略）", body);
+    Check(body.find("\"sort_column\":\"sort_title\",\"sort_type\":\"ASC\"") != std::string::npos,
+          "收藏列表 body：排序字段/方向来自调用方（按标题升序）", body);
+
+    bool allDone = false;
+    api->GetFavoriteListAsync("", 1, 50, ui::LibrarySort::DateAdded, false, {},
+                              [&](ui::ApiResult result, std::vector<ui::MediaCard>, int total) {
+                                allDone = result.code == 0 && total == 1;
+                              });
+    auto const* allCall = services.http.Find("/v/api/v1/favorite/list");
+    Check(allDone, "收藏列表（全部）请求成功");
+    Check(allCall && allCall->request.body.find("\"tags\"") == std::string::npos,
+          "收藏列表 body：全部不带 tags（返回全部收藏）",
+          allCall ? allCall->request.body : "");
+    Check(allCall &&
+              allCall->request.body.find("\"sort_column\":\"create_time\",\"sort_type\":\"DESC\"") !=
+                  std::string::npos,
+          "收藏列表 body：默认按收藏日期降序",
+          allCall ? allCall->request.body : "");
+  }
+  {
+    bool done = false;
+    ui::MediaDetail detail;
+    api->GetItemDetailAsync("g1", [&](ui::ApiResult result, ui::MediaDetail value) {
+      done = result.code == 0;
+      detail = std::move(value);
+    });
+    Check(done && detail.title == "影片" && detail.type == "TV" && detail.year == 2022 &&
+              std::fabs(detail.rating - 8.0) < 1e-9,
+          "详情字段");
+    Check(detail.posterUrl.find("/sys/img/g.webp?w=400") != std::string::npos &&
+              detail.backdropUrl.find("/sys/img/b.webp?w=1920") != std::string::npos,
+          "详情海报/背景 URL");
+    Check(detail.logoUrl.find("/sys/img/l.webp") != std::string::npos &&
+              detail.ancestorName == "动漫" && detail.originalTitle == "Original" &&
+              detail.countries.size() == 1 && detail.countries[0] == "JP",
+          "详情 TV 页字段（logo/ancestor/original/countries）");
+    Check(detail.numberOfSeasons == 2 && detail.localNumberOfSeasons == 1 &&
+              detail.localNumberOfEpisodes == 5 && detail.playItemGuid == "e1" &&
+              detail.canPlay && detail.year == 2022,
+          "详情 TV 页季集字段（local_seasons/local_episodes/play_item/can_play）");
+  }
+  {
+    bool done = false;
+    std::vector<ui::MediaCard> seasons;
+    api->GetSeasonsAsync("g1", [&](ui::ApiResult result, std::vector<ui::MediaCard> value) {
+      done = result.code == 0;
+      seasons = std::move(value);
+    });
+    Check(done && seasons.size() == 1 && seasons[0].title == "第 1 季", "季列表（标题回退）");
+    Check(done && seasons.size() == 1 && seasons[0].type == "Season" &&
+              std::fabs(seasons[0].rating - 4.0) < 1e-9,
+          "季卡：type=Season + vote_average 映射");
+    bool episodesDone = false;
+    std::vector<ui::EpisodeItem> episodes;
+    api->GetEpisodesAsync("s1", [&](ui::ApiResult result, std::vector<ui::EpisodeItem> value) {
+      episodesDone = result.code == 0;
+      episodes = std::move(value);
+    });
+    Check(episodesDone && episodes.size() == 1 && episodes[0].index == 3, "集列表");
+  }
+  {
+    bool done = false;
+    std::vector<ui::MediaCard> cards;
+    api->SearchAsync("学生", [&](ui::ApiResult result, std::vector<ui::MediaCard> value) {
+      done = result.code == 0;
+      cards = std::move(value);
+    });
+    Check(done && cards.size() == 1, "搜索");
+    auto const* call = services.http.Find("/v/api/v1/search/list");
+    Check(call && call->request.url.find("q=%E5%AD%A6%E7%94%9F") != std::string::npos,
+          "搜索 q 用 UTF-8 百分号编码（签名按解码后的值）", call ? call->request.url : "");
+  }
+  {
+    bool done = false;
+    std::vector<ui::MediaCard> cards;
+    api->GetPlayListAsync([&](ui::ApiResult result, std::vector<ui::MediaCard> value) {
+      done = result.code == 0;
+      cards = std::move(value);
+    });
+    Check(done && cards.size() == 1, "继续观看列表");
+  }
+  {
+    bool done = false;
+    ui::PlayUrl play;
+    ui::PlayInfoRequest request;
+    request.itemGuid = "g1";
+    request.mediaGuid = "m1";
+    request.videoGuid = "v1";
+    request.audioGuid = "a1";
+    request.subtitleGuid = "sub2";
+    api->GetPlayUrlAsync(request, [&](ui::ApiResult result, ui::PlayUrl value) {
+      done = result.code == 0;
+      play = std::move(value);
+    });
+    Check(done && play.url == "http://192.168.1.10:45346/v/api/v1/media/range/m1",
+          "播放地址 = host + media/range/{media_guid}", play.url);
+    Check(play.startMs == 12500, "续播起点 ts(秒) → startMs(毫秒)");
+    Check(play.mediaGuid == "m1" && play.videoGuid == "v1" && play.audioGuid == "a1" &&
+              play.subtitleGuid == "_no_display_" && play.directLinkAudioIndex == 2 &&
+              play.durationSec == 7200,
+          "play/info 会话字段（上报用）");
+    Check(play.parentGuid == "s1", "play/info parent_guid（选集 tab 判据）");
+    Check(play.type == "Episode" && play.skipOpeningSec == 90 && play.skipEndingSec == 45,
+          "play/info type + play_config（片头/片尾跳过）");
+    Check(play.itemTitle == "集名" && play.tvTitle == "剧名" && play.episodeNumber == 3 &&
+              play.seasonNumber == 2 && play.numberOfSeasons == 4,
+          "play/info item 标题字段（播放页两行）");
+    bool hasToken = false;
+    for (auto const& header : play.headers)
+      hasToken = hasToken || (header.first == "Authorization" && header.second == "tok1");
+    Check(hasToken, "播放头带 Authorization");
+    // 官方 `PlayInfoRequest` 的 5 个 guid 必须原样进 body（详情页的音轨/字幕选择靠它上报，
+    // 起播后再在客户端切轨已经晚了）。
+    auto const* infoCall = services.http.Find("/v/api/v1/play/info");
+    const std::string infoBody = infoCall ? infoCall->request.body : std::string();
+    Check(infoBody.find("\"item_guid\":\"g1\"") != std::string::npos &&
+              infoBody.find("\"media_guid\":\"m1\"") != std::string::npos &&
+              infoBody.find("\"video_guid\":\"v1\"") != std::string::npos &&
+              infoBody.find("\"audio_guid\":\"a1\"") != std::string::npos &&
+              infoBody.find("\"subtitle_guid\":\"sub2\"") != std::string::npos,
+          "play/info body 带 5 个 guid（官方 PlayInfoRequest）", infoBody);
+  }
+  {
+    // 续播夹逼：watched_ts == duration（看完重播）时从 0 起（官方 PlayInfoModel.getStartTimestamp）。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/play/info") != std::string::npos)
+        return JsonResponse(0, "{\"media_guid\":\"m1\",\"ts\":7200,"
+                               "\"item\":{\"duration\":7200,\"watched_ts\":7200}}");
+      return JsonResponse(0, "null");
+    };
+    ui::PlayUrl play;
+    ui::PlayInfoRequest request;
+    request.itemGuid = "g1";
+    api->GetPlayUrlAsync(request, [&](ui::ApiResult, ui::PlayUrl value) {
+      play = std::move(value);
+    });
+    Check(play.startMs == 0 && play.durationSec == 7200,
+          "续播夹逼：watched_ts >= duration 时从 0 起");
+    // 恢复默认 handler，后面的用例（收藏计数等）仍按原响应走。
+    services.http.handler = defaultHandler;
+  }
+  {
+    // 多媒体文件条目：`stream/list` 把每个文件的音轨/字幕都返回，必须按 media_guid 过滤
+    // （官方 `MediaStreamInfoModel.subtitleData/audioData`）。素材取自实机：
+    // 一集两个文件（TV 放送版 / 限制解除版），各带 2 条字幕、1 条音轨。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/stream/list/g2") != std::string::npos)
+        return JsonResponse(0, R"({
+          "video_streams":[
+            {"guid":"vf0","media_guid":"mfile0","codec_name":"h264","resolution_type":"1080p","height":1080,"bps":5000000},
+            {"guid":"vf1","media_guid":"mfile1","codec_name":"h264","resolution_type":"1080p","height":1080,"bps":4000000}],
+          "audio_streams":[
+            {"guid":"af0","media_guid":"mfile0","language":"jpn","is_default":1,"index":1},
+            {"guid":"af1","media_guid":"mfile1","language":"jpn","is_default":1,"index":1}],
+          "subtitle_streams":[
+            {"guid":"sf0a","media_guid":"mfile0","language":"chi","format":"mov_text","is_default":1,"index":2},
+            {"guid":"sf1a","media_guid":"mfile1","language":"chi","format":"mov_text","is_default":1,"index":2},
+            {"guid":"sf0b","media_guid":"mfile0","language":"chi","format":"mov_text","is_default":0,"index":3,"title":" 1"},
+            {"guid":"sf1b","media_guid":"mfile1","language":"chi","format":"mov_text","is_default":0,"index":3,"title":" 1"}],
+          "files":[
+            {"guid":"mfile0","path":"/v/limitless.mp4","size":100},
+            {"guid":"mfile1","path":"/v/tv.mp4","size":200}]})");
+      return JsonResponse(0, "null");
+    };
+
+    // 不带过滤键：退回首个视频流的 media_guid（官方详情页 `MoviesViewModel.j` 的兜底）。
+    ui::MediaStreams fallback;
+    api->GetMediaStreamsAsync("g2", [&](ui::ApiResult, ui::MediaStreams value) {
+      fallback = std::move(value);
+    });
+    Check(fallback.subtitleOptions.size() == 2 && fallback.audioOptions.size() == 1,
+          "多文件：无过滤键时按首个视频流的 media_guid 过滤",
+          std::to_string(fallback.subtitleOptions.size()));
+    Check(fallback.mediaGuid == "mfile0" && fallback.filePath == "/v/limitless.mp4",
+          "多文件：文件信息取匹配文件（不是盲目 files[0]）");
+
+    // 显式给第二个文件：只留它自己的轨与文件。
+    ui::MediaStreams second;
+    api->GetMediaStreamsForMediaAsync("g2", "mfile1", [&](ui::ApiResult, ui::MediaStreams value) {
+      second = std::move(value);
+    });
+    Check(second.subtitleOptions.size() == 2 && second.audioOptions.size() == 1 &&
+              second.mediaGuid == "mfile1" && second.filePath == "/v/tv.mp4",
+          "多文件：按指定 media_guid 过滤（含文件信息）",
+          std::to_string(second.subtitleOptions.size()));
+    if (second.subtitleOptions.size() == 2)
+    {
+      Check(second.subtitleOptions[0].guid == "sf1a" && second.subtitleOptions[1].guid == "sf1b" &&
+                second.subtitleOptions[0].selected,
+            "多文件：字幕保序、默认项是 is_default 那条");
+    }
+
+    // 老服务端不给 media_guid：不能把整组流过滤空。
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/stream/list/g3") != std::string::npos)
+        return JsonResponse(0, R"({
+          "video_streams":[{"guid":"v","codec_name":"hevc","height":2160}],
+          "audio_streams":[{"guid":"a","language":"jpn"}],
+          "subtitle_streams":[{"guid":"s1","language":"chi"},{"guid":"s2","language":"eng"}],
+          "files":[{"guid":"f","path":"/v/one.mp4"}]})");
+      return JsonResponse(0, "null");
+    };
+    ui::MediaStreams legacy;
+    api->GetMediaStreamsForMediaAsync("g3", "whatever", [&](ui::ApiResult, ui::MediaStreams value) {
+      legacy = std::move(value);
+    });
+    Check(legacy.subtitleOptions.size() == 2 && legacy.audioOptions.size() == 1 &&
+              legacy.videoHeight == 2160,
+          "缺 media_guid 的老服务端：不过滤，整组保留");
+    services.http.handler = defaultHandler;
+  }
+  {
+    // 音轨 `title` 必须映射：实测 8 条音轨的 language 全是 chi，
+    // `[国语] DTS环绕声` / `[日语] 标准音效` 只能靠 title 区分。官方播放页
+    // `CS.java:390-407` 的右侧说明是 codec + channelLayout + title；
+    // 丢了 title，8 行会全部渲染成「中文」。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/stream/list/g-title") != std::string::npos)
+        return JsonResponse(0, R"json({
+          "video_streams":[{"guid":"v0","media_guid":"m0","codec_name":"hevc","height":1080}],
+          "audio_streams":[
+            {"guid":"a1","media_guid":"m0","language":"chi","title":"[国语] DTS环绕声","codec_name":"dts","channel_layout":"5.1(side)","index":1,"is_default":1},
+            {"guid":"a2","media_guid":"m0","language":"chi","title":"[日语] 标准音效","codec_name":"aac","channel_layout":"stereo","index":5,"is_default":0}],
+          "subtitle_streams":[],
+          "files":[{"guid":"m0","path":"/v/x.mkv","size":1}]})json");
+      return JsonResponse(0, "null");
+    };
+    ui::MediaStreams streams;
+    api->GetMediaStreamsForMediaAsync("g-title", std::string(),
+                                      [&](ui::ApiResult, ui::MediaStreams value) {
+                                        streams = std::move(value);
+                                      });
+    Check(streams.audioOptions.size() == 2, "音轨 title：两条轨");
+    if (streams.audioOptions.size() == 2)
+    {
+      Check(streams.audioOptions[0].title == "[国语] DTS环绕声" &&
+                streams.audioOptions[1].title == "[日语] 标准音效",
+            "音轨 title：服务端 title 已映射（同 language 多条轨靠它区分）");
+      Check(streams.audioOptions[0].languageName == "chi" &&
+                streams.audioOptions[1].languageName == "chi",
+            "音轨 title：language 仍是原始码（行标题用 languageName，不吃 title）");
+    }
+    services.http.handler = defaultHandler;
+  }
+  {
+    // 进度上报：body 是官方 PlayingRecordParams 的子集，且绝不带 watched
+    // （写 0 会把已看状态清掉，见 FnApiClient.PlayRecordAsync 的注释）。
+    ui::PlayRecordReport report;
+    report.itemGuid = "g1";
+    report.ts = 125;
+    report.mediaGuid = "m1";
+    report.playLink = "/v/api/v1/media/range/m1";
+    report.resolution = "1080";
+    report.bitrate = 5998061;
+    report.subtitleGuid = "_no_display_";
+    bool done = false;
+    api->ReportPlayRecordAsync(report, [&done](ui::ApiResult result) {
+      done = result.transportOk && result.code == 0;
+    });
+    auto const* call = services.http.Find("/v/api/v1/play/record");
+    Check(done && call != nullptr, "进度上报走 POST play/record");
+    if (call)
+    {
+      Check(call->request.method == "POST", "进度上报是 POST");
+      const std::string& body = call->request.body;
+      Check(body.find("\"item_guid\":\"g1\"") != std::string::npos &&
+                body.find("\"ts\":125") != std::string::npos &&
+                body.find("\"media_guid\":\"m1\"") != std::string::npos &&
+                body.find("\"play_link\":\"/v/api/v1/media/range/m1\"") != std::string::npos &&
+                body.find("\"resolution\":\"1080\"") != std::string::npos &&
+                body.find("\"bitrate\":5998061") != std::string::npos,
+            "进度上报字段", body);
+      Check(body.find("watched") == std::string::npos, "进度上报不带 watched（不覆盖已看）");
+      Check(body.find("direct_link_audio_index") == std::string::npos,
+            "directLinkAudioIndex<0 时不带该字段");
+    }
+  }
+  {
+    // 心跳撞上过期 token：报告 authExpired，但不能触发「回登录屏」（抑制 authFailed）。
+    // 服务端用 handler 按 Authorization 回 -2（与 user/info 的过期判定同一规则）。
+    const int before = authFailedCount.load();
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (ExtractHeader(request, "Authorization").find("expired") != std::string::npos)
+        return JsonResponse(-2, "null", "Auth Failed");
+      return JsonResponse(0, "true");
+    };
+    session->Set("192.168.1.10:45346", "alice", "tok-expired");
+    ui::PlayRecordReport report;
+    report.itemGuid = "g1";
+    report.ts = 60;
+    bool sawExpired = false;
+    api->ReportPlayRecordAsync(report, [&sawExpired](ui::ApiResult result) {
+      sawExpired = result.authExpired;
+    });
+    Check(sawExpired, "progress 上报：code=-2 仍回调 authExpired");
+    Check(authFailedCount.load() == before, "progress 上报不触发回登录屏");
+    services.http.handler = defaultHandler;
+    // 恢复会话 token（NotifyTokenIfChanged 会复位失效标记），后续用例继续按 tok1 走。
+    session->Set("192.168.1.10:45346", "alice", "tok1");
+    api->GetUserInfoAsync([](ui::ApiResult, ui::UserInfo) {});
+  }
+  {
+    bool done = false;
+    api->GetFavoriteSumAsync([&](ui::ApiResult result, int count) {
+      done = result.code == 0 && count == 3;
+    });
+    Check(done, "收藏计数（totalCount 缺失时求和）");
+    bool userDone = false;
+    ui::UserInfo user;
+    api->GetUserInfoAsync([&](ui::ApiResult result, ui::UserInfo value) {
+      userDone = result.code == 0;
+      user = value;
+    });
+    Check(userDone && user.username == "alice" && user.admin, "账号信息");
+    bool actorDone = false;
+    std::vector<ui::PersonInfo> persons;
+    api->GetActorListAsync("g1", [&](ui::ApiResult result, std::vector<ui::PersonInfo> value) {
+      actorDone = result.code == 0;
+      persons = std::move(value);
+    });
+    Check(actorDone && persons.size() == 1 && persons[0].name == "演员" &&
+              persons[0].avatarUrl.find("/sys/img/a.webp?w=400") != std::string::npos,
+          "演职员列表");
+  }
+
+  // token 失效：每个登录周期只处理一次；token 变化后复位。
+  authFailedCount = 0;
+  session->Set("192.168.1.10:45346", "alice", "tok-expired");
+  for (int i = 0; i < 2; ++i)
+  {
+    bool done = false;
+    api->GetUserInfoAsync([&](ui::ApiResult result, ui::UserInfo) {
+      done = true;
+      Check(result.authExpired, "code=-2 → ApiResult::authExpired");
+    });
+    Check(done, "token 失效请求仍回调");
+  }
+  Check(authFailedCount.load() == 1, "同一登录周期 AuthFailed 只触发一次",
+        std::to_string(authFailedCount.load()));
+  session->Set("192.168.1.10:45346", "alice", "tok-expired-2");
+  {
+    api->GetUserInfoAsync([&](ui::ApiResult, ui::UserInfo) {});
+  }
+  Check(authFailedCount.load() == 2, "新登录周期复位后可再触发一次",
+        std::to_string(authFailedCount.load()));
+
+  // ---- t109：分辨率切换（play/quality + play/play）----
+  session->Set("192.168.1.10:45346", "alice", "tok1");
+  {
+    auto handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/play/quality") != std::string::npos)
+        return JsonResponse(0,
+                            "[{\"resolution\":\"2160\",\"bitrate\":15000000,"
+                            "\"progressive\":true,\"is_m3u8\":false},"
+                            "{\"resolution\":\"1080\",\"bitrate\":5998061,"
+                            "\"progressive\":true,\"is_m3u8\":false},"
+                            "{\"resolution\":\"\",\"bitrate\":400000}]");
+      if (request.url.find("/v/api/v1/play/play") != std::string::npos)
+        return JsonResponse(0, "{\"play_link\":\"/v/media/hash/preset.m3u8\",\"media_guid\":\"m1\"}");
+      return JsonResponse(0, "null");
+    };
+    const auto defaultHandler = services.http.handler;
+    services.http.handler = handler;
+
+    bool qualitiesDone = false;
+    std::vector<ui::PlayQuality> qualities;
+    api->GetPlayQualitiesAsync("m1", [&](ui::ApiResult result, std::vector<ui::PlayQuality> value) {
+      qualitiesDone = result.code == 0;
+      qualities = std::move(value);
+    });
+    Check(qualitiesDone && qualities.size() == 2, "play/quality：空 resolution 的档位被丢弃");
+    if (qualities.size() == 2)
+    {
+      Check(qualities[0].resolution == "2160" && qualities[0].bitrate == 15000000 &&
+                qualities[0].progressive && !qualities[0].isM3u8,
+            "play/quality：2160/15M/progressive");
+      Check(qualities[1].resolution == "1080" && qualities[1].bitrate == 5998061,
+            "play/quality：1080/5998061");
+    }
+    auto const* qualityCall = services.http.Find("/v/api/v1/play/quality");
+    Check(qualityCall && qualityCall->request.method == "POST" &&
+              qualityCall->request.body.find("\"media_guid\":\"m1\"") != std::string::npos,
+          "play/quality：body 用 media_guid（不是 item guid）");
+
+    bool streamDone = false;
+    ui::PlayStream stream;
+    api->GetPlayStreamAsync("m1", "v1", "a1", "_no_display_", "1080", 5998061, 125000,
+                            [&](ui::ApiResult result, ui::PlayStream value) {
+                              streamDone = result.code == 0;
+                              stream = std::move(value);
+                            });
+    Check(streamDone && stream.url == "http://192.168.1.10:45346/v/media/hash/preset.m3u8" &&
+              stream.playLink == "/v/media/hash/preset.m3u8",
+          "play/play：play_link 相对路径拼 base", stream.url);
+    auto const* playCall = services.http.Find("/v/api/v1/play/play");
+    if (playCall)
+    {
+      const std::string& body = playCall->request.body;
+      Check(body.find("\"resolution\":\"1080\"") != std::string::npos &&
+                body.find("\"bitrate\":5998061") != std::string::npos &&
+                body.find("\"start_timestamp\":125") != std::string::npos &&
+                body.find("\"video_guid\":\"v1\"") != std::string::npos &&
+                body.find("\"audio_guid\":\"a1\"") != std::string::npos &&
+                body.find("\"subtitle_guid\":\"_no_display_\"") != std::string::npos,
+            "play/play：resolution/bitrate/start_timestamp(秒)/轨道 guid", body);
+    }
+
+    // 原画：不发 play/play，直接回直连地址（官方 `PlayPlayModel.originalLink()`）。
+    const size_t playCallsBefore = services.http.calls.size();
+    bool originalDone = false;
+    ui::PlayStream original;
+    api->GetPlayStreamAsync("m1", "v1", "a1", "_no_display_", std::string(), 0, 125000,
+                            [&](ui::ApiResult result, ui::PlayStream value) {
+                              originalDone = result.code == 0;
+                              original = std::move(value);
+                            });
+    size_t playCalls = 0;
+    for (size_t i = playCallsBefore; i < services.http.calls.size(); ++i)
+      if (services.http.calls[i].request.url.find("/v/api/v1/play/play") != std::string::npos)
+        ++playCalls;
+    Check(originalDone &&
+              original.url == "http://192.168.1.10:45346/v/api/v1/media/range/m1" &&
+              playCalls == 0,
+          "原画：不发 play/play，回 media/range", original.url);
+
+    // -7015：STRM 无转码权限（官方 `TRIM_ERROR_STRM_NO_PERMISSION`）。
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/play/play") != std::string::npos)
+        return JsonResponse(-7015, "null", "no permission");
+      return JsonResponse(0, "null");
+    };
+    bool deniedDone = false;
+    ui::PlayStream denied;
+    api->GetPlayStreamAsync("m1", "v1", "a1", "_no_display_", "720", 3000000, 0,
+                            [&](ui::ApiResult, ui::PlayStream value) {
+                              deniedDone = true;
+                              denied = std::move(value);
+                            });
+    Check(deniedDone && denied.noStrmPermission, "play/play：-7015 → noStrmPermission");
+    services.http.handler = defaultHandler;
+  }
+  {
+    // 切音轨：`/v/api/v1/media/p` + `media.resetAudio`。
+    // 官方 `ResetAudioReqParams`：audioEncoder 恒空串（字段必须在）、audioIndex、
+    // startTimestamp 单位是秒、playLink 原样、req 常量。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/media/p") != std::string::npos)
+        return JsonResponse(0, "{\"result\":\"succ\",\"updateM3U8\":true}");
+      return JsonResponse(0, "null");
+    };
+    bool resetDone = false;
+    ui::SubtitleResetResult reset;
+    api->ResetAudioAsync("/v/media/hash/preset.m3u8", 125900, 3,
+                         [&](ui::ApiResult result, ui::SubtitleResetResult value) {
+                           resetDone = result.code == 0;
+                           reset = value;
+                         });
+    Check(resetDone && reset.ok && reset.updateM3u8, "resetAudio：result=succ / updateM3U8");
+    auto const* resetCall = services.http.Find("/v/api/v1/media/p");
+    if (resetCall)
+    {
+      const std::string& body = resetCall->request.body;
+      Check(body.find("\"audioEncoder\":\"\"") != std::string::npos &&
+                body.find("\"audioIndex\":3") != std::string::npos &&
+                body.find("\"startTimestamp\":125") != std::string::npos &&
+                body.find("\"playLink\":\"/v/media/hash/preset.m3u8\"") != std::string::npos &&
+                body.find("\"req\":\"media.resetAudio\"") != std::string::npos,
+            "resetAudio：body 五字段（encoder 空串 / index / 秒 / playLink / req）", body);
+    }
+    // playLink 为空 = 不是转码会话：不发请求，直接失败（调用方应走客户端切轨）。
+    const size_t callsBefore = services.http.calls.size();
+    bool emptyFail = false;
+    api->ResetAudioAsync(std::string(), 1000, 0, [&](ui::ApiResult result, ui::SubtitleResetResult) {
+      emptyFail = !result.transportOk || result.code != 0;
+    });
+    Check(emptyFail && services.http.calls.size() == callsBefore,
+          "resetAudio：playLink 为空不发请求");
+    services.http.handler = defaultHandler;
+  }
+  {
+    // ISO639 语言表（官方 `SK.w` → `/tag/iso6392` + `/tag/iso6391`，落盘缓存）。
+    // 第一次调用拉两张表并合并；第二次命中内存缓存不再发请求。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/tag/iso6392") != std::string::npos)
+        return JsonResponse(0,
+                            "[{\"key\":\"chi\",\"value\":\"中文\"},"
+                            "{\"key\":\"vie\",\"value\":\"越南语\"},"
+                            "{\"key\":\"tur\",\"value\":\"土耳其语\"}]");
+      if (request.url.find("/v/api/v1/tag/iso6391") != std::string::npos)
+        return JsonResponse(0, "[{\"key\":\"en\",\"value\":\"英语\"},{\"key\":\"zh\",\"value\":\"中文\"}]");
+      return JsonResponse(0, "null");
+    };
+    std::map<std::string, std::string> names;
+    bool done = false;
+    api->GetLanguageTableAsync([&](ui::ApiResult result, std::map<std::string, std::string> value) {
+      done = result.transportOk && result.code == 0;
+      names = std::move(value);
+    });
+    Check(done && names.size() == 5 && names["vie"] == "越南语" && names["en"] == "英语",
+          "语言表：iso6392 + iso6391 合并", std::to_string(names.size()));
+    // 第二次：命中内存缓存，不再发请求（统计 iso6392 调用次数）。
+    int before = 0;
+    for (auto const& call : services.http.calls)
+      if (call.request.url.find("/v/api/v1/tag/iso6392") != std::string::npos) ++before;
+    api->GetLanguageTableAsync([&](ui::ApiResult, std::map<std::string, std::string> value) {
+      names = std::move(value);
+    });
+    int after = 0;
+    for (auto const& call : services.http.calls)
+      if (call.request.url.find("/v/api/v1/tag/iso6392") != std::string::npos) ++after;
+    Check(after == before && names.size() == 5, "语言表：第二次命中缓存不再发请求");
+    services.http.handler = defaultHandler;
+  }
+}
+
+// ---------------- 5) WebP + 缓存 ----------------
+
+void TestImages(std::string const& lossyPath, std::string const& losslessPath)
+{
+  Section("WebP 解码（libavcodec ff_webp_decoder）");
+  Check(ui::services::WebpDecoder::Available(), "libavcodec 已编入 WebP 解码器");
+
+  bool ok = false;
+  const std::string lossy = ReadFile(lossyPath, ok);
+  Check(ok, "读到有损 WebP 样本", lossyPath);
+  if (ok)
+  {
+    ui::ImageBuffer image;
+    std::string error;
+    Check(ui::services::WebpDecoder::Decode(lossy, 0, 0, image, &error), "有损 WebP 解码",
+          error);
+    Check(image.width == 480 && image.height == 480, "有损宽高 480x480",
+          std::to_string(image.width) + "x" + std::to_string(image.height));
+    Check(image.stride == 1920 && image.bgra && image.bgra->size() == 921600,
+          "BGRA stride/字节数");
+    if (image.bgra && image.bgra->size() >= 4)
+    {
+      const auto* pixels = reinterpret_cast<const uint8_t*>(image.bgra->data());
+      Check(pixels[3] == 255, "BGRA alpha=255");
+      // 首像素与 ffmpeg CLI `-f rawvideo -pix_fmt bgra` 的输出一致（实测）。
+      Check(pixels[0] == 220 && pixels[1] == 116 && pixels[2] == 48,
+            "首像素 B,G,R = 220,116,48",
+            std::to_string(pixels[0]) + "," + std::to_string(pixels[1]) + "," +
+                std::to_string(pixels[2]));
+    }
+    ui::ImageBuffer scaled;
+    Check(ui::services::WebpDecoder::Decode(lossy, 200, 200, scaled, &error), "按最大宽高缩放");
+    Check(scaled.width == 200 && scaled.height == 200 && scaled.stride == 800, "缩放后 200x200");
+  }
+
+  bool losslessOk = false;
+  const std::string lossless = ReadFile(losslessPath, losslessOk);
+  if (losslessOk)
+  {
+    ui::ImageBuffer image;
+    std::string error;
+    Check(ui::services::WebpDecoder::Decode(lossless, 0, 0, image, &error), "无损 WebP 解码",
+          error);
+    Check(image.width == 480 && image.height == 480 && image.stride == 1920, "无损宽高/stride");
+  }
+  else
+  {
+    std::printf("[SKIP] 无损样本缺失：%s\n", losslessPath.c_str());
+  }
+
+  {
+    ui::ImageBuffer image;
+    std::string error;
+    const std::string garbage = "not a webp at all";
+    Check(!ui::services::WebpDecoder::Decode(garbage, 0, 0, image, &error), "非法数据不崩");
+    // PNG 走 WIC；libavcodec 里没有 png 解码器，喂 PNG 就应当失败，不能「假装成功」。
+    const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + std::string(64, '\0');
+    Check(!ui::services::WebpDecoder::Decode(png, 0, 0, image, &error), "PNG 不被 WebP 解码器接受");
+  }
+
+  Section("LruCache（LRU + 硬上限；PosterLoader 的淘汰策略）");
+  {
+    // ImageCache/ImageLoader 已删除（代码评审 P1-6，无生产调用点），
+    // 它们当年验证的淘汰策略就是 PosterLoader 用的这份 LruCache，断言全部平移过来。
+    auto sizeOf = [](std::shared_ptr<const ui::ImageBuffer> const& image) -> size_t {
+      return image && image->bgra ? image->bgra->size() : 0;
+    };
+    ui::services::LruCache<std::shared_ptr<const ui::ImageBuffer>> cache(3, 1024 * 1024, sizeOf);
+    cache.Put("a", MakeImage(4, 4, 1));
+    cache.Put("b", MakeImage(4, 4, 2));
+    cache.Put("c", MakeImage(4, 4, 3));
+    Check(cache.Count() == 3 && cache.Evictions() == 0, "插入 3 张不淘汰");
+    cache.Put("d", MakeImage(4, 4, 4));
+    Check(cache.Count() == 3 && cache.Evictions() == 1, "插入第 4 张淘汰 1 张",
+          "count=" + std::to_string(cache.Count()) + " evictions=" +
+              std::to_string(cache.Evictions()));
+    Check(cache.Get("a") == nullptr, "最旧的 a 被淘汰");
+    Check(cache.Get("d") != nullptr, "最新的 d 保留");
+    // LRU：访问 b 后续再插 e，应淘汰 c 而不是 b
+    Check(cache.Get("b") != nullptr, "b 命中");
+    cache.Put("e", MakeImage(4, 4, 5));
+    Check(cache.Get("b") != nullptr && cache.Get("c") == nullptr, "LRU 淘汰最久未用（c）");
+  }
+  {
+    auto sizeOf = [](std::shared_ptr<const ui::ImageBuffer> const& image) -> size_t {
+      return image && image->bgra ? image->bgra->size() : 0;
+    };
+    ui::services::LruCache<std::shared_ptr<const ui::ImageBuffer>> cache(96, 1000, sizeOf);
+    cache.Put("a", MakeImage(10, 10, 1)); // 400 字节
+    cache.Put("b", MakeImage(10, 10, 1));
+    Check(cache.Bytes() == 800 && cache.Count() == 2, "字节上限前 2 张");
+    cache.Put("c", MakeImage(10, 10, 1)); // 第三张会超 1000 → 淘汰最旧
+    Check(cache.Bytes() == 800 && cache.Count() == 2 && cache.Evictions() == 1,
+          "字节上限触发淘汰", "bytes=" + std::to_string(cache.Bytes()));
+    cache.Put("huge", MakeImage(100, 100, 1)); // 40000 字节 > 上限
+    Check(cache.Get("huge") == nullptr, "单张超上限不入缓存");
+  }
+}
+
+// ---------------- 6) QR ----------------
+
+void TestQr()
+{
+  Section("QR（规范经典样例 01234567 1-M）");
+  static const char* kClassic[21] = {
+      "111111100011101111111", "100000101110001000001", "101110100110001011101",
+      "101110100101101011101", "101110101101101011101", "100000100001001000001",
+      "111111101010101111111", "000000000000000000000", "101010100010100010010",
+      "110100001011010100010", "000110111011011101110", "110011010101110110010",
+      "001001110111011100001", "000000001010001000010", "111111100000100010001",
+      "100000100010001001011", "101110101110101011101", "101110100101010101110",
+      "101110101101011100101", "100000100001110111000", "111111101001011100101"};
+
+  const auto matrix = ui::services::QrEncoder::EncodeWithOptions("01234567", 1); // 1 = M
+  Check(matrix.size == 21, "经典样例尺寸 21", std::to_string(matrix.size));
+  if (matrix.size == 21)
+  {
+    bool same = true;
+    std::string diff;
+    for (int y = 0; y < 21; ++y)
+    {
+      for (int x = 0; x < 21; ++x)
+      {
+        const char actual = matrix.modules[static_cast<size_t>(y) * 21 + x] ? '1' : '0';
+        if (actual != kClassic[y][x])
+        {
+          same = false;
+          diff += "(" + std::to_string(x) + "," + std::to_string(y) + ")";
+          break;
+        }
+      }
+      if (!same)
+        break;
+    }
+    Check(same, "与规范/Zxing 参考矩阵逐位一致（21×21）", diff);
+  }
+
+  struct HashVector
+  {
+    char const* name;
+    std::string text;
+    bool usePayload;
+    int ecl;
+    int mask;
+    int size;
+    char const* sha256;
+  };
+  // 参考值由 ZXing.Net 0.16.9（独立实现）生成；mask 由 ZXing 选定后显式传入。
+  const HashVector vectors[] = {
+      {"HELLO WORLD 1-Q", "HELLO WORLD", false, 2, 6, 21,
+       "453d0cc77a27d60d29801fcff544b4230f4e83183ac83d8ea4836c75c67f2ae5"},
+      {"A*100 8-H", std::string(100, 'A'), false, 3, -1, 49,
+       "b6a6a6d338e8260f855a047d3f7143affbbd6764362c0d44bc0b19c8ea8fce8c"},
+      {"扫码深链 payload 15-H", std::string(), true, 3, 2, 77,
+       "b270bd52cea07b8e54c677357bf186688f2a3917e615d4aef789f9b57878c64a"},
+  };
+  // 扫码 payload 单独算（需要 BuildQrPayload）
+  const std::string payload = ui::services::BuildQrPayload("29ccadfbbe624dc89c12e37a7c35ccfb", "fnOS");
+  CheckEq(payload,
+          "Zm46Ly9jb20udHJpbS50di90cmltLm1lZGlhLWNlbnRlcj9wbGF0Zm9ybT1BbmRyb2lkVFYmb3N2ZXI9"
+          "MzQmY2xpZW50TmFtZT3po57niZtYQk9YJmNvZGU9MjljY2FkZmJiZTYyNGRjODljMTJlMzdhN2MzNWNj"
+          "ZmImZXZlbnQ9c2NhbkxvZ2luJmRldmljZU5hbWU9Zm5PUw==",
+          "扫码深链 Base64（含中文 clientName）");
+
+  for (auto const& vector : vectors)
+  {
+    const std::string text = vector.usePayload ? payload : vector.text;
+    const auto qr = ui::services::QrEncoder::EncodeWithOptions(text, vector.ecl, 1, 40,
+                                                              vector.mask);
+    std::string joined;
+    for (int y = 0; y < qr.size; ++y)
+    {
+      for (int x = 0; x < qr.size; ++x)
+        joined += qr.modules[static_cast<size_t>(y) * qr.size + x] ? '1' : '0';
+      if (y + 1 < qr.size)
+        joined += '\n';
+    }
+    Check(qr.size == vector.size, (std::string(vector.name) + " 尺寸").c_str(),
+          std::to_string(qr.size));
+    CheckEq(ui::services::Sha256Hex(joined), vector.sha256,
+            (std::string(vector.name) + " 矩阵哈希").c_str());
+  }
+
+  Check(ui::services::QrEncoder::Encode("").size == 0, "空文本 → 空矩阵");
+  Check(ui::services::QrEncoder::Encode(std::string(10000, 'A')).size == 0,
+        "超长文本 → 空矩阵（不崩）");
+  const auto generated = ui::services::QrEncoder::Encode(payload);
+  Check(generated.size > 0 && generated.modules.size() ==
+                                  static_cast<size_t>(generated.size) * generated.size,
+        "二维码模块数 = size²（无 quiet zone）");
+}
+
+// ---------------- 7) mDNS ----------------
+
+void TestMdns()
+{
+  Section("mDNS（报文构造/解析）");
+  const auto query = ui::services::BuildMdnsPtrQuery();
+  Check(query.size() > 12, "PTR 查询非空", std::to_string(query.size()));
+  Check(query[4] == 0 && query[5] == 1, "QDCOUNT=1");
+  Check(query.back() == 1 && query[query.size() - 2] == 0 && query[query.size() - 3] == 12,
+        "TYPE=PTR / CLASS=IN");
+
+  // 合成一个响应：1 个问题（提供可被压缩指针引用的服务名）+ PTR/SRV/A 三条应答。
+  std::vector<uint8_t> packet(12, 0);
+  packet[4] = 0;
+  packet[5] = 1; // QDCOUNT=1
+  packet[6] = 0;
+  packet[7] = 3; // ANCOUNT=3
+  auto writeU16 = [&packet](int value) {
+    packet.push_back(static_cast<uint8_t>(value >> 8));
+    packet.push_back(static_cast<uint8_t>(value & 0xFF));
+  };
+  auto writeU32 = [&packet](uint32_t value) {
+    packet.push_back(static_cast<uint8_t>(value >> 24));
+    packet.push_back(static_cast<uint8_t>(value >> 16));
+    packet.push_back(static_cast<uint8_t>(value >> 8));
+    packet.push_back(static_cast<uint8_t>(value));
+  };
+  auto writeName = [&packet](std::string const& name) {
+    size_t start = 0;
+    while (start <= name.size())
+    {
+      const size_t dot = name.find('.', start);
+      const std::string label = name.substr(
+          start, dot == std::string::npos ? std::string::npos : dot - start);
+      packet.push_back(static_cast<uint8_t>(label.size()));
+      packet.insert(packet.end(), label.begin(), label.end());
+      if (dot == std::string::npos)
+        break;
+      start = dot + 1;
+    }
+    packet.push_back(0);
+  };
+  auto writePointer = [&packet](uint16_t offset) {
+    packet.push_back(static_cast<uint8_t>(0xC0 | (offset >> 8)));
+    packet.push_back(static_cast<uint8_t>(offset & 0xFF));
+  };
+
+  // question：_trim_media._tcp.local IN PTR
+  writeName("_trim_media._tcp.local");
+  const size_t serviceOffset = 12;
+  writeU16(12);
+  writeU16(1);
+  const std::string instance = "Zm5PUw._trim_media._tcp.local";
+
+  // PTR：owner 指向 service，rdata 指向稍后写入的实例名
+  writePointer(static_cast<uint16_t>(serviceOffset));
+  writeU16(12);
+  writeU16(1);
+  writeU32(120);
+  const size_t ptrLengthAt = packet.size();
+  writeU16(0);
+  const size_t instanceOffset = packet.size();
+  writeName(instance);
+  packet[ptrLengthAt] = static_cast<uint8_t>((packet.size() - instanceOffset) >> 8);
+  packet[ptrLengthAt + 1] = static_cast<uint8_t>((packet.size() - instanceOffset) & 0xFF);
+
+  // SRV：owner 指向实例名，target = nas.local
+  writePointer(static_cast<uint16_t>(instanceOffset));
+  writeU16(33);
+  writeU16(1);
+  writeU32(120);
+  const size_t srvLengthAt = packet.size();
+  writeU16(0);
+  const size_t srvDataAt = packet.size();
+  writeU16(0); // priority
+  writeU16(0); // weight
+  writeU16(45346);
+  writeName("nas.local");
+  packet[srvLengthAt] = static_cast<uint8_t>((packet.size() - srvDataAt) >> 8);
+  packet[srvLengthAt + 1] = static_cast<uint8_t>((packet.size() - srvDataAt) & 0xFF);
+
+  // A：owner = nas.local（压缩指向 SRV target），rdata = 192.168.1.10
+  const size_t targetOffset = srvDataAt + 6;
+  writePointer(static_cast<uint16_t>(targetOffset));
+  writeU16(1);
+  writeU16(1);
+  writeU32(120);
+  writeU16(4);
+  packet.push_back(192);
+  packet.push_back(168);
+  packet.push_back(1);
+  packet.push_back(10);
+
+  const std::string view(reinterpret_cast<const char*>(packet.data()), packet.size());
+  auto servers = ui::services::ParseMdnsResponse(view);
+  Check(servers.size() == 1, "解析出 1 台服务器", std::to_string(servers.size()));
+  if (servers.size() == 1)
+  {
+    Check(servers[0].name == "fnOS", "服务名 Base64 解码", servers[0].name);
+    Check(servers[0].host == "192.168.1.10", "A 记录 IPv4（压缩指针）", servers[0].host);
+    Check(servers[0].port == 45346, "SRV 端口", std::to_string(servers[0].port));
+  }
+
+  Check(ui::services::ParseMdnsResponse("").empty(), "空报文返回空");
+  Check(ui::services::ParseMdnsResponse(std::string(5, '\0')).empty(), "短报文返回空");
+  std::string truncated = view.substr(0, view.size() / 2);
+  ui::services::ParseMdnsResponse(truncated); // 不崩即可
+  Check(true, "截断报文不崩");
+}
+
+// ---------------- 5b) 海报门面（t84） ----------------
+
+void TestPosterLoader()
+{
+  Section("海报门面 IPosterLoader（t84）");
+  MemoryStorage storage;
+  storage.SetString(ui::services::kKeyToken, "tok-img");
+
+  FakeHttpClient http;
+  std::mutex requestMutex;
+  std::string capturedAuthx;
+  std::string capturedAuthorization;
+  std::string capturedCookie;
+  std::atomic<int> httpCalls{0};
+  http.handler = [&](ui::HttpRequest const& request) {
+    ++httpCalls;
+    {
+      std::lock_guard<std::mutex> lock(requestMutex);
+      capturedAuthx = ExtractHeader(request, "Authx");
+      capturedAuthorization = ExtractHeader(request, "Authorization");
+      capturedCookie = ExtractHeader(request, "Cookie");
+    }
+    ui::HttpResponse response;
+    response.transportOk = true;
+    response.status = 200;
+    response.body = "webp-bytes";
+    return response;
+  };
+  ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+
+  auto waitUntil = [](std::function<bool()> predicate, int timeoutMs) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!predicate() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return predicate();
+  };
+
+  const std::string url =
+      "http://192.168.1.10:45346/v/api/v1/sys/img/poster.webp?w=400";
+
+  // A) 同一 URL 并发 5 次：只解码 1 次、只上传 1 次，5 个回调都拿到位图。
+  {
+    FakeImageDecoder decoder;
+    FakeBitmapFactory bitmaps;
+    decoder.gateEnabled = true; // 卡住解码，让 5 个请求都进入 inflight
+    ui::services::PosterLoaderImpl loader(http, decoder, bitmaps, storage, credentials, 3);
+
+    std::mutex mutex;
+    std::condition_variable condition;
+    int callbacks = 0;
+    int nonNull = 0;
+    for (int i = 0; i < 5; ++i)
+    {
+      loader.Request(url, 400, 0, [&](std::shared_ptr<ui::IBitmap> bitmap) {
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          ++callbacks;
+          if (bitmap)
+            ++nonNull;
+        }
+        condition.notify_all();
+      });
+    }
+    const bool sameInflight =
+        waitUntil([&]() { return decoder.decodeCalls.load() >= 1; }, 2000);
+    Check(sameInflight, "5 个并发请求进入同一 inflight（解码调用 1 次）",
+          std::to_string(decoder.decodeCalls.load()));
+    decoder.OpenGate();
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      condition.wait_for(lock, std::chrono::seconds(3), [&]() { return callbacks == 5; });
+    }
+    Check(callbacks == 5 && nonNull == 5, "5 个等待者都收到非空位图",
+          std::to_string(callbacks) + "/" + std::to_string(nonNull));
+    Check(decoder.decodeCalls.load() == 1, "只解码 1 次", std::to_string(decoder.decodeCalls.load()));
+    Check(bitmaps.uploads.load() == 1, "只上传纹理 1 次", std::to_string(bitmaps.uploads.load()));
+
+    const auto stats = loader.GetStats();
+    Check(stats.cached == 1 && stats.bytes == 400 && stats.evictions == 0,
+          "Stats cached/bytes/evictions",
+          std::to_string(stats.cached) + "/" + std::to_string(stats.bytes) + "/" +
+              std::to_string(stats.evictions));
+
+    // 请求头：Authx（按完整 URL 的 path+query 重算）、Authorization、Cookie。
+    {
+      std::lock_guard<std::mutex> lock(requestMutex);
+      Check(!capturedAuthx.empty(), "海报请求带 Authx", capturedAuthx);
+      Check(capturedAuthorization == "tok-img", "海报请求带 Authorization",
+            capturedAuthorization);
+      Check(capturedCookie == "mode=relay", "海报请求带 Cookie: mode=relay", capturedCookie);
+    }
+
+    // B) 完成后再次请求同一 URL：命中缓存，不再取图/解码/上传。
+    std::atomic<int> cacheCallbacks{0};
+    std::atomic<bool> cacheBitmapOk{false};
+    loader.Request(url, 400, 0, [&](std::shared_ptr<ui::IBitmap> bitmap) {
+      cacheBitmapOk = bitmap != nullptr;
+      ++cacheCallbacks;
+    });
+    Check(waitUntil([&]() { return cacheCallbacks.load() == 1; }, 2000) && cacheBitmapOk.load(),
+          "缓存命中回调非空位图");
+    Check(decoder.decodeCalls.load() == 1 && bitmaps.uploads.load() == 1 && httpCalls.load() == 1,
+          "缓存命中不再取图/解码/上传",
+          "http=" + std::to_string(httpCalls.load()) + " decode=" +
+              std::to_string(decoder.decodeCalls.load()) + " upload=" +
+              std::to_string(bitmaps.uploads.load()));
+  }
+
+  // C) 超上限淘汰：cacheEntries=2，依次请求 3 个不同 URL → cached=2、evictions=1。
+  {
+    FakeImageDecoder decoder;
+    FakeBitmapFactory bitmaps;
+    ui::services::PosterLoaderImpl loader(http, decoder, bitmaps, storage, credentials, 3, 2,
+                                          192ull * 1024 * 1024);
+    for (int i = 0; i < 3; ++i)
+    {
+      const std::string itemUrl =
+          "http://192.168.1.10:45346/v/api/v1/sys/img/item" + std::to_string(i) + ".webp?w=400";
+      std::atomic<int> callbacks{0};
+      loader.Request(itemUrl, 400, 0, [&](std::shared_ptr<ui::IBitmap> bitmap) {
+        if (bitmap)
+          ++callbacks;
+      });
+      Check(waitUntil([&]() { return callbacks.load() == 1; }, 2000),
+            ("第 " + std::to_string(i + 1) + " 张回调").c_str());
+    }
+    const auto stats = loader.GetStats();
+    Check(stats.cached == 2 && stats.evictions == 1, "超上限淘汰 1 次",
+          "cached=" + std::to_string(stats.cached) + " evictions=" +
+              std::to_string(stats.evictions));
+  }
+
+  // D) Cancel 后不得再回调（解码已开始也算）。
+  {
+    FakeImageDecoder decoder;
+    FakeBitmapFactory bitmaps;
+    decoder.gateEnabled = true;
+    ui::services::PosterLoaderImpl loader(http, decoder, bitmaps, storage, credentials, 3);
+    std::atomic<bool> cancelledCallback{false};
+    const auto token = loader.Request(url, 400, 0, [&](std::shared_ptr<ui::IBitmap>) {
+      cancelledCallback = true;
+    });
+    Check(waitUntil([&]() { return decoder.decodeCalls.load() == 1; }, 2000),
+          "Cancel 前请求已进入解码");
+    loader.Cancel(token);
+    decoder.OpenGate();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    Check(!cancelledCallback.load(), "Cancel 后回调不再触发");
+  }
+
+  // E) IUiServices::Posters() 暴露面（默认空实现，旧实现者不改也能编译）。
+  {
+    TestServices services(storage);
+    const auto stats = services.Posters().GetStats();
+    Check(stats.cached == 0 && stats.bytes == 0 && stats.evictions == 0,
+          "IUiServices::Posters() 暴露（NullPosterLoader 默认实现）");
+  }
+}
+
+// ---------------- 4b) 账号簿带 token（t84） ----------------
+
+void TestAccountBookToken()
+{
+  Section("IAccountBook::Add(host, user, token)（t84）");
+  MemoryStorage storage;
+  TestServices services(storage);
+  auto session = ui::CreateSession(services);
+  auto accounts = ui::CreateAccountBook(services);
+
+  accounts->Add("192.168.1.10:45346", "bob", "tok-bob");
+  const std::string raw = storage.values[ui::services::kKeyKnownAccounts];
+  CheckEq(raw, "http://192.168.1.10:45346|bob|tok-bob|0", "known_accounts 写入 token");
+  const auto users = accounts->List("192.168.1.10:45346");
+  Check(users.size() == 1 && users[0] == "bob", "带 token 的账号出现在 List");
+
+  // 切账号：簿记里的 token 写回会话后，ISession 能拿到该账号的登录态。
+  session->Set("192.168.1.10:45346", "bob", "tok-bob");
+  Check(session->HasToken(), "切账号后 ISession 有 token");
+  std::string storedToken;
+  storage.GetString(ui::services::kKeyToken, storedToken);
+  CheckEq(storedToken, "tok-bob", "切账号后 fn_token 是该账号 token");
+
+  // 旧重载（host+user）仍保留：当前会话匹配时才写入；不匹配则不写坏记录。
+  accounts->Add("192.168.1.10:45346", "carol");
+  const auto usersAfterOldAdd = accounts->List("192.168.1.10:45346");
+  Check(usersAfterOldAdd.size() == 1 && usersAfterOldAdd[0] == "bob",
+        "旧 Add(host,user) 不会写无 token 的账号");
+}
+
+// ---------------- 包内静态资源（t94） ----------------
+
+void TestAssetLoader()
+{
+  Section("包内静态资源 IAssetLoader（t94）");
+  FakeBitmapFactory bitmaps;
+  std::mutex warnMutex;
+  std::vector<std::string> warnings;
+  std::atomic<int> reads{0};
+  std::atomic<int> decodes{0};
+
+  auto reader = [&](std::string const& name, std::string& bytes, std::string& detail) -> bool {
+    ++reads;
+    // 自测环境没有 UWP 包：资产已入库在 FnTvXbox/Assets（2026-12-06 从旧 C# 工程迁入）。
+    const std::string candidates[] = {std::string("FnTvXbox/") + name};
+    for (auto const& path : candidates)
+    {
+      std::ifstream file(path, std::ios::binary);
+      if (!file)
+        continue;
+      bytes.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+      if (bytes.empty())
+      {
+        detail = "empty file";
+        return false;
+      }
+      return true;
+    }
+    detail = "hr=0x80070002 (not found)";
+    return false;
+  };
+  auto decoder = [&](std::string const& bytes, ui::ImageBuffer& out, std::string& detail) {
+    ++decodes;
+    return ui::services::DecodePngToImage(bytes, out, detail);
+  };
+  auto warn = [&](std::string const& line) {
+    std::lock_guard<std::mutex> lock(warnMutex);
+    warnings.push_back(line);
+  };
+
+  ui::services::AssetLoaderImpl loader(bitmaps, reader, decoder, warn);
+
+  // 1) 原始字节读（字体；构建脚本复制进 FnTvXbox/Assets/fn/icon.ttf）
+  std::string font;
+  Check(loader.Read("Assets/fn/icon.ttf", font), "Read icon.ttf");
+  Check(font.size() == 233400, "icon.ttf 字节数 233400", std::to_string(font.size()));
+
+  // 2) 真实 PNG 解码 + 尺寸（FnTvXbox/Assets/fn/logo.png，已入库）
+  auto logo = loader.LoadBitmap("Assets/fn/logo.png");
+  Check(logo != nullptr && logo->Width() == 1024 && logo->Height() == 170,
+        "logo.png 尺寸 1024x170",
+        logo ? std::to_string(logo->Width()) + "x" + std::to_string(logo->Height()) : "null");
+  Check(bitmaps.uploads.load() == 1 && decodes.load() == 1, "首次加载解码/上传各 1 次",
+        "uploads=" + std::to_string(bitmaps.uploads.load()) + " decodes=" +
+            std::to_string(decodes.load()));
+
+  // 3) 同一 name 第二次：命中缓存，不重复解码/上传
+  auto logoAgain = loader.LoadBitmap("Assets/fn/logo.png");
+  Check(logoAgain == logo, "缓存返回同一 bitmap 指针");
+  Check(bitmaps.uploads.load() == 1 && decodes.load() == 1,
+        "缓存命中不重复解码/上传",
+        "uploads=" + std::to_string(bitmaps.uploads.load()) + " decodes=" +
+            std::to_string(decodes.load()));
+
+  // 4) FnTvXbox 包内已有 PNG（Image 项）
+  auto square = loader.LoadBitmap("Assets/Square150x150Logo.png");
+  Check(square != nullptr && square->Width() == 150 && square->Height() == 150,
+        "Square150x150Logo.png 尺寸 150x150",
+        square ? std::to_string(square->Width()) + "x" + std::to_string(square->Height())
+               : "null");
+
+  // 5) 不存在：nullptr + 一行 WARN；失败结果也缓存（不重复读盘/刷日志）
+  {
+    const int readsBefore = reads.load();
+    const size_t warnsBefore = warnings.size();
+    auto missing = loader.LoadBitmap("Assets/fn/does-not-exist.png");
+    const int readsAfterFirst = reads.load();
+    const size_t warnsAfterFirst = warnings.size();
+    Check(missing == nullptr, "不存在资源返回 nullptr");
+    Check(warnings.size() == warnsBefore + 1, "不存在资源写一行 WARN",
+          std::to_string(warnings.size() - warnsBefore));
+    if (warnings.size() > warnsBefore)
+    {
+      const std::string& line = warnings.back();
+      Check(line.find("WARN asset") != std::string::npos &&
+                line.find("does-not-exist.png") != std::string::npos &&
+                line.find("hr=") != std::string::npos,
+            "WARN 含资源名与 hr", line);
+    }
+    auto missingAgain = loader.LoadBitmap("Assets/fn/does-not-exist.png");
+    Check(missingAgain == nullptr && reads.load() == readsAfterFirst &&
+              warnings.size() == warnsAfterFirst && readsAfterFirst == readsBefore + 1,
+          "失败结果缓存（不再读盘/刷日志）",
+          "reads=" + std::to_string(reads.load() - readsAfterFirst) + " warns=" +
+              std::to_string(warnings.size() - warnsAfterFirst));
+  }
+
+  // 6) 路径穿越/绝对路径/盘符：拒绝且不触达 reader
+  {
+    const int readsBefore = reads.load();
+    const size_t warnsBefore = warnings.size();
+    std::string ignored;
+    Check(!loader.Read("Assets/../authx.json", ignored), "拒绝 ..（Read）");
+    Check(loader.LoadBitmap("Assets/../authx.json") == nullptr, "拒绝 ..（LoadBitmap）");
+    Check(!loader.Read("Assets\\..\\authx.json", ignored), "拒绝反斜杠 ..");
+    Check(!loader.Read("/Assets/fn/logo.png", ignored), "拒绝绝对路径");
+    Check(!loader.Read("C:/Windows/notepad.exe", ignored), "拒绝盘符");
+    Check(reads.load() == readsBefore, "非法路径未触达 reader",
+          std::to_string(reads.load() - readsBefore));
+    Check(warnings.size() == warnsBefore + 5, "每次拒绝都写一行 WARN",
+          std::to_string(warnings.size() - warnsBefore));
+    if (warnings.size() > warnsBefore)
+      Check(warnings.back().find("拒绝非法路径") != std::string::npos, "WARN 标注非法路径",
+            warnings.back());
+  }
+
+  // 7) 非法 PNG（字节垃圾）→ nullptr + 解码 WARN
+  {
+    ui::services::AssetLoaderImpl badLoader(
+        bitmaps,
+        [](std::string const&, std::string& bytes, std::string&) {
+          bytes = "not a png";
+          return true;
+        },
+        decoder,
+        [](std::string const&) {});
+    Check(badLoader.LoadBitmap("Assets/fn/bad.png") == nullptr, "非法 PNG 返回 nullptr");
+  }
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // 崩溃时也能看到最后一行
+  std::printf("FnTvXbox services selfcheck\n");
+
+  // item/watched、item/favorite 的 data 是 bool；官方 UI 只在 data==true 时更新。
+  // 解析层要保留 bool，不能按「只接受对象/数组」丢掉。
+  {
+    auto yes = ui::services::ParseApiResponse(true, 200, R"({"code":0,"data":true})", "");
+    Check(yes.Ok() && yes.Data() && yes.Data()->IsBool() && yes.Data()->AsBool(),
+          "ParseApiResponse：保留 data=true");
+    auto no = ui::services::ParseApiResponse(true, 200, R"({"code":0,"data":false})", "");
+    Check(no.Ok() && no.Data() && no.Data()->IsBool() && !no.Data()->AsBool(),
+          "ParseApiResponse：保留 data=false");
+  }
+
+  std::string lossyPath = argc > 1 ? argv[1] : "tmp/_apktool/res/mipmap-hdpi/ic_launcher.webp";
+  std::string losslessPath = "tmp/svc-ref/lossless.webp";
+
+  TestAuthx();
+  TestJson();
+  TestModels();
+  TestStores();
+  TestAccountBookToken();
+  TestPosterLoader();
+  TestAssetLoader();
+  TestImages(lossyPath, losslessPath);
+  TestQr();
+  TestMdns();
+  TestVodApi();
+
+  std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
+
+#endif // FNT_SERVICES_SELFCHECK_MAIN

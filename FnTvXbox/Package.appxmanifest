@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap mp rescap">
+
+  <Identity Name="FnTvXbox" Publisher="CN=FnTvXbox" Version="1.1.1.0" />
+  <mp:PhoneIdentity PhoneProductId="7a3c9e42-1b8d-4f56-a2c7-3e4d5f6a7b81" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
+  <Properties>
+    <DisplayName>飞牛XBOX</DisplayName>
+    <PublisherDisplayName>FnTvXbox</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+  <Applications>
+    <!-- EntryPoint 用系统内置的 CoreApplication 激活器：纯 CoreWindow 路线（无 XAML 宿主）。
+         这是拿到 CreateSwapChainForCoreWindow（真 4K 输出）的唯一途径 ——
+         XAML 应用的 EntryPoint 是进程级的另一种形态，两者互斥。 -->
+    <Application Id="App" Executable="FnTvXbox.exe" EntryPoint="Windows.UI.Core.CoreApplication">
+      <uap:VisualElements DisplayName="飞牛XBOX" Description="飞牛影视 fnOS 的 Xbox 客户端"
+                          BackgroundColor="#101114"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <!-- 局域网 NAS 必须声明 privateNetworkClientServer，只有 internetClient 会被拦
+         （AGENTS.md 规则 6） -->
+    <Capability Name="internetClient" />
+    <Capability Name="privateNetworkClientServer" />
+    <!-- 4K 播放：声明 hevcPlayback 后内存配额 1 GB → 3.25 GB（AGENTS.md 规则 5，
+         超配额是进程被系统直接终止、日志留不下）。不声明 expandedResources：
+         那会把包按游戏对待（5 GB），且商店不接受该受限能力。 -->
+    <rescap:Capability Name="hevcPlayback" />
+  </Capabilities>
+</Package>

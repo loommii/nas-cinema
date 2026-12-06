@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// 移植自 Kodi 21.1-Omega cores/VideoPlayer/AudioSinkAE.cpp（GPL-2.0-or-later）。
+//
+// 补丁（相对 Kodi）：
+//   1. IAEStream → CActiveAE 的单流接口（B 方案没有多流）。
+//   2. 去掉 GetPassthroughStreamType/SupportsRaw（不做直通）。
+//   3. 重采样由引擎统一承担（AESinkXAudio 侧固定 48 kHz float），所以 needresampler 只记录不分支。
+
+#include "kodi/audio/AudioSinkAE.h"
+
+#include "kodi/audio/AudioFormatCheck.h"
+#include "kodi/platform/KodiLog.h"
+#include "kodi/platform/TimeUtils.h"
+
+#include <cmath>
+#include <mutex>
+
+using namespace std::chrono_literals;
+
+CAudioSinkAE::CAudioSinkAE(IAudioEngine& engine, IClock* clock) : m_engine(*static_cast<CActiveAE*>(&engine)), m_pClock(clock)
+{
+  m_bPassthrough = false;
+  m_iBitsPerSample = 0;
+  m_sampleRate = 0;
+  m_bPaused = true;
+  m_playingPts = DVD_NOPTS_VALUE;
+  m_timeOfPts = 0.0;
+  m_syncError = 0.0;
+  m_syncErrorTime = 0;
+}
+
+CAudioSinkAE::~CAudioSinkAE() = default;
+
+bool CAudioSinkAE::Create(const DVDAudioFrame& audioframe, AVCodecID codec, bool /*needresampler*/)
+{
+  // 解码器上报的格式可能非法（AE_FMT_INVALID，见 t20）：此时不开流、不建 sink，
+  // 直接让播放控制走「无音频继续播视频」（Kodi 的 CDVDAudio::Create 失败语义）。
+  if (!KodiAudio::IsValidAudioFormat(audioframe.format))
+  {
+    CLog::LogF(LOGERROR,
+               "CDVDAudio::Create - invalid audio format (codec {}: dataFormat={}, {} Hz, {} ch) — "
+               "no audio, video continues",
+               static_cast<int>(codec), static_cast<int>(audioframe.format.m_dataFormat),
+               audioframe.format.m_sampleRate, audioframe.format.m_channelLayout.Count());
+    m_bAudioStream = false;
+    return false;
+  }
+
+  CLog::LogF(LOGINFO, "Creating audio stream (codec id: {}, channels: {}, sample rate: {}, {})",
+             static_cast<int>(codec), audioframe.format.m_channelLayout.Count(),
+             audioframe.format.m_sampleRate,
+             audioframe.passthrough ? "pass-through" : "no pass-through");
+
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  if (!m_engine.OpenStream(audioframe.format))
+    return false;
+
+  m_bAudioStream = true;
+
+  m_dataFormat = audioframe.format.m_dataFormat;
+  m_sampleRate = audioframe.format.m_sampleRate;
+  m_iBitsPerSample = audioframe.bits_per_sample;
+  m_bPassthrough = audioframe.passthrough;
+  m_channelLayout = audioframe.format.m_channelLayout;
+  m_bPaused = true;
+
+  return true;
+}
+
+void CAudioSinkAE::Destroy(bool finish)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  if (m_bAudioStream)
+  {
+    if (finish)
+      m_engine.DrainStream();
+    m_engine.CloseStream();
+    m_bAudioStream = false;
+  }
+
+  m_sampleRate = 0;
+  m_iBitsPerSample = 0;
+  m_bPassthrough = false;
+  m_bPaused = true;
+  m_playingPts = DVD_NOPTS_VALUE;
+}
+
+unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame& audioframe)
+{
+  m_bAbort = false;
+
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  if (!m_bAudioStream)
+    return 0;
+
+  const CAESyncStatus info = m_engine.GetStreamSyncStatus();
+  if (info.state == CAESyncInfo::SYNC_INSYNC)
+  {
+    const unsigned int newTime = info.errorTime;
+    if (newTime != m_syncErrorTime)
+    {
+      m_syncErrorTime = info.errorTime;
+      m_syncError = info.error / 1000 * DVD_TIME_BASE;
+      m_resampleRatio = info.rr;
+    }
+  }
+  else
+  {
+    m_syncErrorTime = 0;
+    m_syncError = 0.0;
+  }
+
+  // Kodi 的「这次一定得送完」超时（AudioSinkAE.cpp:116-120）
+  double timeout = DVD_SEC_TO_TIME(m_engine.GetStreamDelay()) + audioframe.duration;
+  timeout += DVD_SEC_TO_TIME(1.0);
+  if (m_pClock)
+  {
+    timeout += m_pClock->GetAbsoluteClock();
+    timeout *= m_pClock->GetClockSpeed();
+  }
+
+  const unsigned int total = audioframe.nb_frames - audioframe.framesOut;
+  unsigned int frames = total;
+  unsigned int offset = audioframe.framesOut;
+
+  do
+  {
+    const unsigned int copied =
+        m_engine.AddData(audioframe.data, offset, frames, offset == 0 ? audioframe.pts : 0);
+    offset += copied;
+    frames -= copied;
+    if (frames == 0)
+      break;
+
+    if (copied == 0 && m_pClock && timeout < m_pClock->GetAbsoluteClock())
+    {
+      CLog::LogF(LOGERROR, "CDVDAudio::AddPackets - timeout adding data to renderer");
+      break;
+    }
+
+    lock.unlock();
+    KODI::TIME::Sleep(1ms);
+    lock.lock();
+  } while (!m_bAbort);
+
+  m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
+  m_timeOfPts = m_pClock ? m_pClock->GetAbsoluteClock() : 0.0;
+
+  return total - frames;
+}
+
+void CAudioSinkAE::Drain()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_bAudioStream)
+    m_engine.DrainStream();
+}
+
+void CAudioSinkAE::SetVolume(float volume)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  m_engine.SetStreamVolume(volume);
+}
+
+void CAudioSinkAE::SetDynamicRangeCompression(long drc)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  // Kodi AudioSinkAE.cpp:174-179
+  m_engine.SetStreamAmplification(std::pow(10.0f, static_cast<float>(drc) / 2000.0f));
+}
+
+void CAudioSinkAE::Pause()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_bAudioStream)
+    m_engine.SetStreamPaused(true);
+  CLog::LogF(LOGDEBUG, "CDVDAudio::Pause - pausing audio stream");
+  m_playingPts = DVD_NOPTS_VALUE;
+}
+
+void CAudioSinkAE::Resume()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_bAudioStream)
+    m_engine.SetStreamPaused(false);
+  CLog::LogF(LOGDEBUG, "CDVDAudio::Resume - resume audio stream");
+}
+
+double CAudioSinkAE::GetDelay()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  return m_engine.GetStreamDelay() * DVD_TIME_BASE;
+}
+
+void CAudioSinkAE::Flush()
+{
+  m_bAbort = true;
+
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_bAudioStream)
+  {
+    m_engine.FlushStream();
+    CLog::LogF(LOGDEBUG, "CDVDAudio::Flush - flush audio stream");
+  }
+  m_playingPts = DVD_NOPTS_VALUE;
+  m_syncError = 0.0;
+  m_syncErrorTime = 0;
+}
+
+void CAudioSinkAE::AbortAddPackets()
+{
+  m_bAbort = true;
+}
+
+bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame& audioframe)
+{
+  if (!m_bAudioStream)
+    return false;
+
+  if (audioframe.passthrough != m_bPassthrough)
+    return false;
+
+  if (m_dataFormat != audioframe.format.m_dataFormat ||
+      m_sampleRate != audioframe.format.m_sampleRate ||
+      m_iBitsPerSample != audioframe.bits_per_sample ||
+      m_channelLayout != audioframe.format.m_channelLayout)
+    return false;
+
+  return true;
+}
+
+double CAudioSinkAE::GetCacheTime()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (!m_bAudioStream)
+    return 0.0;
+  return m_engine.GetStreamCacheTime();
+}
+
+double CAudioSinkAE::GetCacheTotal()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (!m_bAudioStream)
+    return 0.0;
+  return m_engine.GetStreamCacheTotal();
+}
+
+double CAudioSinkAE::GetMaxDelay()
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (!m_bAudioStream)
+    return 0.0;
+  return m_engine.GetStreamMaxDelay();
+}
+
+double CAudioSinkAE::GetPlayingPts()
+{
+  if (m_playingPts == DVD_NOPTS_VALUE)
+    return 0.0;
+
+  // Kodi AudioSinkAE.cpp:275-293：按绝对时钟推进，推进量不超过缓存量
+  const double now = m_pClock ? m_pClock->GetAbsoluteClock() : 0.0;
+  const double diff = now - m_timeOfPts;
+  const double cache = GetCacheTime();
+  const double played = diff < cache ? diff : cache;
+
+  m_timeOfPts = now;
+  m_playingPts += played;
+  return m_playingPts;
+}
+
+double CAudioSinkAE::GetSyncError()
+{
+  return m_syncError;
+}
+
+void CAudioSinkAE::SetSyncErrorCorrection(double correction)
+{
+  m_syncError += correction;
+  m_engine.SetStreamSyncAdjust(correction / DVD_TIME_BASE * 1000.0);
+}
+
+double CAudioSinkAE::GetResampleRatio()
+{
+  return m_resampleRatio;
+}
+
+double CAudioSinkAE::GetAtempoTempo()
+{
+  return m_engine.GetStreamSyncStatus().tempo;
+}
+
+void CAudioSinkAE::SetSpeed(float speed)
+{
+  m_engine.SetStreamSpeed(speed);
+}
+
+void CAudioSinkAE::SetResampleMode(int mode)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  if (m_bAudioStream)
+    m_engine.SetResampleMode(mode);
+}
+
+double CAudioSinkAE::GetClock()
+{
+  if (m_pClock)
+    return (m_pClock->GetClock() + m_pClock->GetVsyncAdjust()) / DVD_TIME_BASE * 1000;
+  return 0.0;
+}
+
+double CAudioSinkAE::GetClockSpeed()
+{
+  if (m_pClock)
+    return m_pClock->GetClockSpeed();
+  return 1.0;
+}

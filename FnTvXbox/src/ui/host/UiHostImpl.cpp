@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "ui/host/UiHostImpl.h"
+
+#include "Log.h"
+
+#include "ui/contracts/IDrawContext.h"
+#include "ui/framework/RenderFrame.h"
+#include "ui/framework/Style.h"
+#include "ui/host/WatchedState.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <utility>
+
+namespace ui
+{
+namespace
+{
+constexpr float kCanvasW = kDesignWidth;
+constexpr float kCanvasH = kDesignHeight;
+constexpr float kThumbDeadzone = 0.55f;
+constexpr int kThumbRepeatMs = 180;
+
+#ifdef DEVHOOKS
+// 维护者联调：LocalState\dev-session.txt 三行（host / user / token）直接填进会话，
+// 主机走查就不必每次扫码 —— 与 C# 侧同名文件的约定一致。只在 DEVHOOKS 构建里编入，
+// 两个发行版都不含这段（AGENTS.md「调试钩子只存在于维护者构建」）。
+// 文件里的 host 可能带 scheme（C# SessionStore 的写法），会话里统一存不带 scheme 的主机。
+void ApplyDevSession(IStorage& storage, ISession& session)
+{
+  if (session.HasToken()) return;
+  std::string text;
+  if (!storage.ReadFile("dev-session.txt", text)) return;
+
+  std::string lines[3];
+  size_t count = 0;
+  size_t start = 0;
+  while (count < 3 && start <= text.size())
+  {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    std::string line = text.substr(start, end - start);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines[count++] = line;
+    if (end == text.size()) break;
+    start = end + 1;
+  }
+  if (count < 3 || lines[0].empty() || lines[1].empty() || lines[2].empty()) return;
+
+  std::string host = lines[0];
+  if (host.rfind("https://", 0) == 0) host = host.substr(8);
+  else if (host.rfind("http://", 0) == 0) host = host.substr(7);
+  while (!host.empty() && host.back() == '/') host.pop_back();
+  if (host.empty()) return;
+
+  session.Set(host, lines[1], lines[2]);
+  FnTv::Log("UI 开发入口：dev-session.txt 载入会话（host=%s user=%s）", host.c_str(),
+            lines[1].c_str());
+}
+#endif
+
+bool IsDirectionKey(Key key)
+{
+  switch (key)
+  {
+  case Key::DPadUp:
+  case Key::DPadDown:
+  case Key::DPadLeft:
+  case Key::DPadRight:
+  case Key::LeftThumbUp:
+  case Key::LeftThumbDown:
+  case Key::LeftThumbLeft:
+  case Key::LeftThumbRight:
+  case Key::Up:
+  case Key::Down:
+  case Key::Left:
+  case Key::Right:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// 没注册屏时的占位屏：证明「host + 后端 + 输入」链路活着，并给出可聚焦元素（杜绝「按 A 无反应」）。
+class PlaceholderScreen final : public Screen
+{
+public:
+  std::string_view Id() const override { return "placeholder"; }
+  char const* DebugName() const override { return "placeholder"; }
+
+  void OnEnter(ScreenContext&, ScreenParams const&) override {}
+  void OnLeave(ScreenContext&) override {}
+
+  void Layout(ScreenContext&, TextMetrics&, Size canvas) override
+  {
+    m_ok = Rect{(canvas.w - 420.0f) * 0.5f, 620.0f, 420.0f, 88.0f};
+    Host().Focus().Add("placeholder-ok", m_ok, true, []() {}, {}, style::radiusPill);
+  }
+
+  void Render(ScreenContext&, RenderFrame& rf) override
+  {
+    IDrawContext& dc = rf.Draw();
+    dc.FillRect(Rect{0.0f, 0.0f, kCanvasW, kCanvasH}, style::bgContent1);
+
+    TextStyle title;
+    title.size = 48.0f;
+    title.color = style::textTitle;
+    title.hAlign = HAlign::Center;
+    title.vAlign = VAlign::Middle;
+    dc.DrawText(L"UI 框架已就绪", Rect{0.0f, 360.0f, kCanvasW, 80.0f}, title);
+
+    TextStyle hint;
+    hint.size = 28.0f;
+    hint.color = style::textDesc;
+    hint.hAlign = HAlign::Center;
+    hint.vAlign = VAlign::Middle;
+    dc.DrawText(L"尚未注册屏幕（src/ui/screens，t73）；方向键可移动焦点，B 在根屏退出",
+                Rect{0.0f, 452.0f, kCanvasW, 60.0f}, hint);
+
+    dc.FillRoundedRect(m_ok, style::radiusPill, style::bgTabDefault);
+    TextStyle button;
+    button.size = 32.0f;
+    button.color = style::textDesc;
+    button.hAlign = HAlign::Center;
+    button.vAlign = VAlign::Middle;
+    dc.DrawText(L"知道了", m_ok, button);
+  }
+
+  std::string_view InitialFocusId() const override { return "placeholder-ok"; }
+
+private:
+  Rect m_ok{};
+};
+} // namespace
+
+// IDrawContext 转发代理：ScreenContext 持有 IDrawContext&，但真正的绘制目标只在 Render 期间有效。
+// 屏若在 OnEnter/Frame 里画，代理会静默丢弃（契约要求），不会崩。
+class UiHostImpl::DrawProxy final : public IDrawContext
+{
+public:
+  void SetTarget(IDrawContext* target) { m_target = target; }
+
+  void PushClip(Rect const& r) override { if (m_target) m_target->PushClip(r); }
+  void PushClipRounded(Rect const& r, float radius) override { if (m_target) m_target->PushClipRounded(r, radius); }
+  void PopClip() override { if (m_target) m_target->PopClip(); }
+  void PushTransform(float tx, float ty, float scale, Point const& origin) override
+  {
+    if (m_target) m_target->PushTransform(tx, ty, scale, origin);
+  }
+  void PopTransform() override { if (m_target) m_target->PopTransform(); }
+  void PushOpacity(float opacity) override { if (m_target) m_target->PushOpacity(opacity); }
+  void PopOpacity() override { if (m_target) m_target->PopOpacity(); }
+
+  void FillRect(Rect const& r, Color const& c) override { if (m_target) m_target->FillRect(r, c); }
+  void FillRoundedRect(Rect const& r, float radius, Color const& c) override
+  {
+    if (m_target) m_target->FillRoundedRect(r, radius, c);
+  }
+  void StrokeRect(Rect const& r, float width, Color const& c) override
+  {
+    if (m_target) m_target->StrokeRect(r, width, c);
+  }
+  void StrokeRoundedRect(Rect const& r, float radius, float width, Color const& c) override
+  {
+    if (m_target) m_target->StrokeRoundedRect(r, radius, width, c);
+  }
+  void FillGradientRect(Rect const& r, Color const& from, Color const& to, Gradient dir) override
+  {
+    if (m_target) m_target->FillGradientRect(r, from, to, dir);
+  }
+  void DrawLine(Point const& a, Point const& b, float width, Color const& c) override
+  {
+    if (m_target) m_target->DrawLine(a, b, width, c);
+  }
+  void DrawFocusRing(Rect const& r, float radius, float width, Color const& c) override
+  {
+    if (m_target) m_target->DrawFocusRing(r, radius, width, c);
+  }
+
+  void DrawText(std::wstring_view text, Rect const& box, TextStyle const& style) override
+  {
+    if (m_target) m_target->DrawText(text, box, style);
+  }
+  void DrawIcon(std::wstring_view glyph, Rect const& box, IconStyle const& style) override
+  {
+    if (m_target) m_target->DrawIcon(glyph, box, style);
+  }
+  Size MeasureText(std::wstring_view text, TextStyle const& style) override
+  {
+    return m_target ? m_target->MeasureText(text, style) : Size{};
+  }
+  void Ellipsize(std::wstring_view text, TextStyle const& style, float width,
+                 std::wstring& out) override
+  {
+    if (m_target) m_target->Ellipsize(text, style, width, out);
+    else out.clear();
+  }
+
+  void DrawBitmap(std::shared_ptr<IBitmap> const& bmp, Rect const& dst, Rect const& src,
+                  float opacity) override
+  {
+    if (m_target) m_target->DrawBitmap(bmp, dst, src, opacity);
+  }
+  void DrawNineSlice(std::shared_ptr<IBitmap> const& bmp, Rect const& dst,
+                     Thickness const& srcSlices, float opacity) override
+  {
+    if (m_target) m_target->DrawNineSlice(bmp, dst, srcSlices, opacity);
+  }
+
+  bool IsTextRasterizedAtTarget() const override
+  {
+    return m_target ? m_target->IsTextRasterizedAtTarget() : false;
+  }
+
+private:
+  IDrawContext* m_target = nullptr;
+};
+
+UiHostImpl::UiHostImpl() = default;
+
+UiHostImpl::~UiHostImpl()
+{
+  Shutdown();
+}
+
+bool UiHostImpl::Init(DX::DeviceResources& resources, IDrawContextFactory& drawContexts,
+                      IUiServices& services, IPlaybackBridge& playback, IInputSource& input,
+                      ITextInput& textInput)
+{
+  return InitInternal(&resources, drawContexts, services, playback, input, textInput);
+}
+
+bool UiHostImpl::InitForTest(IDrawContextFactory& drawContexts, IUiServices& services,
+                             IPlaybackBridge& playback, IInputSource& input, ITextInput& textInput)
+{
+  return InitInternal(nullptr, drawContexts, services, playback, input, textInput);
+}
+
+bool UiHostImpl::InitInternal(DX::DeviceResources* resources, IDrawContextFactory& drawContexts,
+                              IUiServices& services, IPlaybackBridge& playback, IInputSource& input,
+                              ITextInput& textInput)
+{
+  if (m_initialized) return true;
+
+  m_resources = resources;
+  m_factory = &drawContexts;
+  m_services = &services;
+  m_playback = &playback;
+  m_input = &input;
+  m_textInput = &textInput;
+
+  // 领域门面由 services 实现（见 contracts/IVodApi.h 的工厂声明）；host 只负责装配。
+  m_session = CreateSession(services);
+  m_servers = CreateServerBook(services);
+  m_accounts = CreateAccountBook(services);
+  m_search = CreateSearchHistory(services);
+  if (!m_session || !m_servers || !m_accounts || !m_search)
+  {
+    FnTv::Log("UI：服务门面创建失败（Session/ServerBook/AccountBook/SearchHistory）");
+    return false;
+  }
+  m_vod = CreateVodApi(services, *m_session);
+  if (!m_vod)
+  {
+    FnTv::Log("UI：CreateVodApi 失败");
+    return false;
+  }
+  m_watched = std::make_unique<WatchedState>();
+
+  // token 失效的统一出口：services 每个登录周期只报一次，回调可能在工作线程。
+  // 不接这条的话，token 过期后首页会永久停在「读取媒体库失败（code=-2）」，用户既进不去也退不出。
+  m_vod->SetAuthFailedHandler([this]() {
+    m_messages.Post(0, [this]() {
+      FnTv::Log("UI：token 失效（code=-2），清会话并回登录页");
+      if (m_watched) m_watched->Clear();
+      if (m_session) m_session->ClearToken();
+      if (m_nav) m_nav->Replace("login", ScreenParams{});
+    });
+  });
+
+#ifdef DEVHOOKS
+  ApplyDevSession(services.Storage(), *m_session);
+#endif
+
+  m_proxy = std::make_unique<DrawProxy>();
+  m_context = std::make_unique<ScreenContext>(ScreenContext{
+      *m_vod, *m_watched, *m_session, *m_servers, *m_accounts, *m_search, *m_playback,
+      *m_textInput, services, *m_proxy});
+
+  m_nav = std::make_unique<Navigation>(ScreenRegistry::Instance(), *this, m_focus);
+  m_nav->SetBeforeScreenChange([this]() {
+    // 屏切换前必须收键盘：否则键盘还会把按键喂给已经离开的屏（sink 悬空/串屏）。
+    if (m_textInput && m_textInput->Editing()) m_textInput->EndEdit(false);
+  });
+
+  ScreenRegistry& registry = ScreenRegistry::Instance();
+  bool pushed = false;
+  // 已有会话就直接进首页：重启后回到登录页要求重新扫码是错的（登录态还没失效）。
+  // 契约里 ISession 只删 token、保留 host/user，所以这里判的是 token 而不是 host。
+  std::string rootId = registry.RootId();
+  if (m_session->HasToken() && registry.Has("home")) rootId = "home";
+  if (!rootId.empty())
+  {
+    std::unique_ptr<Screen> root = registry.Create(rootId);
+    if (root) pushed = m_nav->PushRoot(std::move(root));
+    else FnTv::Log("UI：根屏 %s 创建失败（factory 返回空）", rootId.c_str());
+  }
+  if (!pushed)
+  {
+    FnTv::Log("UI：没有已注册的根屏，使用占位屏（src/ui/screens 交付后自动切换）");
+    pushed = m_nav->PushRoot(std::make_unique<PlaceholderScreen>());
+  }
+
+  m_initialized = pushed;
+  if (m_initialized)
+  {
+    FnTv::Log("UI：初始化完成（注册屏 %zu 个，根屏 %s；设计画布 1920x1080，letterbox 由后端设置）",
+              registry.Count(), m_nav->TopId().c_str());
+  }
+  return m_initialized;
+}
+
+void UiHostImpl::Shutdown()
+{
+  if (!m_initialized && !m_nav && !m_context) return;
+
+  if (m_textInput && m_textInput->Editing()) m_textInput->EndEdit(false);
+  if (m_nav) m_nav->Shutdown();
+  m_focus.Clear();
+  m_messages.Clear();
+
+  m_nav.reset();
+  m_context.reset();
+  m_toast.Clear();
+  m_watched.reset();
+  m_textInput = nullptr;
+  m_proxy.reset();
+  m_vod.reset();
+  m_search.reset();
+  m_accounts.reset();
+  m_servers.reset();
+  m_session.reset();
+  m_initialized = false;
+  FnTv::Log("UI：已关闭");
+}
+
+char const* UiHostImpl::CurrentScreenName() const
+{
+  static const char* kNone = "";
+  if (!m_nav) return kNone;
+  return m_nav->TopId().c_str();
+}
+
+Navigation& UiHostImpl::Nav()
+{
+  return *m_nav;
+}
+
+FocusManager& UiHostImpl::Focus()
+{
+  return m_focus;
+}
+
+MessageQueue& UiHostImpl::Messages()
+{
+  return m_messages;
+}
+
+Animator& UiHostImpl::Anim()
+{
+  return m_animator;
+}
+
+ScreenContext& UiHostImpl::Context()
+{
+  return *m_context;
+}
+
+void UiHostImpl::ShowToast(std::wstring text)
+{
+  m_toast.Show(std::move(text));
+  FnTv::LogW(L"UI：Toast「" + m_toast.Text() + L"」");
+}
+
+void UiHostImpl::RequestExit()
+{
+  if (m_exitRequested) return;
+  m_exitRequested = true;
+  FnTv::Log("UI：根屏请求退出（App 主循环下一轮结束）");
+}
+
+void UiHostImpl::SetPresentationMode(PresentationMode mode)
+{
+  if (m_presentation == mode) return;
+  m_presentation = mode;
+  // 状态日志由 App::UpdateUiPlaybackMode 统一打（含 bridge state，t90/t71 靠它判播放态），
+  // 这里保持静默，避免同一变化两行 INFO。
+}
+
+bool UiHostImpl::NavigateTo(std::string_view id, ScreenParams params)
+{
+  if (!m_initialized || !m_nav) return false;
+  return m_nav->Push(id, std::move(params));
+}
+
+bool UiHostImpl::HandleThumb(InputEvent const& ev, InputEvent& out)
+{
+  if (std::abs(ev.dx) < kThumbDeadzone && std::abs(ev.dy) < kThumbDeadzone) return false;
+
+  const auto now = std::chrono::steady_clock::now();
+  if (m_lastThumbStep.time_since_epoch().count() != 0 &&
+      now - m_lastThumbStep < std::chrono::milliseconds(kThumbRepeatMs))
+    return false;
+  m_lastThumbStep = now;
+
+  out = InputEvent{};
+  out.kind = InputKind::KeyDown;
+  if (std::abs(ev.dx) >= std::abs(ev.dy))
+    out.key = (ev.dx > 0.0f) ? Key::LeftThumbRight : Key::LeftThumbLeft;
+  else
+    out.key = (ev.dy > 0.0f) ? Key::LeftThumbDown : Key::LeftThumbUp;
+  return true;
+}
+
+void UiHostImpl::ActivateFocus()
+{
+  if (m_focus.Activate()) return;
+  Screen* top = m_nav ? m_nav->Top() : nullptr;
+  if (!top) return;
+  const std::string name(top->Id());
+  if (m_noFocusScreen == name) return;
+  m_noFocusScreen = name;
+  FnTv::Log("WARN UI：屏 %s 没有可聚焦元素（A/Enter 不会激活任何控件）", name.c_str());
+}
+
+void UiHostImpl::Back()
+{
+  Screen* top = m_nav ? m_nav->Top() : nullptr;
+  if (!top || !m_context) return;
+  if (top->OnBack(*m_context)) return;
+  if (!m_nav->Pop()) RequestExit();
+}
+
+void UiHostImpl::Dispatch(InputEvent const& ev)
+{
+  if (!m_context) return;
+
+  // 1) 文本输入优先：编辑期间先给输入后端（系统键盘路径下它会把「系统键盘已收起」判掉，
+  //    随后把事件交回下面照常分发；见 SystemTextInput::OnKey）。
+  if (m_textInput && m_textInput->Editing())
+  {
+    if (m_textInput->OnKey(ev)) return;
+  }
+
+  Screen* top = m_nav ? m_nav->Top() : nullptr;
+  if (!top) return;
+
+  // 2) 键盘语义键 → 手柄等价（t78/t68：自动化与 PC 调试只能注入键盘通道）。
+  const bool firstPress = (ev.kind == InputKind::KeyDown);
+  if (ev.kind == InputKind::Char)
+  {
+    if (ev.codepoint == 0x20)
+    {
+      // 空格 = A：只接 Char 通道，App 不额外发 KeyDown，保证「按一次只激活一次」。
+      ActivateFocus();
+      return;
+    }
+    top->OnInput(*m_context, ev);
+    return;
+  }
+
+  if (ev.key == Key::A || ev.key == Key::Enter)
+  {
+    // 屏先有机会：账号页要靠「按住的时长」区分短按(激活) 与长按(官方 long_press_ok_exit
+    // 退出登录)。屏只在长按的 KeyUp 上返回 true，短按一律放行到 ActivateFocus。
+    if (top->OnInput(*m_context, ev)) return;
+    if (firstPress) ActivateFocus();
+    return;
+  }
+  if (IsDirectionKey(ev.key))
+  {
+    // 先给屏一次机会：播放屏要按方向键唤出 HUD（Kodi 同行为），列表要接方向键做自己的
+    // 滚动/边缘判定。屏不消费（默认返回 false）才交给焦点管理器 —— 绝大多数屏走这条。
+    if (top->OnInput(*m_context, ev)) return;
+    if (ev.kind != InputKind::KeyUp) m_focus.Move(ev.key);
+    return;
+  }
+  if (ev.key == Key::Tab)
+  {
+    if (ev.kind != InputKind::KeyUp) m_focus.MoveTab(true);
+    return;
+  }
+  if (ev.key == Key::B || ev.key == Key::Escape || ev.key == Key::Backspace)
+  {
+    if (!firstPress) return;
+    // 屏先有机会处理（关弹层/取消输入）；未消费才层级返回。
+    if (top->OnInput(*m_context, ev)) return;
+    Back();
+    return;
+  }
+
+  // 3) 其余（X/Y/Menu/View/肩键/Char/KeyUp）交给屏；屏不消费就当无操作。
+  top->OnInput(*m_context, ev);
+}
+
+void UiHostImpl::Input()
+{
+  if (!m_initialized || !m_input) return;
+
+  InputEvent ev;
+  int guard = 0;
+  while (m_input->Poll(ev) && guard++ < 512)
+  {
+    if (ev.kind == InputKind::Thumb)
+    {
+      InputEvent synthetic;
+      if (HandleThumb(ev, synthetic)) Dispatch(synthetic);
+      continue;
+    }
+    Dispatch(ev);
+  }
+}
+
+void UiHostImpl::Frame(double dtSeconds)
+{
+  if (!m_initialized) return;
+  m_messages.Drain(MessageQueue::kDefaultDrainBudget);
+  // 文本输入在最前：TSF 回调攒下的文本/布局/遮挡/收尾要赶在布局与绘制之前落地，
+  // 否则这一帧画的是上一帧的文本（见 ITextInput.h 的重入约束）。
+  if (m_textInput) m_textInput->Frame(dtSeconds);
+  if (m_nav) m_nav->Frame(dtSeconds);
+  m_toast.Tick(dtSeconds);
+  m_animator.Update(dtSeconds);
+  m_focus.Frame(dtSeconds);
+  // 帧末排空延迟析构：此刻栈上没有任何屏的方法在执行，Pop/Replace 里挪出来的屏才安全释放。
+  // 放在最后一行只为「尽可能晚」：本帧所有可能让屏跑代码的调用（Drain 里的消息闭包、
+  // 文本输入、nav.Frame）都已经过去。
+  if (m_nav) m_nav->DrainRetired();
+}
+
+void UiHostImpl::Render()
+{
+  if (!m_initialized || !m_factory || !m_nav || !m_context || !m_proxy) return;
+
+  const auto start = std::chrono::steady_clock::now();
+  IDrawContext* dc = m_factory->Acquire();
+  if (!dc) return;
+
+  m_proxy->SetTarget(dc);
+  RenderFrame rf(*dc);
+  rf.ResetCache();
+
+  // 布局 → 焦点解析 → 绘制 → 焦点框：这样聚焦态不会慢一帧。
+  m_focus.BeginFrame();
+  m_nav->Layout(rf, Size{kCanvasW, kCanvasH});
+  m_focus.EndFrame();
+
+  const Rect canvas{0.0f, 0.0f, kCanvasW, kCanvasH};
+  dc->PushClip(canvas);
+  m_nav->Render(rf, Size{kCanvasW, kCanvasH});
+  if (!m_nav->InTransition()) m_focus.DrawRing(rf);
+  dc->PopClip();
+
+  // Toast 在屏与焦点框之后画：它是窗口级反馈，不能被列表/弹层或焦点框盖住。
+  m_toast.Draw(*dc);
+
+  // 没焦点时给一次 WARN（每屏一次）：这是 C# 版「Xbox 首启按 A 无反应」的根因，必须可见。
+  if (m_focus.Count() == 0)
+  {
+    Screen* top = m_nav->Top();
+    const std::string name = top ? std::string(top->Id()) : std::string();
+    if (!name.empty() && m_noFocusScreen != name)
+    {
+      m_noFocusScreen = name;
+      FnTv::Log("WARN UI：屏 %s 本帧没有注册任何可聚焦元素", name.c_str());
+    }
+  }
+
+  m_proxy->SetTarget(nullptr);
+  m_factory->Release();
+
+  const double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+  m_sumRenderMs += ms;
+  m_maxRenderMs = std::max(m_maxRenderMs, ms);
+  ++m_renderSamples;
+  ++m_frameIndex;
+  if (m_frameIndex % 600 == 0 && m_renderSamples > 0)
+  {
+    FnTv::Log("UI 帧：avg=%.2f ms max=%.2f ms（%d 帧采样，屏 %s）",
+              m_sumRenderMs / static_cast<double>(m_renderSamples), m_maxRenderMs, m_renderSamples,
+              m_nav->TopId().c_str());
+    m_sumRenderMs = 0.0;
+    m_maxRenderMs = 0.0;
+    m_renderSamples = 0;
+  }
+}
+
+std::unique_ptr<IUiHost> CreateUiHost()
+{
+  return std::make_unique<UiHostImpl>();
+}
+
+} // namespace ui

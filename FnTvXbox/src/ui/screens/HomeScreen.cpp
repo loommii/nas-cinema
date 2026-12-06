@@ -1,0 +1,1205 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// 首页作品墙：继续播放 → 媒体库 → 分类 → 每库一行（官方 `MainActivity` + `TrBoxGarbleListView`）。
+// 三条与 C# 版不同的硬规矩：
+//   1) 行布局根是 FrameLayout：标题与列表叠放，列表顶 = 行顶 + 84（不是标题底 + 84）；
+//   2) 行间距只由下一行的 marginTop 提供（分类/库行 52、媒体库行 0），续播行自己的列表留 52；
+//   3) 卡片间距 40（ItemDecoration），首末项再各留 80（item margin）。
+#include "ui/framework/Animator.h"
+#include "ui/framework/Focus.h"
+#include "ui/framework/FocusZoom.h"
+#include "ui/framework/RenderFrame.h"
+#include "ui/framework/ScrollAnim.h"
+#include "ui/framework/Navigation.h"
+#include "ui/framework/ScreenRegistry.h"
+#include "ui/framework/Style.h"
+#include "ui/screens/AssetView.h"
+#include "ui/screens/CardPaint.h"
+#include "ui/screens/CardRouter.h"
+#include "ui/screens/Skeleton.h"
+#include "ui/screens/ScreenProbe.h"
+#include "ui/screens/ScreenStyle.h"
+#include "ui/screens/ScreenUtil.h"
+
+#include "Log.h"
+
+#include <cwchar>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace ui::screens
+{
+namespace
+{
+
+// 顶栏四颗按钮（官方 `view_menu_info.xml` + `FocusButtonView.java`）：折叠 60×60；
+// 聚焦时背景换纯白胶囊、宽度动画展开成「14 + 图标 + 10 + 文字 + 14」，右锚固定、左侧相邻项连续左移
+// （官方是 LinearLayout + weight 1 的弹性空当，见 `view_menu_info.xml` 第 6 行）。
+inline constexpr float kTopButton = 60.0f;
+inline constexpr float kTopGap = 28.0f;       // 彼此间距（`fb_*` marginEnd=28）
+inline constexpr float kTopConnectGap = 56.0f; // 设置与「局域网连接」之间（`fb_setting` marginEnd=56）
+inline constexpr float kTopPad = 14.0f;       // `fb_*` paddingLeft/Right=14
+inline constexpr float kTopIcon = 32.0f;      // 图标 32sp（view_focus_button_inner）
+inline constexpr float kTopText = 28.0f;      // 文字 28sp、常规字重
+inline constexpr float kTopTextGap = 10.0f;   // 图标与文字间距（tv_text marginStart=10dp）
+inline constexpr float kTopY = 72.0f;         // 60 高在 85 内容行里垂直居中
+inline constexpr float kTopConnectRight = 1720.0f; // 连接文案右沿（时钟 1840 − 80 − 分隔线 20 − 20）
+// 用户名过长时截断，别把整排按钮顶出屏幕（官方 `maxLines=1` 但没有上限，会溢出）。
+inline constexpr float kTopLabelMax = 200.0f;
+// 官方时长：宽度 200ms（`b()`）、文字淡入淡出 150ms（`c()`）；
+// 曲线 AccelerateDecelerate = 0.5−0.5cos(πt)，即 `Animator::EaseInOutSine`。
+inline constexpr double kTopWidthSeconds = 0.200;
+inline constexpr double kTopTextSeconds = 0.150;
+
+// 顶栏按钮的几何与动画状态。几何只有这一份：Layout 写 rect，注册焦点与 DrawTopBar 都只读它，
+// 否则焦点框与胶囊各算一份，「圈和字」就会错开。
+struct TopButton
+{
+  char const* id = "";
+  wchar_t const* icon = nullptr;
+  std::wstring label;       // 空 = 只有图标（用户按钮取到用户名后才展开）
+  std::wstring shown;       // 实际绘制的文字（过长时省略号）
+  float labelW = 0.0f;      // 文字宽（Layout 里量）
+  Rect rect;                // 当前帧矩形（含动画中间态），命中与绘制共用
+  float w = kTopButton;     // 当前宽
+  float fromW = kTopButton;
+  float toW = kTopButton;
+  // 目标宽最近一次变化的时刻。进度 = (时钟 − startClock) / 时长，不做帧累加：
+  // 掉帧只影响采样点，不影响曲线，且 t>1 时精确停在端点。
+  double startClock = -1.0e9;
+  float textAlpha = 0.0f;
+};
+
+// 分类卡数据（官方 `ClassifyModel`：type/count/背景图/标题，收藏固定排第一）。
+struct ClassifyCard
+{
+  std::string type;   // "" = 全部、Movie、TV、LiveChannel、Video、Favorite
+  std::wstring title;
+  char const* asset = nullptr;
+  int count = 0;
+};
+
+struct HomeRow
+{
+  enum class Kind
+  {
+    Continue,
+    Libraries,
+    Classify,
+    Library,
+  };
+  std::string title;
+  Kind kind = Kind::Library;
+  std::string libraryGuid;
+  std::vector<MediaCard> cards;
+  std::vector<ClassifyCard> classify;
+  float topMargin = 0.0f;     // 官方 item_main_* 的 layout_marginTop
+  float bottomMargin = 0.0f;  // 续播行列表的 layout_marginBottom
+  float y = 0.0f;             // 行顶（内容坐标，0 = 屏幕顶）
+  float listTop = 0.0f;
+  float itemH = 0.0f;
+  float h = 0.0f;
+  ScrollAnim scroll;          // 行内横向
+};
+
+struct CardSlot
+{
+  std::string id;
+  Rect rect;        // 含滚动偏移的绘制矩形（整项：海报 + 文字）
+  int rowIndex = 0;
+  int cardIndex = 0;
+};
+
+class HomeScreen final : public Screen, public ScreenProbe
+{
+public:
+  std::string_view Id() const override { return "home"; }
+  char const* DebugName() const override { return "首页"; }
+  std::string_view InitialFocusId() const override { return {}; }
+
+  void OnEnter(ScreenContext& ctx, ScreenParams const&) override
+  {
+    m_token = std::make_shared<AsyncToken>();
+    ++m_epoch;
+    m_rows.clear();
+    m_slots.clear();
+    m_continue.clear();
+    m_libraries.clear();
+    m_itemsByLib.clear();
+    m_sums.clear();
+    m_posters.clear();
+    m_requested.clear();
+    m_error.clear();
+    m_toast.clear();
+    m_vscroll = ScrollAnim{};
+    // 官方进首页没有焦点（`temp_focus_view` 那个 1×1 占位拿着焦点），首屏停在滚动 0。
+    // 自动聚焦第一张卡不行：数据还没回来时会落到「收藏」卡上，把整页滚 264px。
+    Host().Focus().SetFocusById("home-surface");
+    m_lastFocus.clear();
+    Load(ctx);
+  }
+
+  void OnLeave(ScreenContext& ctx) override
+  {
+    (void)ctx;
+    if (m_token) m_token->alive = false;
+    ++m_epoch;
+  }
+
+  // 从其它屏返回：重拉「继续播放」+ 分类计数（播放页退出后进度条、条目数都会变）。
+  // 库行不重拉：卡片已看眼睛是绘制时经 `IWatchedState::Resolve` 覆盖的（DrawCard），
+  // 会话覆盖层一变下一帧就对；整页重拉只会打乱滚动位置与行序。
+  // 本屏实例在导航栈里存活，OnLeave 已把 m_token 置死，这里必须开新一轮。
+  void OnResume(ScreenContext& ctx) override
+  {
+    m_token = std::make_shared<AsyncToken>();
+    ++m_epoch;
+    // 首次加载还没完成就离开过（用户手快）：旧 token 已死，库行/首页行不会再来了，
+    // 整页重来。Load 只置 m_loading、不改焦点，导航恢复的焦点不会被抢走。
+    if (m_libraries.empty() && m_error.empty())
+    {
+      Load(ctx);
+      return;
+    }
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    ctx.vod.GetPlayListAsync([this, queue, token, epoch](ApiResult result,
+                                                         std::vector<MediaCard> cards) {
+      queue->Post(0, [this, token, epoch, result, cards = std::move(cards)]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (!result.transportOk || result.code != 0) return;
+        m_continue = std::move(cards);
+        RebuildRows();
+        FnTv::Log("UI 首页：返回刷新继续播放 %zu", m_continue.size());
+      });
+    });
+    ctx.vod.GetCategorySumAsync(
+        [this, queue, token, epoch](ApiResult result, std::map<std::string, int> sums) {
+          queue->Post(0, [this, token, epoch, result, sums = std::move(sums)]() {
+            if (!token->alive || epoch != m_epoch) return;
+            if (!result.transportOk || result.code != 0) return;
+            m_sums = std::move(sums);
+            RebuildRows();
+          });
+        });
+  }
+
+  void Frame(ScreenContext& ctx, double dtSeconds) override
+  {
+    StepTopBar(dtSeconds);
+    m_blink += dtSeconds;
+    m_prefsTimer += dtSeconds;
+    if (m_prefsTimer >= 1.0)
+    {
+      m_prefsTimer = 0.0;
+      ReadPrefs(ctx);  // 设置页改了角标开关，返回首页后 1 秒内生效
+    }
+    m_clockTimer += dtSeconds;
+    if (m_clockTimer >= 20.0)
+    {
+      m_clockTimer = 0.0;
+      UpdateClock();
+    }
+    if (!m_toast.empty())
+    {
+      m_toastSeconds += dtSeconds;
+      if (m_toastSeconds > 3.0) m_toast.clear();
+    }
+
+    // 滚动目标跟随焦点：横向把聚焦卡摆到 960、竖向把聚焦行摆到 540（官方两个 LayoutManager 的
+    // `requestChildRectangleOnScreen` 就是这两条）。
+    const std::string& focused = Host().Focus().FocusedId();
+    if (focused != m_lastFocus)
+    {
+      m_lastFocus = focused;
+      if (!m_lastFocus.empty()) FnTv::Log("UI 首页：焦点 -> %s", m_lastFocus.c_str());
+    }
+    int rowIndex = -1;
+    int cardIndex = -1;
+    for (auto const& slot : m_slots)
+    {
+      if (slot.id != focused) continue;
+      rowIndex = slot.rowIndex;
+      cardIndex = slot.cardIndex;
+      break;
+    }
+    if (rowIndex >= 0 && rowIndex < static_cast<int>(m_rows.size()) && !m_rows.empty())
+    {
+      HomeRow& row = m_rows[static_cast<size_t>(rowIndex)];
+      const float cardW = CardWidth(row.kind);
+      const float center =
+          size::homeSideInset + static_cast<float>(cardIndex) * (cardW + size::homeCardGap) + cardW * 0.5f;
+      row.scroll.Aim(std::clamp(center - kDesignWidth * 0.5f, 0.0f, MaxRowScroll(row)),
+                     kDesignWidth, m_uiClock, ScrollCurve::Quint);
+      m_vscroll.Aim(
+          std::clamp(row.y + row.h * 0.5f - kDesignHeight * 0.5f, 0.0f, MaxContentScroll()),
+          kDesignHeight, m_uiClock, ScrollCurve::Quart);
+    }
+    for (auto& row : m_rows) row.scroll.Step(m_uiClock);
+    m_vscroll.Step(m_uiClock);
+  }
+
+  void Layout(ScreenContext&, TextMetrics& tm, Size) override
+  {
+    m_slots.clear();
+    float cursor = size::homeContentTop;
+    for (size_t rowIndex = 0; rowIndex < m_rows.size(); ++rowIndex)
+    {
+      HomeRow& row = m_rows[rowIndex];
+      const float cardW = CardWidth(row.kind);
+      row.itemH = ItemHeight(row.kind);
+      row.y = cursor + row.topMargin;
+      row.listTop = row.y + size::homeTitleGap;
+      row.h = size::homeTitleGap + row.itemH + row.bottomMargin;
+      cursor = row.y + row.h;
+
+      row.scroll.Clamp(RowContentWidth(row), kDesignWidth);
+      const int count = CardCount(row);
+      for (int i = 0; i < count; ++i)
+      {
+        const float x = size::homeSideInset + static_cast<float>(i) * (cardW + size::homeCardGap) -
+                        row.scroll.value;
+        const Rect rect{x, row.listTop - m_vscroll.value, cardW, row.itemH};
+        const std::string id = SlotId(row, i);
+        m_slots.push_back(CardSlot{id, rect, static_cast<int>(rowIndex), i});
+        // 官方海报卡：聚焦放大 1.1、120ms、Decelerate（`O4.a`），不是 Leanback 的 150ms。
+        // 媒体库卡例外：官方这条链上只有 `UI.b`（名称条反白 + 描边），没有 `O4.a` → 不缩放。
+        const float zoom = row.kind == HomeRow::Kind::Libraries ? 1.0f : style::focusZoomSmall;
+        Host().Focus().Add(id, rect, true,
+                           [this, rowIndex, i]() { Activate(static_cast<int>(rowIndex), i); }, {},
+                           -1.0f, "home-row-" + std::to_string(rowIndex), false, zoom,
+                           ZoomTiming::ListCard);
+      }
+    }
+    m_contentHeight = cursor;
+    m_vscroll.Clamp(m_contentHeight, kDesignHeight);
+
+    // 顶栏四项：几何在 LayoutTopBar 里算一次（右锚 → 从右往左串），这里不再存第二份坐标。
+    LayoutTopBar(tm);
+    // 官方 `temp_focus_view`：1×1 可聚焦占位，进页面拿着焦点、什么都不画（在左侧，不在中间）。
+    // 首按 DOWN 会按几何落到第一行的第一张卡（占位 x≈0，离第一张最近），与官方一致。
+    Host().Focus().Add("home-surface", Rect{0.0f, 0.0f, 1.0f, 1.0f}, true, []() {}, {}, -1.0f,
+                       "home-top");
+    if (!m_error.empty())
+    {
+      Host().Focus().Add("home-retry", m_retryRect, true, [this]() { Reload(); }, {}, -1.0f);
+    }
+  }
+
+  void Render(ScreenContext&, RenderFrame& rf) override
+  {
+    IDrawContext& dc = rf.Draw();
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent1);
+
+    // 内容只按屏幕裁剪（官方 `clipToPadding=false`：滚动后内容会钻到顶栏下面，由顶栏的不透明
+    // 背景盖住）。额外在 180 处裁一刀会切掉第一行上沿与放大后的卡边。
+    dc.PushClip(Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight});
+    for (size_t rowIndex = 0; rowIndex < m_rows.size(); ++rowIndex)
+    {
+      const HomeRow& row = m_rows[rowIndex];
+      TextStyle title = Text(40.0f, style::textTitle, style::weightBold);
+      dc.DrawText(Wide(row.title), Rect{size::homeSideInset, row.y - m_vscroll.value, 1600.0f, 47.0f},
+                  title);
+    }
+    // 聚焦卡最后画：官方 `TrBoxRecyclerView.getChildDrawingOrder` 把聚焦项排到最后。
+    for (auto const& slot : m_slots)
+    {
+      if (Host().Focus().IsFocused(slot.id)) continue;
+      DrawSlot(dc, slot);
+    }
+    for (auto const& slot : m_slots)
+    {
+      if (!Host().Focus().IsFocused(slot.id)) continue;
+      DrawSlot(dc, slot);
+    }
+    dc.PopClip();
+
+    DrawTopBar(dc);
+
+    if (!m_error.empty())
+    {
+      TextStyle err = Text(32.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+      dc.DrawText(Wide(m_error), Rect{0.0f, 500.0f, kDesignWidth, 60.0f}, err);
+      DrawPill(dc, m_retryRect, L"重试", Host().Focus().IsFocused("home-retry"), false, 32.0f);
+    }
+    else if (m_loading && m_rows.empty())
+    {
+      // 官方 `skeleton_home`：3 组「标题条 + 一排 4 张 220 高块」，1 s 一圈扫光。
+      SkeletonStyle skeleton;
+      DrawSkeletonHome(dc, skeleton, SkeletonPhase(m_uiClock, skeleton.periodSec));
+    }
+    else if (m_rows.empty())
+    {
+      TextStyle empty = Text(32.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+      dc.DrawText(L"还没有媒体库", Rect{0.0f, 500.0f, kDesignWidth, 60.0f}, empty);
+    }
+
+    if (!m_toast.empty())
+    {
+      const Rect toast{(kDesignWidth - 760.0f) * 0.5f, 952.0f, 760.0f, 64.0f};
+      dc.FillRoundedRect(toast, 32.0f, style::overlayDim);
+      TextStyle text = Text(28.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
+      dc.DrawText(m_toast, toast, text);
+    }
+  }
+
+  std::string DebugState() const override
+  {
+    return "rows=" + std::to_string(m_rows.size()) + " libraries=" +
+           std::to_string(m_libraries.size()) + " continue=" + std::to_string(m_continue.size()) +
+           " posters=" + std::to_string(m_posters.size()) +
+           " scorePref=" + (m_badges.score ? "1" : "0") +
+           " watchedPref=" + (m_badges.watched ? "1" : "0") +
+           " resolutionPref=" + (m_badges.resolution ? "1" : "0") +
+           " vscroll=" + std::to_string(static_cast<int>(m_vscroll.value)) +
+           " error=" + (m_error.empty() ? "0" : "1") +
+           " loading=" + (m_loading ? "1" : "0");
+  }
+
+private:
+  // ---- 行几何（官方 item_main_* 的实测值）----
+  static float CardWidth(HomeRow::Kind kind)
+  {
+    switch (kind)
+    {
+    case HomeRow::Kind::Continue: return size::wideCardW;
+    case HomeRow::Kind::Libraries: return size::libraryCardW;
+    case HomeRow::Kind::Classify: return size::classifyCardW;
+    default: return style::cardWidth;
+    }
+  }
+
+  static float ItemHeight(HomeRow::Kind kind)
+  {
+    switch (kind)
+    {
+    case HomeRow::Kind::Continue:
+      return size::wideCardH + size::cardTitleTop + size::cardTitleH + size::cardSubH;
+    case HomeRow::Kind::Libraries: return size::libraryCardH;
+    case HomeRow::Kind::Classify: return size::classifyCardH;
+    default:
+      return style::cardHeight + size::cardTitleTop + size::cardTitleH + size::cardSubH;
+    }
+  }
+
+  static int CardCount(HomeRow const& row)
+  {
+    return row.kind == HomeRow::Kind::Classify ? static_cast<int>(row.classify.size())
+                                               : static_cast<int>(row.cards.size());
+  }
+
+  static float RowContentWidth(HomeRow const& row)
+  {
+    const int count = CardCount(row);
+    if (count <= 0) return kDesignWidth;
+    return 2.0f * size::homeSideInset + static_cast<float>(count) * CardWidth(row.kind) +
+           static_cast<float>(count - 1) * size::homeCardGap;
+  }
+
+  float MaxRowScroll(HomeRow const& row) const
+  {
+    return std::max(0.0f, RowContentWidth(row) - kDesignWidth);
+  }
+
+  float MaxContentScroll() const { return std::max(0.0f, m_contentHeight - kDesignHeight); }
+
+  static std::string SlotId(HomeRow const& row, int index)
+  {
+    switch (row.kind)
+    {
+    case HomeRow::Kind::Continue: return "home-c-" + row.cards[static_cast<size_t>(index)].guid;
+    case HomeRow::Kind::Libraries: return "home-lib-" + row.cards[static_cast<size_t>(index)].guid;
+    case HomeRow::Kind::Classify:
+    {
+      const std::string& type = row.classify[static_cast<size_t>(index)].type;
+      return type.empty() ? "home-cls-all" : "home-cls-" + type;
+    }
+    default: return "home-p-" + row.cards[static_cast<size_t>(index)].guid;
+    }
+  }
+
+  // 顶栏动画：聚焦才展开，进度 = (时钟 − 目标变化时刻) / 时长；曲线 AccelerateDecelerate。
+  void StepTopBar(double dtSeconds)
+  {
+    m_uiClock += dtSeconds;
+    for (auto& button : m_top)
+    {
+      const bool focused = Host().Focus().IsFocused(button.id);
+      const float target =
+          (focused && button.labelW > 0.0f) ? kTopButton + kTopTextGap + button.labelW : kTopButton;
+      if (std::abs(target - button.toW) > 0.01f)
+      {
+        button.fromW = button.w;
+        button.toW = target;
+        button.startClock = m_uiClock;
+      }
+      const double elapsed = m_uiClock - button.startClock;
+      const float widthT = Animator::EaseInOutSine(static_cast<float>(elapsed / kTopWidthSeconds));
+      button.w = button.fromW + (button.toW - button.fromW) * widthT;
+      // 文字单独一条 150ms：宽 200ms、字 150ms，两者不同步才和官方一致。
+      const float textT = Animator::Clamp01(static_cast<float>(elapsed / kTopTextSeconds));
+      button.textAlpha = focused ? textT : 1.0f - textT;
+    }
+  }
+
+  // 顶栏几何在这里算一次：右锚固定，从右往左串（等价官方 LinearLayout + weight 1 弹性空当），
+  // 宽度取当前动画值，所以左侧相邻按钮连续左移、不会压到别人。焦点矩形直接用 rect。
+  void LayoutTopBar(TextMetrics& tm)
+  {
+    const float connectLeft = kTopConnectRight - tm.MeasureText(
+                                                   L"局域网连接",
+                                                   Text(size::font30, color::textProse,
+                                                        style::weightRegular, HAlign::Right,
+                                                        VAlign::Middle))
+                                                   .w;
+    float right = connectLeft - kTopConnectGap;
+    for (int i = 3; i >= 0; --i)
+    {
+      TopButton& button = m_top[i];
+      button.labelW = 0.0f;
+      if (!button.label.empty())
+      {
+        const TextStyle text =
+            Text(kTopText, style::textTitleFix, style::weightRegular, HAlign::Left, VAlign::Middle);
+        float width = tm.MeasureText(button.label, text).w;
+        if (width > kTopLabelMax)
+        {
+          tm.Ellipsize(button.label, text, kTopLabelMax, button.shown);
+          width = kTopLabelMax;
+        }
+        else
+        {
+          button.shown = button.label;
+        }
+        button.labelW = width;
+      }
+      button.rect = Rect{right - button.w, kTopY, button.w, kTopButton};
+      right = button.rect.x - kTopGap;
+      // ringRadius < 0 = 自绘焦点态（白胶囊），FocusManager 不再叠外框。
+      // 行 id 必须与占位 `home-surface` 不同：同属一行时 UP 会按「行记忆」回到占位
+      // （1×1、什么都不画），顶栏永远进不去；分两行后 UP 按几何落在最近的顶栏按钮上。
+      Host().Focus().Add(button.id, button.rect, true, [this, i]() { ActivateTopBar(i); }, {},
+                         -1.0f, "home-topbar");
+    }
+  }
+
+  void ActivateTopBar(int index)
+  {
+    switch (index)
+    {
+      case 0: Host().Nav().Push("search", ScreenParams{}); break;
+      case 1: Reload(); break;
+      case 2: Host().Nav().Push("account", ScreenParams{}); break;
+      // 官方顶栏第 4 个按钮（☰，聚焦时展开的标签是「设置」）进的是 MoreActivity，
+      // 设置页还要再点更多页的「设置」卡；直接跳设置页会少一层官方页面。
+      case 3: Host().Nav().Push("more", ScreenParams{}); break;
+      default: break;
+    }
+  }
+
+  void ReadPrefs(ScreenContext& ctx)
+  {
+    m_badges = ReadCardBadgeStyle(ctx);
+  }
+
+  void Load(ScreenContext& ctx)
+  {
+    m_loading = true;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    UpdateClock();
+
+    // 顶栏用户按钮的文字 = 登录用户名（官方 `MainActivity:287 fbPerson.setText(username)`）。
+    // 取不到就保持纯图标，不重试、不弹错（与官方未登录态一致）。
+    ctx.vod.GetUserInfoAsync([this, queue, token, epoch](ApiResult result, UserInfo info) {
+      queue->Post(0, [this, token, epoch, result, info = std::move(info)]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (result.transportOk && result.code == 0 && !info.username.empty())
+          m_top[2].label = Wide(info.username);
+      });
+    });
+
+    // 分类行的 6 个数字（收藏/全部/电影/电视节目/直播/其他）：`GET /v/api/v1/mediadb/sum`。
+    ctx.vod.GetCategorySumAsync([this, queue, token, epoch](
+                                    ApiResult result, std::map<std::string, int> sums) {
+      queue->Post(0, [this, token, epoch, result, sums = std::move(sums)]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (result.transportOk && result.code == 0)
+        {
+          m_sums = std::move(sums);
+          RebuildRows();
+        }
+      });
+    });
+
+    ctx.vod.GetPlayListAsync([this, queue, token, epoch](ApiResult result, std::vector<MediaCard> cards) {
+      queue->Post(0, [this, token, epoch, result, cards = std::move(cards)]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (result.transportOk && result.code == 0)
+        {
+          m_continue = cards;
+          RebuildRows();
+        }
+      });
+    });
+
+    ctx.vod.GetMediaLibrariesAsync(
+        [this, queue, token, epoch](ApiResult result, std::vector<MediaCard> libs) {
+      queue->Post(0, [this, token, epoch, result, libs = std::move(libs)]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (!result.transportOk)
+        {
+          m_loading = false;
+          m_error = "读取媒体库失败：网络未连通";
+          FnTv::Log("UI 首页：取媒体库失败（transport）");
+          return;
+        }
+        if (result.code != 0)
+        {
+          m_loading = false;
+          m_error = "读取媒体库失败（code=" + std::to_string(result.code) + "）";
+          return;
+        }
+        m_libraries = libs;
+        if (m_libraries.empty()) m_error.clear();
+        RebuildRows();
+        // 每个库第一页：官方首页行固定 22 条（ItemReqParams pageSize=22）。
+        for (auto const& lib : m_libraries)
+        {
+          if (lib.guid.empty()) continue;
+          QueueLibraryRow(lib);
+        }
+      });
+    });
+  }
+
+  void QueueLibraryRow(MediaCard const& lib)
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = lib.guid;
+    // 首页每库行是「合集层」查询：五类 type + exclude_grouped_video=1，不能和库根/分类页共用
+    // 一套策略（MakeHomeRowQuery 与）。
+    Host().Context().vod.GetItemsAsync(
+        MakeHomeRowQuery(guid),
+        [this, queue, token, epoch, guid](ApiResult result, std::vector<MediaCard> cards,
+                                          int total) {
+          (void)total;  // 行内只取首屏，不显示计数（t102）
+          queue->Post(0, [this, token, epoch, guid, result, cards = std::move(cards)]() {
+            if (!token->alive || epoch != m_epoch) return;
+            FnTv::Log("UI 首页：库 %s 第一页 ok=%d code=%d n=%zu", guid.c_str(),
+                      result.transportOk ? 1 : 0, result.code, cards.size());
+            if (!result.transportOk || result.code != 0) return;
+            m_itemsByLib[guid] = cards;
+            RebuildRows();
+          });
+        });
+  }
+
+  // 官方行顺序（`KI.java` case 0）：继续播放（有才加）→ 媒体库 → 分类 → 每库一行。
+  void RebuildRows()
+  {
+    m_loading = false;
+    m_rows.clear();    if (!m_continue.empty())
+    {
+      HomeRow row;
+      row.title = "继续播放";
+      row.kind = HomeRow::Kind::Continue;
+      row.cards = m_continue;
+      row.topMargin = 0.0f;
+      row.bottomMargin = size::homeRowGap;  // 官方续播行的列表 marginBottom=52
+      m_rows.push_back(std::move(row));
+    }
+    if (!m_libraries.empty())
+    {
+      HomeRow row;
+      row.title = "媒体库";
+      row.kind = HomeRow::Kind::Libraries;
+      row.cards = m_libraries;
+      row.topMargin = 0.0f;                 // 官方媒体库行没有 marginTop
+      m_rows.push_back(std::move(row));
+    }
+    {
+      HomeRow row;
+      row.title = "分类";
+      row.kind = HomeRow::Kind::Classify;
+      row.topMargin = size::homeRowGap;
+      row.classify = ClassifyCards();
+      m_rows.push_back(std::move(row));
+    }
+    for (auto const& lib : m_libraries)
+    {
+      HomeRow row;
+      row.title = lib.title;
+      row.kind = HomeRow::Kind::Library;
+      row.libraryGuid = lib.guid;
+      row.topMargin = size::homeRowGap;
+      auto it = m_itemsByLib.find(lib.guid);
+      if (it != m_itemsByLib.end()) row.cards = it->second;
+      m_rows.push_back(std::move(row));
+    }
+    // 一行摘要（连库行卡片数）：真机上「库行是空的」这类问题只能靠日志分辨是接口没回还是行没建。
+    std::string summary;
+    for (auto const& row : m_rows)
+    {
+      if (!summary.empty()) summary += ' ';
+      summary += (row.kind == HomeRow::Kind::Classify ? "k" : "c") +
+                 std::to_string(CardCount(row));
+    }
+    FnTv::Log("UI 首页：行 %zu（%s）", m_rows.size(), summary.c_str());
+  }
+
+  // 分类卡（官方 `HomeViewModel.l` + 运行期插入的收藏卡）：收藏固定第一张，其余按官方顺序。
+  std::vector<ClassifyCard> ClassifyCards() const
+  {
+    auto count = [this](char const* key) {
+      auto it = m_sums.find(key);
+      return it == m_sums.end() ? 0 : it->second;
+    };
+    return {
+        {"Favorite", L"收藏", kAssetClassifyFavorite, count("favorite")},
+        {"", L"全部", kAssetClassifyAll, count("total")},
+        {"Movie", L"电影", kAssetClassifyMovie, count("movie")},
+        {"TV", L"电视节目", kAssetClassifyTv, count("tv")},
+        {"LiveChannel", L"直播", kAssetClassifyLive, count("live")},
+        {"Video", L"其他", kAssetClassifyOther, count("video")},
+    };
+  }
+
+  void Reload()
+  {
+    m_rows.clear();
+    m_continue.clear();
+    m_libraries.clear();
+    m_itemsByLib.clear();
+    m_sums.clear();
+    m_error.clear();
+    m_vscroll = ScrollAnim{};
+    ++m_epoch;
+    Host().Focus().SetFocusById("home-surface");
+    Load(Host().Context());
+  }
+
+  void UpdateClock()
+  {
+    std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    wchar_t buffer[16] = {};
+    swprintf_s(buffer, L"%02d:%02d", local.tm_hour, local.tm_min);
+    m_clock = buffer;
+  }
+
+  void ShowToast(std::wstring text)
+  {
+    m_toast = std::move(text);
+    m_toastSeconds = 0.0;
+  }
+
+  void Activate(int rowIndex, int cardIndex)
+  {
+    if (rowIndex < 0 || rowIndex >= static_cast<int>(m_rows.size())) return;
+    HomeRow& row = m_rows[static_cast<size_t>(rowIndex)];
+    if (row.kind == HomeRow::Kind::Classify)
+    {
+      if (cardIndex < 0 || cardIndex >= static_cast<int>(row.classify.size())) return;
+      const ClassifyCard& card = row.classify[static_cast<size_t>(cardIndex)];
+      ScreenParams params;
+      if (card.type == "Favorite")
+      {
+        params.title = "收藏";
+        params.extra.push_back({"favorite", "1"});
+        params.extra.push_back({"favoriteType", ""});
+      }
+      else
+      {
+        // 官方走 `CategoryListActivity(type)`：整类列表，不限定媒体库。这里用媒体库页的
+        // 「按类型」模式（`tags.type`），查询形状一致。
+        params.title = Narrow(card.title);
+        params.extra.push_back({"classify", "1"});
+        params.extra.push_back({"classifyType", card.type});
+      }
+      Host().Nav().Push("library", std::move(params));
+      return;
+    }
+    if (cardIndex < 0 || cardIndex >= static_cast<int>(row.cards.size())) return;
+    MediaCard const& card = row.cards[static_cast<size_t>(cardIndex)];
+    if (row.kind == HomeRow::Kind::Libraries)
+    {
+      ScreenParams params;
+      params.guid = card.guid;
+      params.title = card.title;
+      params.library = card.title;
+      params.extra.push_back({"libraryKind", LibraryKindName(card.libraryKind)});
+      Host().Nav().Push("library", std::move(params));
+      return;
+    }
+    if (card.isFolder)
+    {
+      ScreenParams params;
+      params.guid = card.guid;
+      params.title = card.title;
+      params.library = row.title;
+      params.extra.push_back({"folder", "1"});
+      params.extra.push_back({"parentTitle", row.title});
+      Host().Nav().Push("library", std::move(params));
+      return;
+    }
+    if (card.guid.empty()) return;
+    // 续播卡按 A 直接起播（官方实测：按下去就进播放页并「已自动跳转至上次观看位置」，
+    // 不经过详情页）；库里/推荐里的普通卡才进详情。
+    ScreenParams params;
+    params.guid = card.guid;
+    params.title = card.title;
+    if (row.kind == HomeRow::Kind::Continue)
+      Host().Nav().Push("player", std::move(params));
+    else
+      OpenMediaCard(Host(), card);
+  }
+
+  void EnsurePoster(std::string const& url, int width, int height)
+  {
+    if (url.empty() || m_posters.count(url) != 0 || m_requested.count(url) != 0) return;
+    m_requested.insert(url);
+    auto token = m_token;
+    MessageQueue* queue = &Host().Messages();
+    Host().Context().services.Posters().Request(url, width, height,
+                                     [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
+                                       if (!bitmap) return;
+                                       queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
+                                         if (!token->alive) return;
+                                         m_posters[url] = bitmap;
+                                       });
+                                     });
+  }
+
+  void DrawTopBar(IDrawContext& dc)
+  {
+    // 官方 `activity_main.xml` 的 `MenuInfoView`：高 = 85 内容 + paddingTop 60 + paddingBottom 26 = 171。
+    // 内部从左到右：85 高的 logo → 弹性空 → 四颗 60×60 按钮 → 局域网连接 30sp →
+    // 1×26 分隔线 → 时钟 32sp（右边距 80）。聚焦时按钮向右展开成「图标 + 文字」白底胶囊。
+    dc.FillRect(Rect{0.0f, 0.0f, kDesignWidth, 171.0f}, style::bgContent1);
+    auto logo = Asset(Host().Context(), kAssetSmallLogo);
+    if (!DrawAssetFit(dc, logo, Rect{80.0f, 60.0f, 480.0f, 85.0f}))
+    {
+      TextStyle text =
+          Text(40.0f, style::textTitle, style::weightBold, HAlign::Left, VAlign::Middle);
+      dc.DrawText(L"飞牛TV", Rect{80.0f, 60.0f, 480.0f, 85.0f}, text);
+    }
+
+    for (auto const& button : m_top)
+    {
+      const bool focused = Host().Focus().IsFocused(button.id);
+      // 官方 `bg_focus_button` selector：聚焦 fill_fill_5(纯白)，未聚焦 fill_fill_2(深盘)，
+      // radius 1000dp = 全胶囊。焦点态就是这块填充，不再叠焦点框。
+      dc.FillRoundedRect(button.rect, button.rect.h * 0.5f,
+                         focused ? style::bgTabFocus : style::fillFill2);
+      IconStyle icon;
+      icon.size = kTopIcon;
+      icon.color = focused ? style::textTitleFix : style::textDesc;
+      // 框只决定横向定位（左内距 14），高度取胶囊满高：DrawIcon 走
+      // DrawTextLayout(D2D1_DRAW_TEXT_OPTIONS_CLIP)，框高小于图标字体行高（≈1.19×size）时
+      // 会裁掉字形顶部——32×32 的框会让四个图标全部削顶。
+      dc.DrawIcon(button.icon, Rect{button.rect.x + kTopPad, button.rect.y, kTopIcon, button.rect.h},
+                  icon);
+      if (button.labelW > 0.0f && button.textAlpha > 0.01f)
+      {
+        // 颜色随焦点瞬时切换（官方 setTextColor），只有 alpha 渐变；
+        // 失焦那一瞬是「深盘上的浅灰字」淡出，与官方一致。
+        const Color tint = focused ? style::textTitleFix : style::textDesc;
+        TextStyle text = Text(kTopText, tint.WithAlpha(tint.a * button.textAlpha),
+                              style::weightRegular, HAlign::Left, VAlign::Middle);
+        dc.DrawText(button.shown,
+                    Rect{button.rect.x + kTopPad + kTopIcon + kTopTextGap, button.rect.y,
+                         button.labelW, button.rect.h},
+                    text);
+      }
+    }
+
+    TextStyle connect = Text(size::font30, color::textProse, 400.0f, HAlign::Right, VAlign::Middle);
+    dc.DrawText(L"局域网连接", Rect{kTopConnectRight - 220.0f, 60.0f, 220.0f, 85.0f}, connect);
+    dc.FillRect(Rect{1740.0f, 88.0f, 1.0f, 26.0f}, color::divider);
+    TextStyle clock = Text(32.0f, color::textProse, 400.0f, HAlign::Right, VAlign::Middle);
+    dc.DrawText(m_clock, Rect{1740.0f, 60.0f, 100.0f, 85.0f}, clock);
+  }
+
+  // ---------------- 卡片 ----------------
+
+  void DrawSlot(IDrawContext& dc, CardSlot const& slot)
+  {
+    const HomeRow& row = m_rows[static_cast<size_t>(slot.rowIndex)];
+    switch (row.kind)
+    {
+    case HomeRow::Kind::Continue:
+      DrawContinueCard(dc, slot, row.cards[static_cast<size_t>(slot.cardIndex)]);
+      break;
+    case HomeRow::Kind::Libraries:
+      DrawLibraryTile(dc, slot, row.cards[static_cast<size_t>(slot.cardIndex)]);
+      break;
+    case HomeRow::Kind::Classify:
+      DrawClassifyTile(dc, slot, row.classify[static_cast<size_t>(slot.cardIndex)]);
+      break;
+    default:
+      DrawMovieCard(dc, slot, row.cards[static_cast<size_t>(slot.cardIndex)]);
+      break;
+    }
+  }
+
+  // 官方 `item_movies`：海报 260×390 + 12 + 标题 28sp + 副标题 24sp；海报内底部 96 高渐变、
+  // 44 高清晰度行（左端 36dp 眼睛）、左上 40 高评分角标（22sp #FFC700、padding 8、margin 14）。
+  void DrawMovieCard(IDrawContext& dc, CardSlot const& slot, MediaCard const& card)
+  {
+    FocusZoomScope zoom(dc, Host().Focus(), slot.id, slot.rect);
+    const bool focused = Host().Focus().IsFocused(slot.id);
+    const Rect poster{slot.rect.x, slot.rect.y, slot.rect.w, style::cardHeight};
+    EnsurePoster(card.posterUrl, 400, 600);
+
+    if (card.isFolder)
+    {
+      DrawFolderCollage(dc, card, poster);
+    }
+    else
+    {
+      auto it = m_posters.find(card.posterUrl);
+      DrawCover(dc, it == m_posters.end() ? nullptr : it->second, poster, style::radiusCard,
+                style::bgPlaceholder);
+    }
+
+    // 底部渐变（官方 `bg_shadow`）：与列表页共用一份实现
+    if (!card.isFolder) DrawCardShadow(dc, poster, style::radiusCard, size::shadowH);
+
+    // 描边：聚焦 4dp 白、否则 1dp border_border_0（官方 `bg_item_movies` + NiceImageView 边框）
+    dc.StrokeRoundedRect(poster, style::radiusCard, focused ? 4.0f : 1.0f,
+                         focused ? style::borderBorder4 : style::borderBorder0);
+
+    // 评分角标（官方 tv_score：22sp、40 高、margin 14、padding 8/8、底 #b2000000 r8）
+    if (m_badges.score) DrawScoreBadge(dc, poster, card.rating);
+
+    if (m_badges.resolution)
+      DrawResolutionBadges(dc, Host().Context(), card, poster, size::resRowH);
+
+    // 眼睛角标：官方放在清晰度行左端（36dp、text_desc、marginStart 16）。
+    // 已观看状态优先读本次会话的覆盖层，详情页刚点过的值返回首页立即生效。
+    if (m_badges.watched && card.type != "LiveChannel" &&
+        Host().Context().watched.Resolve(card.guid, card.watched))
+      DrawWatchedBadge(dc, poster, true, size::resRowH);
+
+    DrawCardText(dc, slot.rect, poster.Bottom(), card);
+  }
+
+  // 目录条目（官方 item_directory）：8dp 内衬的四图拼贴 + 左上 folder 角标。
+  void DrawFolderCollage(IDrawContext& dc, MediaCard const& card, Rect const& poster)
+  {
+    dc.PushClipRounded(poster, style::radiusCard);
+    dc.FillRect(poster, style::bgPlaceholder);
+    const Rect inner{poster.x + 8.0f, poster.y + 8.0f, poster.w - 16.0f, poster.h - 16.0f};
+    if (card.posterList.size() >= 2)
+    {
+      const float halfW = (inner.w - 8.0f) * 0.5f;
+      const float halfH = (inner.h - 8.0f) * 0.5f;
+      for (size_t i = 0; i < 4 && i < card.posterList.size(); ++i)
+      {
+        EnsurePoster(card.posterList[i], 200, 200);
+        auto it = m_posters.find(card.posterList[i]);
+        const float x = inner.x + (i % 2 == 0 ? 0.0f : halfW + 8.0f);
+        const float y = inner.y + (i < 2 ? 0.0f : halfH + 8.0f);
+        DrawCover(dc, it == m_posters.end() ? nullptr : it->second, Rect{x, y, halfW, halfH}, 8.0f,
+                  style::bgContent2);
+      }
+    }
+    else
+    {
+      IconStyle first;
+      first.size = std::min(inner.w, inner.h) * 0.34f;
+      first.color = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x66);
+      dc.DrawIcon(kIconFolder, inner, first);
+    }
+    dc.PopClip();
+
+    const Rect tag{poster.x + 14.0f, poster.y + 14.0f, 52.0f, 52.0f};
+    dc.FillRoundedRect(tag, size::radiusChip, color::scrim);
+    IconStyle folder;
+    folder.size = 24.0f;
+    folder.color = color::textProse;
+    dc.DrawIcon(kIconFolder, tag, folder);
+  }
+
+  // 卡片下方两行文字：标题 28sp `text_prose`、副标题 24sp `text_desc`，都居中（官方 item_movies）。
+  void DrawCardText(IDrawContext& dc, Rect const& slotRect, float posterBottom, MediaCard const& card,
+                    bool continueCard = false)
+  {
+    TextStyle title = Text(28.0f, color::textProse, 400.0f, HAlign::Center, VAlign::Top,
+                           Overflow::Ellipsis);
+    dc.DrawText(Wide(card.title),
+                Rect{slotRect.x, posterBottom + size::cardTitleTop, slotRect.w, size::cardTitleH},
+                title);
+    const std::wstring sub = continueCard ? ContinueSubtitle(card) : CardSubtitle(card);
+    if (!sub.empty())
+    {
+      TextStyle subStyle =
+          Text(24.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Top, Overflow::Ellipsis);
+      dc.DrawText(sub,
+                  Rect{slotRect.x, posterBottom + size::cardTitleTop + size::cardTitleH, slotRect.w,
+                       size::cardSubH},
+                  subStyle);
+    }
+  }
+
+  // 续播卡副标题（官方 `GA.onBindViewHolder`）：Movie →「电影」、Episode →「第 N 季 · 第 N 集」、
+  // Season →「共 N 集」、LiveChannel →「直播」。Movie 不带年份（列表卡才带）。
+  std::wstring ContinueSubtitle(MediaCard const& card) const
+  {
+    if (card.type == "Movie") return L"电影";
+    if (card.type == "LiveChannel") return L"直播";
+    if (card.type == "Season")
+      return card.numberOfEpisodes > 0 ? (L"共 " + std::to_wstring(card.numberOfEpisodes) + L" 集")
+                                       : std::wstring();
+    if (card.type == "Episode")
+    {
+      std::wstring out;
+      if (card.seasonNumber > 0) out = L"第 " + std::to_wstring(card.seasonNumber) + L" 季";
+      if (card.episodeNumber > 0)
+      {
+        if (!out.empty()) out += L" · ";
+        out += L"第 " + std::to_wstring(card.episodeNumber) + L" 集";
+      }
+      return out;
+    }
+    return {};
+  }
+
+  // 副标题（官方 `C2638wb0.h`）：Movie → 年份/「电影」，TV → 「共 N 集|季」+ 年份，
+  // Season → 「共 N 集」，Episode → 「第 N 季 · 第 N 集」，Directory/Video → 空。
+  std::wstring CardSubtitle(MediaCard const& card) const
+  {
+    std::wstring out;
+    auto append = [&out](std::wstring const& part) {
+      if (part.empty()) return;
+      if (!out.empty()) out += L" · ";
+      out += part;
+    };
+    if (card.type == "Movie")
+    {
+      append(card.year > 0 ? std::to_wstring(card.year) : std::wstring(L"电影"));
+    }
+    else if (card.type == "TV")
+    {
+      if (card.numberOfEpisodes > 0)
+        append(L"共 " + std::to_wstring(card.numberOfEpisodes) + L" 集");
+      else if (card.seasonNumber > 1)
+        append(L"共 " + std::to_wstring(card.seasonNumber) + L" 季");
+      if (card.year > 0) append(std::to_wstring(card.year));
+    }
+    else if (card.type == "Season")
+    {
+      if (card.numberOfEpisodes > 0) append(L"共 " + std::to_wstring(card.numberOfEpisodes) + L" 集");
+      if (card.year > 0) append(std::to_wstring(card.year));
+    }
+    else if (card.type == "Episode")
+    {
+      if (card.seasonNumber > 0) append(L"第 " + std::to_wstring(card.seasonNumber) + L" 季");
+      if (card.episodeNumber > 0) append(L"第 " + std::to_wstring(card.episodeNumber) + L" 集");
+    }
+    else if (card.type == "LiveChannel")
+    {
+      append(L"直播");
+    }
+    return out;
+  }
+
+  // 官方 `item_movies_play`：398×224 海报 + 12 + 标题 28sp + 副标题 24sp；
+  // 海报内底部进度条（6 高、margin 16、圆角 10、轨道 #4dffffff、进度 brand_default），
+  // 右上「已观看」角标（22sp、padding 8/4、margin 12/8、底 #cc000000 r8）。
+  void DrawContinueCard(IDrawContext& dc, CardSlot const& slot, MediaCard const& card)
+  {
+    FocusZoomScope zoom(dc, Host().Focus(), slot.id, slot.rect);
+    const bool focused = Host().Focus().IsFocused(slot.id);
+    const Rect poster{slot.rect.x, slot.rect.y, slot.rect.w, size::wideCardH};
+    EnsurePoster(card.posterUrl, 400, 300);
+    auto it = m_posters.find(card.posterUrl);
+    DrawCover(dc, it == m_posters.end() ? nullptr : it->second, poster, style::radiusCard,
+              style::bgPlaceholder);
+    // 官方未聚焦时 `niceImageView.i(0, ...)` = 不描边（不是 1dp），只有聚焦才加 4dp 白边。
+    if (focused) dc.StrokeRoundedRect(poster, style::radiusCard, 4.0f, style::borderBorder4);
+
+    if (card.type != "LiveChannel" && card.progressPercent > 0)
+    {
+      const Rect track{poster.x + 16.0f, poster.Bottom() - 16.0f - 6.0f, poster.w - 32.0f, 6.0f};
+      dc.FillRoundedRect(track, 3.0f, Color::FromBytes(0xFF, 0xFF, 0xFF, 0x4D));
+      const float percent = static_cast<float>(card.progressPercent) / 100.0f;
+      if (percent > 0.0f)
+        dc.FillRoundedRect(Rect{track.x, track.y, track.w * percent, track.h}, 3.0f,
+                           style::textBrand);
+    }
+
+    if (Host().Context().watched.Resolve(card.guid, card.watched))
+    {
+      const std::wstring label = L"已观看";
+      TextStyle tag = Text(22.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
+      const Rect box{poster.Right() - 12.0f - (16.0f + 66.0f), poster.y + 8.0f, 16.0f + 66.0f, 32.0f};
+      dc.FillRoundedRect(box, size::radiusChip, Color::FromBytes(0x00, 0x00, 0x00, 0xCC));
+      dc.DrawText(label, box, tag);
+    }
+
+    // 续播卡副标题优先显示「第 N 季 · 第 N 集」这类位置信息；Movie 显示「电影」。
+    DrawCardText(dc, slot.rect, poster.Bottom(), card, true);
+  }
+
+  // 官方 `item_main_list_item_media_library`：410×298、内衬 8、3 张 130 宽海报（缝 2）；
+  // 底部 60 是「倒影（同图 scaleY=-1）+ 名称条（`bg_media_text #e6111418`）」，两者同锚父底、
+  // 完全重叠，所以海报高 = 内高 − 60，由容器现推（`size::LibraryPosterH`），不写常量。
+  // 内层内容按 `cl_media` 的 10dp 圆角裁切（外层背景/描边仍是 16）。
+  // 聚焦只加 4dp 白边 + 名称条反白（官方 `UI.b`：底 `text_title` #FFFFFF、字 `text_title_fix` #101114）。
+  void DrawLibraryTile(IDrawContext& dc, CardSlot const& slot, MediaCard const& card)
+  {
+    const bool focused = Host().Focus().IsFocused(slot.id);
+    const Rect rect = slot.rect;
+    const Rect inner{rect.x + size::libraryPad, rect.y + size::libraryPad,
+                     rect.w - 2.0f * size::libraryPad, rect.h - 2.0f * size::libraryPad};
+    const float posterH = size::LibraryPosterH(rect.h);
+    const float posterW = size::LibraryPosterW(rect.w);
+    const Rect bar{inner.x, inner.y + posterH, inner.w, size::libraryNameBarH};
+
+    dc.FillRoundedRect(rect, style::radiusCard, style::bgPlaceholder);
+    dc.PushClipRounded(inner, size::libraryInnerRadius);
+
+    if (card.customPoster)
+    {
+      // 官方自定义封面分支（`UI.java:141-158`）：`poster` 宽 MATCH_PARENT（394），高度仍是
+      // 0dp 约束出来的 222；另外两格与倒影全隐藏，所以底部 60 只剩名称条压着卡片底色。
+      const Rect area{inner.x, inner.y, inner.w, posterH};
+      EnsurePoster(card.posterUrl, 400, 400);
+      auto it = m_posters.find(card.posterUrl);
+      DrawCover(dc, it == m_posters.end() ? nullptr : it->second, area, 0.0f, style::bgPlaceholder);
+    }
+    else
+    {
+      int count = static_cast<int>(card.posterList.size());
+      if (count > size::libraryColumns) count = size::libraryColumns;
+      // 官方三格是 packed 链：不足 3 张时整条居中，不是左对齐留空。
+      const float stripW = count > 0 ? static_cast<float>(count) * posterW +
+                                           static_cast<float>(count - 1) * size::libraryPosterGap
+                                     : 0.0f;
+      const float stripX = inner.x + (inner.w - stripW) * 0.5f;
+      for (int i = 0; i < count; ++i)
+      {
+        const Rect cell{stripX + static_cast<float>(i) * (posterW + size::libraryPosterGap),
+                        inner.y, posterW, posterH};
+        EnsurePoster(card.posterList[static_cast<size_t>(i)], 260, 400);
+        auto it = m_posters.find(card.posterList[static_cast<size_t>(i)]);
+        auto const& bitmap = it == m_posters.end() ? nullptr : it->second;
+        DrawCover(dc, bitmap, cell, 0.0f, style::bgPlaceholder);
+        // 倒影：官方对 130×60 的倒影位再做一次 centerCrop 后镜像（`UI.j` 的 Matrix）。这里只做
+        // centerCrop、不镜像——倒影被 90% 不透明的名称条压住，镜像与否实测差 ≤5/255；
+        // 为它给 IDrawContext 加竖向翻转不值得（Kodi 也只翻贴图，不给普通控件加任意变换）。
+        if (bitmap)
+          DrawCover(dc, bitmap, Rect{cell.x, bar.y, cell.w, bar.h}, 0.0f, style::bgPlaceholder);
+      }
+      if (count == 0)
+      {
+        // 官方第 1 格填 `big_video_placeholder`（centerCrop）、其余 GONE；只有一格，等同居中。
+        const Rect cell{inner.x + (inner.w - posterW) * 0.5f, inner.y, posterW, posterH};
+        auto placeholder = Asset(Host().Context(), kAssetBigVideoPlaceholder);
+        if (placeholder)
+          DrawCover(dc, placeholder, cell, 0.0f, style::bgPlaceholder);
+        else
+        {
+          IconStyle glyph;
+          glyph.size = 96.0f;
+          glyph.color = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x33);
+          dc.DrawIcon(kIconFolder,
+                      Rect{cell.x + (cell.w - 96.0f) * 0.5f, cell.y + (cell.h - 96.0f) * 0.5f, 96.0f,
+                           96.0f},
+                      glyph);
+        }
+      }
+    }
+
+    // 名称条：贴内衬底、全宽、60 高；聚焦时整条反白、字转深色（官方 `UI.b`）。
+    dc.FillRect(bar, focused ? style::bgTabFocus : color::nameBar);
+    TextStyle name = Text(28.0f, focused ? style::textTitleFix : style::textTitle, 400.0f,
+                          HAlign::Center, VAlign::Middle, Overflow::Ellipsis);
+    dc.DrawText(Wide(card.title), bar, name);
+    dc.PopClip();
+
+    dc.StrokeRoundedRect(rect, style::radiusCard, focused ? 4.0f : 2.0f,
+                         focused ? style::borderBorder4 : style::borderBorder0);
+  }
+
+  // 官方 `item_main_item_classify`：410×180、圆角 20、背景是分类图；名称 40sp 粗体 +
+  // 数量 28sp `text_prose`，两者作为一组在卡内垂直居中；聚焦 4dp 白边（未聚焦不描边）。
+  void DrawClassifyTile(IDrawContext& dc, CardSlot const& slot, ClassifyCard const& card)
+  {
+    FocusZoomScope zoom(dc, Host().Focus(), slot.id, slot.rect);
+    const bool focused = Host().Focus().IsFocused(slot.id);
+    const Rect rect = slot.rect;
+    dc.PushClipRounded(rect, size::classifyRadius);
+    dc.FillRect(rect, style::bgPlaceholder);
+    auto bitmap = Asset(Host().Context(), card.asset);
+    if (bitmap)
+      dc.DrawBitmap(bitmap, rect, Rect{}, 1.0f);
+
+    constexpr float kGroupH = 47.0f + 28.0f;
+    const float top = rect.y + (rect.h - kGroupH) * 0.5f;
+    TextStyle name = Text(40.0f, style::textTitle, style::weightBold, HAlign::Center, VAlign::Middle,
+                          Overflow::Ellipsis);
+    dc.DrawText(card.title, Rect{rect.x, top, rect.w, 47.0f}, name);
+    TextStyle count =
+        Text(28.0f, color::textProse, 400.0f, HAlign::Center, VAlign::Middle, Overflow::Ellipsis);
+    dc.DrawText(std::to_wstring(card.count), Rect{rect.x, top + 47.0f, rect.w, 28.0f}, count);
+    dc.PopClip();
+
+    if (focused)
+      dc.StrokeRoundedRect(rect, size::classifyRadius, 4.0f, style::borderBorder4);
+  }
+
+  std::vector<HomeRow> m_rows;
+  std::vector<CardSlot> m_slots;
+  std::vector<MediaCard> m_continue;
+  std::vector<MediaCard> m_libraries;
+  std::map<std::string, std::vector<MediaCard>> m_itemsByLib;
+  std::map<std::string, int> m_sums;
+  std::map<std::string, std::shared_ptr<IBitmap>> m_posters;
+  std::set<std::string> m_requested;
+  std::shared_ptr<AsyncToken> m_token;
+  unsigned m_epoch = 0;
+  ScrollAnim m_vscroll;
+  float m_contentHeight = 900.0f;
+  std::wstring m_clock = L"--:--";
+  double m_clockTimer = 0.0;
+  double m_blink = 0.0;
+  double m_prefsTimer = 0.0;
+  double m_toastSeconds = 0.0;
+  std::wstring m_toast;
+  std::string m_error;
+  bool m_loading = true;
+  CardBadgeStyle m_badges{};
+  std::string m_lastFocus;
+
+  // 顶栏四项（官方顺序：搜索/刷新/用户/设置）。label 空 = 只画图标，
+  // 用户按钮在取到用户名后才展开（官方 `fbPerson.setText(username)`）。
+  TopButton m_top[4] = {
+      {"home-search", kIconSearch, L"搜索"},
+      {"home-refresh", kIconRefresh, L"刷新"},
+      {"home-user", kIconUser, L""},
+      {"home-settings", kIconSettings, L"设置"},
+  };
+  // 顶栏动画时钟：由 dt 累加出的单调时刻（宿主已把单帧 dt 压到 0.25s）。
+  // 只用来算「距目标变化多久」，进度本身不累加，掉帧只影响采样、不影响曲线。
+  double m_uiClock = 0.0;
+  const Rect m_retryRect{(kDesignWidth - 240.0f) * 0.5f, 580.0f, 240.0f, 64.0f};
+};
+
+UI_REGISTER_SCREEN("home", HomeScreen, false);
+
+} // namespace
+} // namespace ui::screens

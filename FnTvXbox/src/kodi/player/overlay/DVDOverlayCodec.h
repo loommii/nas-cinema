@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodec.h（a 类：原样复制）。
+//
+// 剪裁：去掉了 PlatformDefs.h（只为旧平台类型），改用 <cstdint>。
+#pragma once
+
+#include "kodi/contracts/DemuxPacket.h"
+#include "kodi/player/overlay/DVDOverlay.h"
+
+#include <memory>
+#include <string>
+
+// VC_ messages, messages can be combined
+enum class OverlayMessage
+{
+  // an error occurred, no other messages will be returned
+  OC_ERROR = 0x00000001,
+
+  // the decoder needs more data
+  OC_BUFFER = 0x00000002,
+
+  // the decoder decoded an overlay, call Decode(NULL, 0) again to parse the rest of the data
+  OC_OVERLAY = 0x00000004,
+
+  // the decoder has decoded the packet, no overlay will be provided because the previous one is still valid
+  OC_DONE = 0x00000008,
+};
+
+class CDVDOverlay;
+class CDVDStreamInfo;
+class CDVDCodecOption;
+class CDVDCodecOptions;
+
+class CDVDOverlayCodec
+{
+public:
+  explicit CDVDOverlayCodec(const char* name) : m_codecName(name) {}
+
+  virtual ~CDVDOverlayCodec() = default;
+
+  /*
+   * Open the decoder, returns true on success
+   */
+  virtual bool Open(CDVDStreamInfo& hints, CDVDCodecOptions& options) = 0;
+
+  /*
+   * returns one or a combination of VC_ messages
+   * pData and iSize can be NULL, this means we should flush the rest of the data.
+   */
+  virtual OverlayMessage Decode(DemuxPacket* pPacket) = 0;
+
+  /*
+   * Reset the decoder.
+   * Should be the same as calling Dispose and Open after each other
+   */
+  virtual void Reset() = 0;
+
+  /*
+   * Flush the current working packet
+   * This may leave the internal state intact
+   */
+  virtual void Flush() = 0;
+
+  /*
+   * returns a valid overlay or NULL
+   * the data is valid until the next Decode call
+   */
+  virtual std::shared_ptr<CDVDOverlay> GetOverlay() = 0;
+
+  /*
+   * return codecs name
+   */
+  const std::string& GetName() const { return m_codecName; }
+
+protected:
+  /*
+   * \brief Adapts startTime, stopTIme from the subtitle stream (which is relative to stream pts)
+   * so that it returns the absolute start and stop timestamps.
+   */
+  static void GetAbsoluteTimes(double& starttime, double& stoptime, DemuxPacket* pkt);
+
+private:
+  std::string m_codecName;
+};

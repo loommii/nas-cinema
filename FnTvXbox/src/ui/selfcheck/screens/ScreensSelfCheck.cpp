@@ -1,0 +1,4381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// 屏幕层离屏自检：真框架（UiHostImpl + Navigation + Focus）+ 真 D2D 后端，
+// 假 IVodApi / ISession / IPlaybackBridge 注入夹具数据，驱动「登录 → 首页 → 详情 → 播放 → 返回」，
+// 输出 PNG 与输入/遮挡/桥调用序列断言。
+//
+// 输出：tmp\ui-selfcheck\screens\*.png（不入库）
+// 运行：src\ui\selfcheck\screens\build-screens-selfcheck.cmd
+#include <windows.h>
+#include <d2d1_1.h>
+#include <algorithm>
+#include <cstdlib>
+#include <d3d11.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#ifdef DrawText
+#undef DrawText
+#endif
+#include "ui/backend/d2d/D2DDrawContext.h"
+#include "ui/framework/Focus.h"
+#include "ui/framework/GridMetrics.h"
+#include "ui/framework/InputSource.h"
+#include "ui/framework/Navigation.h"
+#include "ui/framework/ScreenRegistry.h"
+#include "ui/selfcheck/TestTextInput.h"
+#include "ui/host/UiHostImpl.h"
+#include "ui/screens/CardPaint.h"
+#include "ui/screens/ScreenProbe.h"
+#include "ui/screens/ScreenStyle.h"
+#include "ui/screens/ScreenUtil.h"
+#include "ui/services/Json.h"
+#include "ui/services/Qr.h"
+
+#include <cstdarg>
+#include <cmath>
+#include <functional>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace ui;
+using Microsoft::WRL::ComPtr;
+
+// 自检不链接 src/Log.cpp（UWP 文件日志），屏幕层只用到 FnTv::Log。
+namespace FnTv
+{
+void Log(char const* fmt, ...)
+{
+  va_list args;
+  va_start(args, fmt);
+  std::vfprintf(stdout, fmt, args);
+  std::fputc('\n', stdout);
+  va_end(args);
+}
+void LogW(std::wstring const& text)
+{
+  std::wprintf(L"%ls\n", text.c_str());
+}
+} // namespace FnTv
+
+namespace
+{
+int g_checks = 0;
+int g_failures = 0;
+bool g_failNextVod = false;
+// 挂起数据源：模拟「慢网络」，让屏停在 loading 态以便截骨架屏快照。
+bool g_holdVod = false;
+// B 档：让下一次 play/info 失败（错误页/重试用）。
+bool g_failPlayUrl = false;
+// 片头/片尾跳过：下一次 play/info 带上的 play_config（秒；-1 = 不带）。
+struct PlayConfigStub
+{
+  int skipOpening = -1;
+  int skipEnding = -1;
+  bool applied = false;
+};
+PlayConfigStub g_playConfigStub;
+// 让下一次 play/info 不带续播点（startMs=0），验证「片头成为实际起点」的分支。
+bool g_zeroResume = false;
+// 让 play/info 回包带一个「服务端旧记忆」的字幕 guid，且与请求不同：验证进度上报写的是
+// 请求带上去的值，不是回包值（play/info 不持久化，回包是旧记忆，写回去等于覆盖用户选择）。
+std::string g_playInfoStaleSubtitleGuid;
+// P0-1 竞态用例：非空 = 轨列表请求先挂起，等用例显式放行；放行后按请求逆序回包
+// （先发起的那次最后回），用来复现「未过滤的预拉晚于按文件重拉到达」。
+bool g_streamReorder = false;
+std::vector<std::function<void()>> g_streamPending;
+// 放行挂起的轨列表请求（逆序：后发起的先回，用来复现「旧请求晚到」）。
+void g_streamReleaseAll()
+{
+  for (auto it = g_streamPending.rbegin(); it != g_streamPending.rend(); ++it) (*it)();
+  g_streamPending.clear();
+}
+// 最近一次 play/info 请求：验证详情页选的音轨/字幕真的随请求上报（官方 5 个 guid）。
+PlayInfoRequest g_lastPlayInfoRequest;
+// 延迟数据源：把收藏列表请求排队，测试里按顺序放行，模拟「旧响应晚于新请求到达」。
+bool g_deferVod = false;
+std::vector<std::function<void()>> g_deferredVod;
+// 收藏「人物」专用假数据：只返回一张 Person 卡，验证点击落到人物页而不是详情页。
+bool g_favoritePerson = false;
+// 最近一次收藏列表请求携带的筛选条件：验证 UI 选标签后真的进了 body，而不是只改界面。
+std::vector<std::pair<std::string, std::string>> g_lastFavoriteTags;
+ItemListQuery g_lastItemQuery;
+bool g_haveItemQuery = false;
+int g_detailCalls = 0;
+int g_seasonCalls = 0;
+int g_episodeCalls = 0;
+int g_actorCalls = 0;
+int g_streamCalls = 0;
+// t108：播放进度上报记录（见 FakeVod::ReportPlayRecordAsync）。
+std::vector<PlayRecordReport> g_reports;
+// t108：SetWatchedAsync 的 guid 记录（区分「详情页手动标记」与「播放器播完自动标记」）。
+std::vector<std::pair<std::string, bool>> g_watchedCalls;
+// t109：分辨率切换（清晰度列表请求次数 / play/play 记录 / 下一次 play/play 失败）。
+int g_qualityCalls = 0;
+bool g_failPlayStream = false;
+struct PlayStreamCall
+{
+  std::string mediaGuid;
+  std::string resolution;
+  int64_t bitrate = 0;
+  int64_t startMs = 0;
+};
+std::vector<PlayStreamCall> g_playStreams;
+// t110：原地切档（media.resetQuality）记录。
+bool g_failQualityReset = false;
+struct QualityResetCall
+{
+  std::string playLink;
+  std::string resolution;
+  int64_t bitrate = 0;
+  int64_t startMs = 0;
+};
+std::vector<QualityResetCall> g_qualityResets;
+
+// 字幕接口调用记录（7 个端点）。
+std::vector<std::string> g_subtitleSearches;
+std::vector<std::string> g_subtitleDownloads;
+std::vector<std::string> g_subtitlePreDownloads;
+std::vector<std::string> g_subtitleMarks;
+std::vector<std::string> g_subtitleDeletes;
+std::vector<std::string> g_subtitleFetches;
+struct SubtitleResetCall
+{
+  std::string playLink;
+  int index = 0;
+  int64_t startMs = 0;
+};
+std::vector<SubtitleResetCall> g_subtitleResets;
+// 音频切换：转码会话下点击音轨应走 `ResetAudioAsync`；直连走桥 SelectAudio。
+std::vector<SubtitleResetCall> g_audioResets;
+bool g_audioResetOk = true;
+// 打开时让 stream/list 带上两条音轨（默认一 + 备用一），供音频 tab 用例使用。
+bool g_audioStreamsForTest = false;
+// 打开时让 stream/list 带上两条字幕轨（内置 + 外挂），供字幕 tab 用例使用。
+bool g_subtitleStreamsForTest = false;
+
+void ResetVodCalls()
+{
+  g_detailCalls = 0;
+  g_seasonCalls = 0;
+  g_episodeCalls = 0;
+  g_actorCalls = 0;
+  g_streamCalls = 0;
+  g_reports.clear();
+  g_watchedCalls.clear();
+  g_qualityCalls = 0;
+  g_playStreams.clear();
+  g_qualityResets.clear();
+  g_subtitleSearches.clear();
+  g_subtitleDownloads.clear();
+  g_subtitlePreDownloads.clear();
+  g_subtitleMarks.clear();
+  g_subtitleDeletes.clear();
+  g_subtitleFetches.clear();
+  g_subtitleResets.clear();
+  g_audioResets.clear();
+}
+
+void FlushDeferredVod()
+{
+  auto pending = std::move(g_deferredVod);
+  g_deferredVod.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void Check(bool condition, char const* what)
+{
+  ++g_checks;
+  if (condition)
+  {
+    std::printf("  ok   %s\n", what);
+    return;
+  }
+  ++g_failures;
+  std::printf("  FAIL %s\n", what);
+}
+
+constexpr wchar_t const* kOutDir = L"tmp\\ui-selfcheck\\screens";
+
+struct Target
+{
+  ComPtr<ID3D11Texture2D> texture;
+  ComPtr<ID3D11RenderTargetView> rtv;
+  UINT width = 0;
+  UINT height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM;
+};
+
+bool CreateTarget(ID3D11Device* device, UINT width, UINT height, Target& out)
+{
+  D3D11_TEXTURE2D_DESC desc = {};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &out.texture))) return false;
+  if (FAILED(device->CreateRenderTargetView(out.texture.Get(), nullptr, &out.rtv))) return false;
+  out.width = width;
+  out.height = height;
+  out.format = desc.Format;
+  return true;
+}
+
+bool ReadBackBgra(ID3D11Device* device, ID3D11DeviceContext* context, Target const& target,
+                  std::vector<uint8_t>& out)
+{
+  D3D11_TEXTURE2D_DESC desc = {};
+  target.texture->GetDesc(&desc);
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+  ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
+  context->CopyResource(staging.Get(), target.texture.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+  const size_t rowBytes = static_cast<size_t>(target.width) * 4;
+  out.resize(rowBytes * target.height);
+  for (UINT y = 0; y < target.height; ++y)
+  {
+    std::memcpy(out.data() + static_cast<size_t>(y) * rowBytes,
+                static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                rowBytes);
+  }
+  context->Unmap(staging.Get(), 0);
+  return true;
+}
+
+bool SavePng(std::wstring const& path, std::vector<uint8_t>& bgra, UINT width, UINT height)
+{
+  ComPtr<IWICImagingFactory> wic;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&wic))))
+    return false;
+  ComPtr<IWICStream> stream;
+  if (FAILED(wic->CreateStream(&stream)) ||
+      FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)))
+    return false;
+  ComPtr<IWICBitmapEncoder> encoder;
+  if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+      FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)))
+    return false;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  if (FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+      FAILED(frame->SetSize(width, height)))
+    return false;
+  WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+  if (FAILED(frame->SetPixelFormat(&format))) return false;
+  if (FAILED(frame->WritePixels(height, width * 4, static_cast<UINT>(bgra.size()), bgra.data())))
+    return false;
+  return SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+}
+
+bool RenderPng(UiHostImpl& host, d2d::CDrawContext& drawContext, ID3D11Device* device,
+               ID3D11DeviceContext* context, Target const& target, wchar_t const* name,
+               bool fillBackdrop = false, std::vector<uint8_t>* outPixels = nullptr)
+{
+  const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  context->ClearRenderTargetView(target.rtv.Get(), clearColor);
+  d2d::FrameTarget frame{target.texture.Get(), target.rtv.Get(), target.width, target.height,
+                         target.format};
+  if (!drawContext.BeginFrame(frame, 1.0f, 0.0f, 0.0f))
+  {
+    ++g_failures;
+    std::printf("  FAIL BeginFrame %ls\n", name);
+    return false;
+  }
+  if (fillBackdrop)
+    drawContext.FillRect(Rect{0.0f, 0.0f, 1920.0f, 1080.0f}, Color::FromBytes(0x10, 0x11, 0x14));
+  // 截图要的是「动画到位」的样子：聚焦放大是 150 ms 动画，Step 只推 16 ms，不跳过就会拍到中间态。
+  host.Focus().FinishAnimations();
+  host.Render();
+  drawContext.EndFrame();
+  context->Flush();
+  std::vector<uint8_t> pixels;
+  if (!ReadBackBgra(device, context, target, pixels))
+  {
+    ++g_failures;
+    std::printf("  FAIL readback %ls\n", name);
+    return false;
+  }
+  const std::wstring path = std::wstring(kOutDir) + L"\\" + name;
+  const bool ok = SavePng(path, pixels, target.width, target.height);
+  if (outPixels) *outPixels = std::move(pixels);
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %s %ls\n", ok ? "ok  " : "FAIL", name);
+  return ok;
+}
+
+void RenderOnly(UiHostImpl& host, d2d::CDrawContext& drawContext,
+                ID3D11DeviceContext* context, Target const& target)
+{
+  const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  context->ClearRenderTargetView(target.rtv.Get(), clearColor);
+  d2d::FrameTarget frame{target.texture.Get(), target.rtv.Get(), target.width, target.height,
+                         target.format};
+  if (drawContext.BeginFrame(frame, 1.0f, 0.0f, 0.0f))
+  {
+    host.Render();
+    drawContext.EndFrame();
+  }
+  context->Flush();
+}
+
+void Step(UiHostImpl& host, InputSource& input, double dt = 0.016);
+
+void Settle(UiHostImpl& host, InputSource& input, d2d::CDrawContext& drawContext,
+                ID3D11DeviceContext* context, Target const& target)
+{
+  Step(host, input);
+  RenderOnly(host, drawContext, context, target);
+}
+
+void PushKey(InputSource& input, Key key, bool withUp = true);
+void PushChar(InputSource& input, wchar_t ch);
+
+// 焦点可达性：从首焦点出发，按 DPad 四方向做 BFS（每次 SetFocusById + 一帧解析），
+// 断言当前屏全部可聚焦项都能被方向导航到达（acceptance 要求；Tab 只是兜底，不作为判据）。
+void CheckFocusTraversal(UiHostImpl& host, InputSource& input, d2d::CDrawContext& drawContext,
+                         ID3D11DeviceContext* context, Target const& target,
+                         char const* screenName)
+{
+  std::vector<std::string> ids;
+  for (auto const& entry : host.Focus().Entries()) ids.push_back(entry.id);
+  std::vector<std::string> queue;
+  std::vector<std::string> reachable;
+  if (!ids.empty()) queue.push_back(host.Focus().FocusedId().empty() ? ids.front()
+                                                                    : host.Focus().FocusedId());
+  const Key dirs[4] = {Key::DPadUp, Key::DPadDown, Key::DPadLeft, Key::DPadRight};
+  for (size_t head = 0; head < queue.size(); ++head)
+  {
+    const std::string from = queue[head];
+    if (std::find(reachable.begin(), reachable.end(), from) == reachable.end())
+      reachable.push_back(from);
+    for (Key dir : dirs)
+    {
+      host.Focus().SetFocusById(from);
+      RenderOnly(host, drawContext, context, target);
+      PushKey(input, dir);
+      Step(host, input);
+      RenderOnly(host, drawContext, context, target);
+      const std::string next = host.Focus().FocusedId();
+      if (!next.empty() &&
+          std::find(reachable.begin(), reachable.end(), next) == reachable.end() &&
+          std::find(queue.begin(), queue.end(), next) == queue.end())
+        queue.push_back(next);
+    }
+  }
+  bool all = true;
+  for (auto const& id : ids)
+    if (std::find(reachable.begin(), reachable.end(), id) == reachable.end()) all = false;
+  ++g_checks;
+  if (!all) ++g_failures;
+  std::printf("  %s focus[%s]: count=%zu reached=", all ? "ok  " : "FAIL", screenName, ids.size());
+  for (auto const& id : reachable) std::printf("%s,", id.c_str());
+  if (!all)
+  {
+    std::printf(" unreachable=");
+    for (auto const& id : ids)
+      if (std::find(reachable.begin(), reachable.end(), id) == reachable.end())
+        std::printf("%s,", id.c_str());
+  }
+  std::printf("\n");
+}
+// ---------------- 假数据 ----------------
+MediaCard MakeCard(std::string guid, std::string title, bool folder = false)
+{
+  MediaCard card;
+  card.guid = std::move(guid);
+  card.title = std::move(title);
+  card.posterUrl = "stub://poster/" + card.guid;
+  card.isFolder = folder;
+  return card;
+}
+
+MediaCard MakeLibrary(std::string guid, std::string title, bool customPoster = false)
+{
+  MediaCard card;
+  card.guid = std::move(guid);
+  card.title = std::move(title);
+  if (card.guid == "lib-tv")
+    card.libraryKind = LibraryKind::Tv;
+  else if (card.guid == "lib-other")
+    card.libraryKind = LibraryKind::Others;
+  else
+    card.libraryKind = LibraryKind::Movie;
+  if (customPoster)
+  {
+    // 官方 `poster_type==1`：只画 poster 这一张、铺满内容区（`UI.java:141-158`）。
+    card.customPoster = true;
+    card.posterUrl = "stub://poster/" + card.guid + "/custom";
+    return card;
+  }
+  for (int i = 0; i < 3; ++i)
+    card.posterList.push_back("stub://poster/" + guid + "/" + std::to_string(i));
+  return card;
+}
+
+// ---------------- 服务层替身（只够 host 装配） ----------------
+class StubHttp final : public IHttpClient
+{
+public:
+  uint64_t SendAsync(HttpRequest const&, Callback) override { return 0; }
+  void Cancel(uint64_t) override {}
+};
+
+class StubStorage final : public ui::IStorage
+{
+public:
+  bool GetString(std::string_view key, std::string& out) const override
+  {
+    auto it = m_values.find(std::string(key));
+    if (it == m_values.end()) return false;
+    out = it->second;
+    return true;
+  }
+  void SetString(std::string_view key, std::string const& value) override
+  {
+    m_values[std::string(key)] = value;
+  }
+  void Remove(std::string_view key) override { m_values.erase(std::string(key)); }
+  bool ReadFile(std::string_view, std::string&) const override { return false; }
+  bool WriteFile(std::string_view, std::string const&) override { return false; }
+  bool WriteFileBinary(std::string_view name, std::vector<uint8_t> const& data) override
+  {
+    m_files[std::string(name)] = std::string(data.begin(), data.end());
+    return true;
+  }
+  // 外挂字幕要把绝对路径交给播放层；桩给一个固定目录，用例据此断言拼接结果。
+  std::string LocalFolderPath() const override { return "C:\\stub\\LocalState"; }
+  bool HasFile(std::string_view name) const { return m_files.count(std::string(name)) > 0; }
+
+private:
+  std::map<std::string, std::string> m_values;
+  std::map<std::string, std::string> m_files;
+};
+
+class StubImages final : public IImageDecoder
+{
+public:
+  void DecodeAsync(std::shared_ptr<const std::string>, int, int, Callback cb) override
+  {
+    if (cb) cb(ImageBuffer{});
+  }
+};
+
+class QrAdapter final : public IQrEncoder
+{
+public:
+  QrMatrix Encode(std::string_view text) override { return services::QrEncoder::Encode(text); }
+};
+
+class StubDiscovery final : public IServerDiscovery
+{
+public:
+  void DiscoverAsync(int, Callback cb) override
+  {
+    if (!cb) return;
+    cb({DiscoveredServer{"fnOS-Demo", "192.168.1.10:45346", 45346},
+        DiscoveredServer{"测试NAS", "192.168.1.11:5667", 5667}});
+  }
+};
+
+class FakePosterLoader final : public IPosterLoader
+{
+public:
+  explicit FakePosterLoader(IBitmapFactory& bitmaps) : m_bitmaps(bitmaps) {}
+  Token Request(std::string url, int, int, Callback cb) override
+  {
+    const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(url));
+    const Color color = Color::FromBytes(static_cast<uint8_t>(40 + hash % 120),
+                                         static_cast<uint8_t>(60 + (hash >> 8) % 120),
+                                         static_cast<uint8_t>(80 + (hash >> 16) % 120));
+    auto bitmap = m_bitmaps.CreateSolid(color);
+    ++m_requests;
+    if (cb) cb(bitmap);
+    return ++m_token;
+  }
+  void Cancel(Token) override {}
+  Stats GetStats() const override { return Stats{0, 0, 0}; }
+  int Requests() const { return m_requests; }
+
+private:
+  IBitmapFactory& m_bitmaps;
+  Token m_token = 0;
+  int m_requests = 0;
+};
+
+// ---------------- 会话 / 簿记 ----------------
+class FakeSession final : public ISession
+{
+public:
+  std::string Host() const override { return m_host; }
+  std::string User() const override { return m_user; }
+  bool HasToken() const override { return !m_token.empty(); }
+  void Set(std::string host, std::string user, std::string token) override
+  {
+    m_host = std::move(host);
+    m_user = std::move(user);
+    m_token = std::move(token);
+  }
+  void ClearToken() override { m_token.clear(); }
+  void ClearAll() override
+  {
+    m_host.clear();
+    m_user.clear();
+    m_token.clear();
+  }
+
+private:
+  std::string m_host;
+  std::string m_user;
+  std::string m_token;
+};
+
+class FakeServerBook final : public IServerBook
+{
+public:
+  std::vector<ServerEntry> List() const override { return m_entries; }
+  void Add(ServerEntry const& entry) override { m_entries.push_back(entry); }
+  void Remove(std::string const& host) override
+  {
+    for (auto it = m_entries.begin(); it != m_entries.end(); ++it)
+    {
+      if (it->host == host)
+      {
+        m_entries.erase(it);
+        return;
+      }
+    }
+  }
+
+private:
+  std::vector<ServerEntry> m_entries{{"历史服务器", "http://stub-history:5667", 5667, "tester"}};
+};
+
+class FakeAccountBook final : public IAccountBook
+{
+public:
+  std::vector<std::string> List(std::string const&) const override { return m_users; }
+  void Add(std::string const&, std::string const& user) override
+  {
+    if (user.empty()) return;
+    for (auto const& item : m_users)
+      if (item == user) return;
+    m_users.push_back(user);
+  }
+  void Remove(std::string const&, std::string const& user) override
+  {
+    for (auto it = m_users.begin(); it != m_users.end(); ++it)
+      if (*it == user)
+      {
+        m_users.erase(it);
+        return;
+      }
+  }
+
+private:
+  std::vector<std::string> m_users{"tester", "guest"};
+};
+
+class FakeSearchHistory final : public ISearchHistory
+{
+public:
+  std::vector<std::string> List() const override { return {}; }
+  void Add(std::string const&) override {}
+  void Clear() override {}
+};
+
+// ---------------- 播放桥替身（记录调用序列） ----------------
+class FakePlaybackBridge final : public IPlaybackBridge,
+                                 public IPlaybackCapability,
+                                 public IDisplayMode
+{
+public:
+  void SetObserver(IPlaybackObserver* observer) override { m_observer = observer; }
+
+  bool OpenAsync(std::string const& url, std::vector<std::pair<std::string, std::string>> const&,
+                 int64_t startMs) override
+  {
+    m_log.push_back("open");
+    m_lastUrl = url;
+    m_lastStart = startMs;
+    m_info.state = PlaybackState::Playing;
+    m_info.positionMs = startMs;
+    m_info.durationMs = m_openDurationMs;
+    m_info.hasVideo = true;
+    m_info.hasAudio = true;
+    if (m_observer) m_observer->OnStateChanged(m_info.state);
+    return true;
+  }
+  void CloseAsync() override
+  {
+    m_log.push_back("close");
+    m_info.state = PlaybackState::Stopped;
+    m_info.positionMs = 0;
+    if (m_observer) m_observer->OnStateChanged(m_info.state);
+  }
+  void Pause() override
+  {
+    m_log.push_back("pause");
+    m_info.state = PlaybackState::Paused;
+    if (m_observer) m_observer->OnStateChanged(m_info.state);
+  }
+  void Resume() override
+  {
+    m_log.push_back("resume");
+    m_info.state = PlaybackState::Playing;
+    if (m_observer) m_observer->OnStateChanged(m_info.state);
+  }
+  void SetSpeed(float speed) override { m_log.push_back("speed"); m_info.speed = speed; }
+  // 字幕三方法（c00bb86 加的契约）：夹具只记录调用，不模拟渲染。
+  void SelectSubtitle(int index) override
+  {
+    m_log.push_back("subtitle:" + std::to_string(index));
+    m_lastSubtitleIndex = index;
+  }
+  void SetSubtitleVisible(bool visible) override
+  {
+    m_log.push_back(visible ? "subtitle-on" : "subtitle-off");
+    m_subtitleVisible = visible;
+  }
+  void SetSubtitleStyle(int fontScale, int marginV, int offsetMs) override
+  {
+    m_log.push_back("subtitle-style");
+    m_subtitleFontScale = fontScale;
+    m_subtitleMarginV = marginV;
+    m_subtitleOffsetMs = offsetMs;
+  }
+  bool LoadSubtitleFile(std::string const& path) override
+  {
+    m_log.push_back("subtitle-file:" + path);
+    m_lastSubtitleFile = path;
+    return true;
+  }
+  void SelectAudio(int index) override
+  {
+    m_log.push_back("audio:" + std::to_string(index));
+    m_lastAudioIndex = index;
+  }
+  void SetAspectRatio(int value) override
+  {
+    m_log.push_back("aspect:" + std::to_string(value));
+    m_lastAspectRatio = value;
+  }
+  void SeekTo(int64_t positionMs) override
+  {
+    m_log.push_back("seek");
+    m_info.positionMs = positionMs;
+    if (m_observer) m_observer->OnPosition(m_info.positionMs, m_info.durationMs);
+  }
+  // 测试夹具（假桥不会自己走时钟）：
+  //   SetDurationMs —— 在 OpenAsync 之前改本次打开的时长；
+  //   AdvanceTo —— 模拟播放器推进到某位置（走 OnPosition，和真桥同一条回调）；
+  //   FinishPlayback —— 模拟自然播完（位置=时长 + OnEnded）。
+  void SetDurationMs(int64_t durationMs) { m_openDurationMs = durationMs; }
+  void AdvanceTo(int64_t positionMs)
+  {
+    m_info.positionMs = positionMs;
+    if (m_observer) m_observer->OnPosition(m_info.positionMs, m_info.durationMs);
+  }
+  void FinishPlayback()
+  {
+    m_log.push_back("ended");
+    m_info.state = PlaybackState::Stopped;
+    m_info.positionMs = m_info.durationMs;
+    if (m_observer)
+    {
+      m_observer->OnPosition(m_info.positionMs, m_info.durationMs);
+      m_observer->OnEnded();
+    }
+  }
+  PlaybackInfo Info() const override { return m_info; }
+  void RenderVideo() override
+  {
+    if (m_info.state == PlaybackState::Playing || m_info.state == PlaybackState::Paused) ++m_renders;
+    else ++m_noopRenders;
+  }
+  IPlaybackCapability& Capability() override { return *this; }
+  IDisplayMode& Display() override { return *this; }
+
+  bool CanPlayUhdNow() const override { return true; }
+  bool CanPlayHdrNow() const override { return true; }
+  uint64_t MemoryLimitMB() const override { return 3328; }
+  void RequestAsync(DisplayModeRequest const&, ResultCallback cb) override
+  {
+    if (cb) cb(true);
+  }
+  void ResetAsync(ResultCallback cb) override
+  {
+    if (cb) cb(true);
+  }
+  DisplayModeRequest Current() const override { return {}; }
+
+  std::vector<std::string> const& Log() const { return m_log; }
+  int Renders() const { return m_renders; }
+  int NoopRenders() const { return m_noopRenders; }
+  int64_t LastStart() const { return m_lastStart; }
+  std::string const& LastUrl() const { return m_lastUrl; }
+  std::string const& LastSubtitleFile() const { return m_lastSubtitleFile; }
+  int LastAudioIndex() const { return m_lastAudioIndex; }
+  int LastAspectRatio() const { return m_lastAspectRatio; }
+  void ResetLog() { m_log.clear(); }
+
+private:
+  IPlaybackObserver* m_observer = nullptr;
+  PlaybackInfo m_info;
+  std::vector<std::string> m_log;
+  int m_renders = 0;
+  int m_noopRenders = 0;
+  int64_t m_lastStart = 0;
+  std::string m_lastUrl;
+  int64_t m_openDurationMs = 2'700'000;
+  // 字幕夹具状态（SelectSubtitle / SetSubtitleVisible / SetSubtitleStyle 的记录位）
+  int m_lastSubtitleIndex = -2;
+  bool m_subtitleVisible = true;
+  int m_subtitleFontScale = 100;
+  int m_subtitleMarginV = 30;
+  int m_subtitleOffsetMs = 0;
+  std::string m_lastSubtitleFile;
+  // 音轨夹具状态（SelectAudio 的记录位）
+  int m_lastAudioIndex = -2;
+  // 画面比例夹具状态（SetAspectRatio 的记录位；-1 = 还没收到过）
+  int m_lastAspectRatio = -1;
+};
+
+// ---------------- 领域 API 替身 ----------------
+class FakeVod final : public IVodApi
+{
+public:
+  explicit FakeVod(ISession& session) : m_session(session) {}
+  void SetAuthFailedHandler(std::function<void()>) override {}
+
+  void LoginAsync(std::string const&, std::string const&, std::string const&, ResultCallback cb) override
+  {
+    m_session.Set("stub-host:5667", "tester", "stub-token");
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void BeginQrLoginAsync(std::string const&, QrTicketCallback cb) override
+  {
+    QrTicket ticket;
+    ticket.ticketId = "ticket-1";
+    ticket.qrText = "fn://com.trim.tv/trim.media-center?platform=AndroidTV&code=stub&event=scanLogin";
+    ticket.expiresInSec = 120;
+    if (cb) cb(ApiResult{true, 0, {}, false}, ticket);
+  }
+  void PollQrLoginAsync(std::string const&, std::string const&, QrStatusCallback cb) override
+  {
+    ++m_polls;
+    if (!cb) return;
+    if (m_polls <= 1) cb(QrLoginStatus::Pending);
+    else if (m_polls == 2) cb(QrLoginStatus::Scanned);
+    else
+    {
+      m_session.Set("stub-host:5667", "(扫码)", "stub-token");
+      cb(QrLoginStatus::Confirmed);
+    }
+  }
+  void CancelQrLoginAsync(std::string const&, std::string const&) override { m_cancels++; }
+  void LoginByQrAsync(std::string const&, std::string const&, ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void GetServerVersionAsync(std::string const&, std::function<void(ApiResult, std::string)> cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, "1.0.0");
+  }
+  void LogoutAsync(ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void GetHomeSectionsAsync(SectionsCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, {});
+  }
+  void GetMediaLibrariesAsync(CardsCallback cb) override
+  {
+    if (g_holdVod) return;
+    if (cb)
+    {
+      cb(ApiResult{true, 0, {}, false},
+         {MakeLibrary("lib-movie", "电影库"), MakeLibrary("lib-tv", "动漫库"),
+          MakeLibrary("lib-other", "其他视频"), MakeLibrary("lib-custom", "自定义封面库", true)});
+    }
+  }
+  void GetItemsAsync(ItemListQuery const& query, PageCallback cb) override
+  {
+    g_lastItemQuery = query;
+    g_haveItemQuery = true;
+    if (query.scope == GuidScope::None)
+    {
+      if (cb) cb(ApiResult{true, 0, {}, false}, {}, 0);
+      return;
+    }
+    ItemsFor(query.guid, std::move(cb));
+  }
+  void ItemsFor(std::string const& parentGuid, PageCallback cb)
+  {
+    if (g_holdVod) return;
+    if (g_failNextVod)
+    {
+      g_failNextVod = false;
+      if (cb) cb(ApiResult{false, 0, "stub transport", false}, {}, 0);
+      return;
+    }
+    std::vector<MediaCard> cards;
+    if (parentGuid == "lib-movie" || parentGuid == "lib-tv" || parentGuid == "lib-other" ||
+        parentGuid == "lib-custom")
+    {
+      cards.push_back(MakeCard("test-movie", "测试影片"));
+      cards.push_back(MakeCard("test-movie2", "测试影片 2"));
+      cards.push_back(MakeCard("test-movie3", "测试影片 3"));
+    }
+    else if (parentGuid == "test-folder")
+    {
+      cards.push_back(MakeCard("test-folder2", "子目录", true));
+      cards.push_back(MakeCard("test-in-folder", "目录里的视频"));
+    }
+    else if (parentGuid == "test-folder2")
+    {
+      cards.push_back(MakeCard("test-in-folder2", "二级目录视频"));
+    }
+    else if (parentGuid == "lib-empty")
+    {
+      // 空态
+    }
+    for (auto& card : cards)
+    {
+      card.badge = "4K";
+      card.resolutions = {"4K"};
+      card.year = 2026;
+      card.rating = 7.4;
+      card.watched = card.guid == "test-movie2";
+    }
+    const int total = static_cast<int>(cards.size());
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(cards), total);
+  }
+  void GetItemDetailAsync(std::string const& guid, DetailCallback cb) override
+  {
+    ++g_detailCalls;
+    if (g_holdVod) return;
+    MediaDetail detail;
+    detail.guid = guid;
+    const bool tv = guid == "test-show" || guid.rfind("test-season", 0) == 0;
+    detail.title = tv ? "测试剧集" : "测试影片";
+    detail.overview = "这是用于屏幕层离屏自检的合成简介，验证简介排版、行数与省略号。";
+    detail.type = tv ? "TV" : "Movie";
+    detail.year = 2026;
+    detail.runtimeMinutes = tv ? 24 : 145;
+    detail.contentRating = "PG-13";
+    detail.resolutions = {"4K"};
+    detail.rating = 7.4;
+    detail.favorite = true;
+    detail.watched = false;
+    detail.genres = {"动作", "冒险"};
+    detail.posterUrl = "stub://poster/" + guid;
+    detail.backdropUrl = "stub://poster/test-backdrop";
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(detail));
+  }
+  void GetSeasonsAsync(std::string const& guid, CardsCallback cb) override
+  {
+    ++g_seasonCalls;
+    std::vector<MediaCard> seasons;
+    if (guid == "test-show")
+    {
+      MediaCard s1 = MakeCard("test-season-1", "第 1 季");
+      MediaCard s2 = MakeCard("test-season-2", "第 2 季");
+      seasons = {s1, s2};
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(seasons));
+  }
+  void GetEpisodesAsync(std::string const& season, EpisodesCallback cb) override
+  {
+    ++g_episodeCalls;
+    std::vector<EpisodeItem> episodes;
+    const int count = season == "test-season-2" ? 3 : (season == "test-season-1" ? 5 : 0);
+    for (int i = 1; i <= count; ++i)
+    {
+      EpisodeItem item;
+      item.guid = season + "-ep" + std::to_string(i);
+      item.title = "测试剧集 " + std::to_string(i);
+      item.index = i;
+      item.durationSec = 1440;
+      item.watched = i == 1;
+      item.posterUrl = "stub://still/" + item.guid;
+      episodes.push_back(std::move(item));
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(episodes));
+  }
+  void GetPersonAsync(std::string const& guid, std::function<void(ApiResult, PersonInfo)> cb) override
+  {
+    if (g_holdVod) return;
+    PersonInfo person;
+    person.guid = guid;
+    person.name = "测试人物";
+    person.originalName = "Test Person";
+    // 够长，用来验证简介 28sp、5 行截断的排版。
+    person.biography =
+        "这是一段用来验证人物简介排版的长文本：官方 `ProfileView` 是 28sp、最多 5 行、超出省略号。"
+        "继续堆字数，让它在 1280 宽里排满五行以上，这样才能看出截断位置对不对。";
+    person.isFavorite = false;
+    person.avatarUrl = "stub://poster/person";
+    if (cb) cb(ApiResult{true, 0, {}, false}, person);
+  }
+  void GetPersonWorksAsync(std::string const&, std::string const& job, int, int,
+                           CardsCallback cb) override
+  {
+    if (g_holdVod) return;
+    std::vector<MediaCard> cards;
+    // 官方人物页三段：作为演员（多）/ 作为导演（少）/ 作为编剧（无 = 整段不显示）。
+    const int count = job == "Actor" ? 8 : (job == "Director" ? 2 : 0);
+    for (int i = 1; i <= count; ++i)
+    {
+      char guid[32];
+      std::snprintf(guid, sizeof(guid), "%s-%d", job.c_str(), i);
+      auto card = MakeCard(guid, (job == "Actor" ? "参演作品 " : "导演作品 ") + std::to_string(i));
+      card.rating = 7.4;
+      cards.push_back(std::move(card));
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(cards));
+  }
+  void SearchAsync(std::string const& keyword,
+                   std::function<void(ApiResult, std::vector<MediaCard>)> cb) override
+  {
+    std::vector<MediaCard> cards;
+    if (keyword.find("test") != std::string::npos)
+    {
+      // 16 条 = 4 列 × 4 行：够验证「结果网格可滚动」（P2）。
+      for (int i = 1; i <= 16; ++i)
+      {
+        char guid[16];
+        std::snprintf(guid, sizeof(guid), "search-%d", i);
+        cards.push_back(MakeCard(guid, "测试结果 " + std::to_string(i)));
+      }
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(cards));
+  }
+  void GetPlayUrlAsync(PlayInfoRequest const& request, PlayUrlCallback cb) override
+  {
+    g_lastPlayInfoRequest = request;
+    const std::string& guid = request.itemGuid;
+    if (g_failPlayUrl)
+    {
+      g_failPlayUrl = false;
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = 5001;
+      if (cb) cb(fail, PlayUrl{});
+      return;
+    }
+    PlayUrl url;
+    url.url = "http://stub-host:5667/media/range/" + guid;
+    url.startMs = g_zeroResume ? 0 : 682000;
+    // t108：进度上报的会话字段（与真实 play/info 回包同源）。
+    url.mediaGuid = "media-" + guid;
+    url.videoGuid = "video-1";
+    url.audioGuid = "audio-1";
+    // 模拟服务端「旧记忆」：详情页那次请求（不带 subtitle）回 sub-builtin，让详情页
+    // 记住的轨能解析出来；起播那次请求带了 subtitle，回包给 `_no_display_` 制造差异。
+    url.subtitleGuid = g_playInfoStaleSubtitleGuid.empty() ? "sub-builtin" : "_no_display_";
+    url.directLinkAudioIndex = 0;
+    url.durationSec = 8700;
+    url.type = "Movie";
+    url.itemTitle = "测试影片";
+    // 片头/片尾跳过（play_config）：只在用例显式设置时带上，默认不影响既有断言。
+    if (g_playConfigStub.skipOpening >= 0 || g_playConfigStub.skipEnding >= 0)
+    {
+      url.skipOpeningSec = std::max(0, g_playConfigStub.skipOpening);
+      url.skipEndingSec = std::max(0, g_playConfigStub.skipEnding);
+      g_playConfigStub.applied = true;
+    }
+    // 「继续播放」直接起播：入口没有 season，季 guid 只能由 play/info 的
+    // parent_guid 给出（官方 `C0839bi.s()`）。test-season-1-ep* 是季里的一集。
+    if (guid.rfind("test-season-", 0) == 0)
+    {
+      const size_t ep = guid.rfind("-ep");
+      if (ep != std::string::npos) url.parentGuid = guid.substr(0, ep);
+      url.type = "Episode";
+      // 官方 `PlayerMediaInfoView`：剧集大标题 = tv_title，上一行 = 季 · 集 · 集名。
+      url.tvTitle = "测试剧";
+      url.itemTitle = "测试剧集 " + (ep != std::string::npos ? guid.substr(ep + 3) : guid);
+      url.episodeNumber = ep != std::string::npos ? std::atoi(guid.c_str() + ep + 3) : -1;
+      url.seasonNumber = 1;
+      url.numberOfSeasons = 1;  // 单季：上一行不带「第 1 季」前缀（官方 >1 才加）
+    }
+    if (guid == "test-season-2-ep1")
+    {
+      url.seasonNumber = 2;
+      url.numberOfSeasons = 2;  // 多季：上一行带季前缀
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(url));
+  }
+  void SetWatchedAsync(std::string const& guid, bool watched, ResultCallback cb) override
+  {
+    g_watchedCalls.emplace_back(guid, watched);
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    result.dataTrue = true;
+    if (cb) cb(result);
+  }
+  void SetFavoriteAsync(std::string const&, bool, ResultCallback cb) override
+  {
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    result.dataTrue = true;
+    if (cb) cb(result);
+  }
+  void GetPlayListAsync(CardsCallback cb) override
+  {
+    if (g_holdVod) return;
+    MediaCard first = MakeCard("continue-1", "继续观看 1");
+    MediaCard second = MakeCard("continue-2", "继续观看 2");
+    if (cb) cb(ApiResult{true, 0, {}, false}, {first, second});
+  }
+  void RemovePlayRecordAsync(std::string const&, ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  // t108：记录进度上报（屏内节拍器 → IVodApi），供播放用例断言「起播立即发 / 暂停发 /
+  // seek 发 / 退出补发 / 播完只发一次 item/watched」。
+  void ReportPlayRecordAsync(PlayRecordReport const& report, ResultCallback cb) override
+  {
+    g_reports.push_back(report);
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    if (cb) cb(result);
+  }
+  void GetServerConfigAsync(std::string const&,
+                            std::function<void(ApiResult, std::string)> cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, "测试服务器");
+  }
+  void GetFavoriteSumAsync(std::function<void(ApiResult, int)> cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, 0);
+  }
+  void GetFavoriteListAsync(std::string const& type, int, int, ui::LibrarySort, bool,
+                            std::vector<std::pair<std::string, std::string>> const& tags,
+                            PageCallback cb) override
+  {
+    if (g_holdVod) return;
+    g_lastFavoriteTags = tags;
+    auto deliver = [type, tags, cb = std::move(cb)]() {
+      std::vector<MediaCard> cards;
+      if (g_favoritePerson && type == "Person")
+      {
+        MediaCard person = MakeCard("person-test", "人物收藏");
+        person.type = "Person";
+        cards.push_back(std::move(person));
+      }
+      else
+      {
+        // 每个类型都给同一批卡：焦点在 tab 条上移动会切类型，卡片 id 稳定才能做焦点可达性 BFS。
+        MediaCard one = MakeCard("fav-1", "收藏影片 1");
+        one.type = "TV";
+        one.watched = true;
+        MediaCard two = MakeCard("fav-2", "收藏影片 2");
+        two.type = "Movie";
+        MediaCard three = MakeCard("fav-3", "收藏影片 3");
+        three.type = "TV";
+        MediaCard four = MakeCard("fav-4", "收藏影片 4");
+        four.type = "Movie";
+        cards = {one, two, three, four};
+
+        // 筛选条件必须真的参与列表口径：选中「电影」后只留下两张电影卡。
+        for (auto const& tag : tags)
+        {
+          if (tag.first == "type")
+          {
+            cards.erase(std::remove_if(cards.begin(), cards.end(),
+                                       [&](MediaCard const& c) { return c.type != tag.second; }),
+                        cards.end());
+          }
+          if (tag.first == "watched" && tag.second == "1")
+          {
+            cards.erase(std::remove_if(cards.begin(), cards.end(),
+                                       [](MediaCard const& c) { return !c.watched; }),
+                        cards.end());
+          }
+        }
+      }
+      const int total = static_cast<int>(cards.size());
+      if (cb) cb(ApiResult{true, 0, {}, false}, std::move(cards), total);
+    };
+    if (g_deferVod)
+    {
+      g_deferredVod.push_back(std::move(deliver));
+      return;
+    }
+    deliver();
+  }
+  void GetUserInfoAsync(std::function<void(ApiResult, UserInfo)> cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, UserInfo{"tester", true});
+  }
+  void GetActorListAsync(std::string const&, PersonsCallback cb) override
+  {
+    ++g_actorCalls;
+    if (cb) cb(ApiResult{true, 0, {}, false}, {});
+  }
+  void GetMediaStreamsAsync(std::string const& guid, StreamsCallback cb) override
+  {
+    GetMediaStreamsForMediaAsync(guid, std::string(), std::move(cb));
+  }
+  void GetMediaStreamsForMediaAsync(std::string const&, std::string const& mediaGuid,
+                                    StreamsCallback cb) override
+  {
+    ++g_streamCalls;
+    // 返回最小可用的流信息：播放页据此推导上报档位（height 2160 → "2160"）。
+    MediaStreams streams;
+    streams.videoGuid = "video-1";
+    streams.videoCodec = "hevc";
+    streams.resolutionType = "4k";
+    streams.videoHeight = 2160;
+    streams.videoBps = 15000000;
+    // 与真实服务端一致：`mediaGuid` 为空时解析成「首个视频流所属的媒体文件」，
+    // 而不是原样回空 —— 否则详情页拿 play/info 的 media_guid 一比就误判成「换了文件」。
+    streams.mediaGuid = mediaGuid.empty() ? "media-test-movie" : mediaGuid;
+    // 字幕轨：一条内置 + 一条外挂，用来验证列表排序与选中态。
+    // 桩只造一组轨，不看 mediaGuid；过滤规则由服务层自测覆盖。
+    if (g_subtitleStreamsForTest)
+    {
+      StreamOption builtIn;
+      builtIn.label = "中文";
+      builtIn.detail = "subrip";
+      builtIn.title = "简体";
+      builtIn.guid = "sub-builtin";
+      builtIn.index = 2;  // 内嵌轨道号（切轨用）
+      streams.subtitleOptions.push_back(builtIn);
+      StreamOption external;
+      external.label = "英文";
+      external.detail = "ass";  // 纯格式名，外挂标记走 isExternal
+      external.isExternal = true;
+      external.guid = "sub-external";
+      streams.subtitleOptions.push_back(external);
+    }
+    // 音轨：一条默认（eng/eac3 5.1）+ 一条备用（chi/aac 2.0），
+    // index 用 1 / 3（与服务端 track 号同语义、与字幕的 2 错开）。
+    if (g_audioStreamsForTest)
+    {
+      StreamOption english;
+      english.languageName = "eng";
+      english.codecName = "eac3";
+      english.channelLayout = "5.1(side)";
+      english.title = "英语 杜比全景声";
+      english.guid = "audio-1";  // 与 play/info 回包的 audioGuid 一致（服务端记忆才能命中）
+      english.index = 1;
+      english.isDefault = true;
+      streams.audioOptions.push_back(english);
+      StreamOption chinese;
+      chinese.languageName = "chi";
+      chinese.codecName = "aac";
+      chinese.channelLayout = "2.0";
+      chinese.title = "国语";
+      chinese.guid = "audio-chi";
+      chinese.index = 3;
+      streams.audioOptions.push_back(chinese);
+    }
+    // 竞态用例（P0-1）：空 mediaGuid 的预拉按时序先发起，这里给它加一条只有预拉
+    // 才有的「重复轨」（模拟服务端未过滤时把两个媒体文件的轨都返回）。
+    if (g_streamReorder && mediaGuid.empty())
+    {
+      StreamOption dup = streams.audioOptions.empty() ? StreamOption{} : streams.audioOptions.front();
+      dup.guid = "audio-dup-unfiltered";
+      streams.audioOptions.push_back(dup);
+    }
+    if (!g_streamReorder)
+    {
+      if (cb) cb(ApiResult{true, 0, {}, false}, streams);
+      return;
+    }
+    // 挂起：用例稍后调 FlushReorderedStreams()，按逆序回包（旧请求最后到）。
+    g_streamPending.push_back(
+        [cb, streams = std::move(streams)]() { if (cb) cb(ApiResult{true, 0, {}, false}, streams); });
+  }
+  // 放行挂起的轨列表请求（逆序：后发起的先回，用来复现「旧请求晚到」）。
+  void FlushReorderedStreams() { g_streamReleaseAll(); }
+  // 语言表：只给用例里用到的两条，验证屏能拿到服务端名字（`LanguageName` 优先命中）。
+  void GetLanguageTableAsync(LanguageTableCallback cb) override
+  {
+    if (cb)
+      cb(ApiResult{true, 0, {}, false},
+         std::map<std::string, std::string>{{"chi", "中文"}, {"eng", "英语"}});
+  }
+  void GetFilterTagsAsync(ui::FilterTagQuery const& query, FilterGroupsCallback cb) override
+  {
+    std::vector<FilterGroup> groups;
+    auto addGroup = [&](char const* key, char const* title,
+                        std::vector<FilterTagOption> options) {
+      FilterGroup group;
+      group.key = key;
+      group.title = title;
+      group.options = std::move(options);
+      groups.push_back(std::move(group));
+    };
+    auto typeOptions = [](bool live) {
+      std::vector<FilterTagOption> options{{"", "全部"}, {"Movie", "电影"}, {"TV", "电视节目"}};
+      if (live) options.push_back({"LiveChannel", "电视直播"});
+      return options;
+    };
+    auto genreOptions = []() {
+      return std::vector<FilterTagOption>{{"", "全部"}, {"1", "动作"}, {"2", "喜剧"}};
+    };
+    auto watchedOptions = []() {
+      return std::vector<FilterTagOption>{{"", "全部"}, {"1", "已观看"}, {"0", "未观看"}};
+    };
+
+    if (query.favorite)
+    {
+      if (query.favoriteType == "LiveChannel")
+      {
+        addGroup("genres", "类型", genreOptions());
+      }
+      else
+      {
+        if (query.favoriteType.empty()) addGroup("type", "影视类型", typeOptions(true));
+        if (query.favoriteType != "Episode") addGroup("genres", "类型", genreOptions());
+        if (query.favoriteType == "Episode")
+          addGroup("recognition_status", "匹配状态",
+                   {{"", "全部"}, {"1", "未匹配"}, {"2", "已匹配"}});
+        addGroup("watched", "是否已观看", watchedOptions());
+      }
+    }
+    else
+    {
+      addGroup("type", "影视类型", typeOptions(false));
+      addGroup("genres", "类型", genreOptions());
+      addGroup("watched", "是否已观看", watchedOptions());
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(groups));
+  }
+  // 首页「分类」行的数字：固定一份，截图里 6 张卡都有值。
+  void GetCategorySumAsync(
+      std::function<void(ApiResult, std::map<std::string, int> sums)> cb) override
+  {
+    if (cb)
+      cb(ApiResult{true, 0, {}, false},
+         {{"total", 33}, {"movie", 13}, {"tv", 16}, {"live", 0}, {"video", 4}, {"favorite", 1}});
+  }
+  // t109：分辨率切换。档位与服务端真实形状同构（档位串 + bps + progressive + is_m3u8），
+  // 供播放页分辨率 tab 的「常规 / 高级」两栏断言；play/play 回固定 HLS 地址。
+  void GetPlayQualitiesAsync(std::string const&, QualitiesCallback cb) override
+  {
+    ++g_qualityCalls;
+    if (g_holdVod) return;
+    std::vector<PlayQuality> list;
+    list.push_back({"2160", 15000000, true, false});
+    list.push_back({"1080", 5998061, true, false});
+    list.push_back({"720", 3000000, true, false});
+    list.push_back({"480", 1200000, true, false});
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(list));
+  }
+  void GetPlayStreamAsync(std::string const& mediaGuid, std::string const&, std::string const&,
+                          std::string const&, std::string const& resolution, int64_t bitrate,
+                          int64_t startTimestampMs,
+                          std::function<void(ApiResult, PlayStream)> cb) override
+  {
+    g_playStreams.push_back({mediaGuid, resolution, bitrate, startTimestampMs});
+    if (g_failPlayStream)
+    {
+      g_failPlayStream = false;
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = -7015;
+      PlayStream stream;
+      stream.noStrmPermission = true;
+      if (cb) cb(fail, stream);
+      return;
+    }
+    PlayStream stream;
+    if (!resolution.empty())
+    {
+      stream.playLink = "/v/media/stub-hash/preset.m3u8";
+      stream.url = "http://stub-host:5667" + stream.playLink;
+    }
+    else
+    {
+      stream.url = "http://stub-host:5667/v/api/v1/media/range/" + mediaGuid;
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(stream));
+  }
+  void ResetPlayQualityAsync(std::string const& playLink, int64_t startTimestampMs,
+                             std::string const& resolution, int64_t bitrate,
+                             QualityResetCallback cb) override
+  {
+    g_qualityResets.push_back({playLink, resolution, bitrate, startTimestampMs});
+    if (g_failQualityReset)
+    {
+      g_failQualityReset = false;
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = 5001;
+      if (cb) cb(fail, QualityResetResult{});
+      return;
+    }
+    QualityResetResult reset;
+    reset.ok = true;
+    reset.updateM3u8 = true;
+    if (cb) cb(ApiResult{true, 0, {}, false}, reset);
+  }
+
+  // ---- 字幕：夹具只记调用，不模拟网络 ----
+  void SearchSubtitlesAsync(std::string const& mediaGuid, std::string const& lan,
+                            SubtitleSearchCallback cb) override
+  {
+    g_subtitleSearches.push_back(mediaGuid + "|" + lan);
+    if (cb) cb(ApiResult{true, 0, {}, false}, lan, {});
+  }
+  void DownloadSubtitleAsync(std::string const& mediaGuid, std::string const& trimId,
+                             SubtitleDownloadCallback cb) override
+  {
+    g_subtitleDownloads.push_back(mediaGuid + "|" + trimId);
+    if (cb) cb(ApiResult{true, 0, {}, false}, SubtitleTrack{});
+  }
+  void PreDownloadSubtitleAsync(std::string const& mediaGuid, std::string const& subtitleGuid,
+                                ResultCallback cb) override
+  {
+    g_subtitlePreDownloads.push_back(mediaGuid + "|" + subtitleGuid);
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void MarkNasSubtitleAsync(std::string const& mediaGuid, std::string const& filePath,
+                            SubtitleDownloadCallback cb) override
+  {
+    g_subtitleMarks.push_back(mediaGuid + "|" + filePath);
+    if (cb) cb(ApiResult{true, 0, {}, false}, SubtitleTrack{});
+  }
+  void DeleteSubtitleAsync(std::string const& subtitleGuid, std::string const& label,
+                           ResultCallback cb) override
+  {
+    g_subtitleDeletes.push_back(subtitleGuid + "|" + label);
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void FetchSubtitleFileAsync(std::string const& subtitleGuid, SubtitleFileCallback cb) override
+  {
+    g_subtitleFetches.push_back(subtitleGuid);
+    // 返回一段最小可用的 SRT 字节（UI 要把它落盘再交给播放层）。
+    const std::string srt =
+        "1\n00:00:01,000 --> 00:00:03,000\n你好\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\n世界\n\n";
+    std::vector<uint8_t> bytes(srt.begin(), srt.end());
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(bytes));
+  }
+  void ResetSubtitleAsync(std::string const& playLink, int64_t startTimestampMs,
+                          int subtitleIndex, SubtitleResetCallback cb) override
+  {
+    g_subtitleResets.push_back({playLink, subtitleIndex, startTimestampMs});
+    SubtitleResetResult reset;
+    reset.ok = true;
+    reset.updateM3u8 = true;
+    if (cb) cb(ApiResult{true, 0, {}, false}, reset);
+  }
+  void ResetAudioAsync(std::string const& playLink, int64_t startTimestampMs, int audioIndex,
+                       AudioResetCallback cb) override
+  {
+    g_audioResets.push_back({playLink, audioIndex, startTimestampMs});
+    SubtitleResetResult reset;
+    reset.ok = g_audioResetOk;
+    reset.updateM3u8 = g_audioResetOk;
+    if (cb) cb(ApiResult{true, 0, {}, false}, reset);
+  }
+
+  int Polls() const { return m_polls; }
+  int Cancels() const { return m_cancels; }
+
+private:
+  ISession& m_session;
+  int m_polls = 0;
+  int m_cancels = 0;
+};
+
+// 包内静态资源替身：桌面自测从仓库 Assets/fn 读 PNG（WIC 解码），不走 UWP Package API。
+class FakeAssetLoader final : public IAssetLoader
+{
+public:
+  explicit FakeAssetLoader(IBitmapFactory& bitmaps) : m_bitmaps(bitmaps) {}
+
+  bool Read(std::string_view name, std::string& out) override
+  {
+    const std::wstring path = PathOf(name);
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || !file) return false;
+    fseek(file, 0, SEEK_END);
+    const long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    if (size <= 0)
+    {
+      fclose(file);
+      return false;
+    }
+    out.resize(static_cast<size_t>(size));
+    const size_t read = fread(out.data(), 1, out.size(), file);
+    fclose(file);
+    return read == out.size();
+  }
+
+  std::shared_ptr<IBitmap> LoadBitmap(std::string_view name) override
+  {
+    const std::string key(name);
+    auto it = m_cache.find(key);
+    if (it != m_cache.end()) return it->second;
+
+    const std::wstring path = PathOf(name);
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                               IID_PPV_ARGS(&wic))))
+      return nullptr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                              WICDecodeMetadataCacheOnLoad, &decoder)))
+    {
+      std::printf("  WARN asset missing: %s\n", key.c_str());
+      return nullptr;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom)))
+      return nullptr;
+    UINT width = 0, height = 0;
+    if (FAILED(converter->GetSize(&width, &height))) return nullptr;
+    const UINT stride = width * 4;
+    auto bytes = std::make_shared<std::string>(static_cast<size_t>(stride) * height, '\0');
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(bytes->size()),
+                                     reinterpret_cast<BYTE*>(bytes->data()))))
+      return nullptr;
+    ImageBuffer image;
+    image.bgra = bytes;
+    image.width = static_cast<int>(width);
+    image.height = static_cast<int>(height);
+    image.stride = static_cast<int>(stride);
+    auto bitmap = m_bitmaps.CreateFromBgra(image);
+    if (bitmap) m_cache[key] = bitmap;
+    return bitmap;
+  }
+
+private:
+  static std::wstring PathOf(std::string_view name)
+  {
+    wchar_t cwd[MAX_PATH] = {};
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    std::wstring rel;
+    for (char c : name)
+    {
+      if (c == '/') rel.push_back(L'\\');
+      else rel.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    }
+    // 资产已入库在 `FnTvXbox/Assets`（2026-12-06 从旧 C# 工程迁入）。
+    std::wstring path(cwd);
+    path += L"\\FnTvXbox\\";
+    path += rel;
+    return path;
+  }
+
+  IBitmapFactory& m_bitmaps;
+  std::map<std::string, std::shared_ptr<IBitmap>> m_cache;
+};
+class StubServices final : public IUiServices
+{
+public:
+  StubServices(IBitmapFactory& bitmaps, FakePosterLoader& posters)
+      : m_bitmaps(bitmaps), m_posters(posters), m_assets(bitmaps)
+  {
+  }
+
+  IHttpClient& Http() override { return m_http; }
+  IJsonReader& Json() override { return m_json; }
+  ui::IStorage& Storage() override { return m_storage; }
+  IImageDecoder& Images() override { return m_images; }
+  IQrEncoder& Qr() override { return m_qr; }
+  IServerDiscovery& Discovery() override { return m_discovery; }
+  IBitmapFactory& Bitmaps() override { return m_bitmaps; }
+  IPosterLoader& Posters() override { return m_posters; }
+  IAssetLoader& Assets() override { return m_assets; }
+  // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
+  std::string AppVersion() override { return "1.1.1.0"; }
+
+private:
+  StubHttp m_http;
+  services::JsonReader m_json;
+  StubStorage m_storage;
+  StubImages m_images;
+  QrAdapter m_qr;
+  StubDiscovery m_discovery;
+  IBitmapFactory& m_bitmaps;
+  FakePosterLoader& m_posters;
+  FakeAssetLoader m_assets;
+};
+
+// ---------------- 驱动辅助 ----------------
+void PushKey(InputSource& input, Key key, bool withUp)
+{
+  InputEvent down;
+  down.kind = InputKind::KeyDown;
+  down.key = key;
+  input.Push(down);
+  if (withUp)
+  {
+    InputEvent up;
+    up.kind = InputKind::KeyUp;
+    up.key = key;
+    input.Push(up);
+  }
+}
+
+void PushChar(InputSource& input, wchar_t ch)
+{
+  InputEvent event;
+  event.kind = InputKind::Char;
+  event.codepoint = static_cast<uint32_t>(ch);
+  input.Push(event);
+}
+
+void Step(UiHostImpl& host, InputSource& input, double dt)
+{
+  host.Input();
+  host.Frame(dt);
+}
+
+// 按一下（按下 + 松开 + 一帧）。先 Flush 掉「按住」状态：`PushKey(..., false)` 只发 KeyDown，
+// 那个键会一直挂在 held 里（1.5 s 内再按同一个键会被当成重复键丢掉），测试里跨小节很容易踩到。
+void TapKey(UiHostImpl& host, InputSource& input, Key key)
+{
+  input.Flush();
+  PushKey(input, key);
+  Step(host, input);
+}
+
+ui::screens::ScreenProbe* Probe(UiHostImpl& host)
+{
+  return dynamic_cast<ui::screens::ScreenProbe*>(host.Nav().Top());
+}
+
+} // namespace
+
+// ---------------- 契约工厂（自检替身；不链接 services 的 UWP 实现） ----------------
+namespace ui
+{
+std::unique_ptr<ISession> CreateSession(IUiServices&) { return std::make_unique<FakeSession>(); }
+std::unique_ptr<IServerBook> CreateServerBook(IUiServices&) { return std::make_unique<FakeServerBook>(); }
+std::unique_ptr<IAccountBook> CreateAccountBook(IUiServices&) { return std::make_unique<FakeAccountBook>(); }
+std::unique_ptr<ISearchHistory> CreateSearchHistory(IUiServices&) { return std::make_unique<FakeSearchHistory>(); }
+std::unique_ptr<IVodApi> CreateVodApi(IUiServices&, ISession& session)
+{
+  return std::make_unique<FakeVod>(session);
+}
+} // namespace ui
+
+int main()
+{
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  CreateDirectoryW(L"tmp", nullptr);
+  CreateDirectoryW(L"tmp\\ui-selfcheck", nullptr);
+  CreateDirectoryW(kOutDir, nullptr);
+
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+  D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+                                 D3D11_SDK_VERSION, &device, &level, &context);
+  if (FAILED(hr))
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
+                           D3D11_SDK_VERSION, &device, &level, &context);
+  if (FAILED(hr))
+  {
+    std::printf("FATAL: D3D11CreateDevice hr=0x%08lX\n", static_cast<unsigned long>(hr));
+    return 1;
+  }
+
+  d2d::CDrawContext drawContext;
+  wchar_t cwd[MAX_PATH] = {};
+  GetCurrentDirectoryW(MAX_PATH, cwd);
+  const std::wstring iconFont = std::wstring(cwd) + L"\\FnTvXbox\\Assets\\fn\\icon.ttf";
+  drawContext.SetFontFiles(L"C:\\Windows\\Fonts\\msyh.ttc", iconFont);
+  if (!drawContext.Initialize(device.Get(), context.Get()))
+  {
+    std::printf("FATAL: CDrawContext::Initialize failed\n");
+    return 1;
+  }
+  std::printf("  fonts: packaged=%d ui=%ls icon=%ls\n", drawContext.UsingPackagedFonts() ? 1 : 0,
+              drawContext.UiFamily().c_str(), drawContext.IconFamily().c_str());
+  d2d::CDrawContextFactory factory(&drawContext);
+
+  FakePosterLoader posters(static_cast<IBitmapFactory&>(drawContext));
+  StubServices services(static_cast<IBitmapFactory&>(drawContext), posters);
+  FakePlaybackBridge bridge;
+  InputSource input;
+  selfcheck::TestTextInput textInput;
+  UiHostImpl host;
+  if (!host.InitForTest(factory, services, bridge, input, textInput))
+  {
+    std::printf("FATAL: InitForTest failed\n");
+    return 1;
+  }
+
+  std::printf("[screens-selfcheck] root=%s registry=%zu\n", host.CurrentScreenName(),
+              ScreenRegistry::Instance().Count());
+  Check(std::strcmp(host.CurrentScreenName(), "login") == 0, "根屏 = login");
+  Check(ScreenRegistry::Instance().Count() >= 6, "注册屏 >= 6");
+  Check(screens::FmtScore(8.0) == L"8.0", "评分格式：8.0 保留一位小数");
+  Check(screens::FmtScore(7.44) == L"7.4", "评分格式：7.44 → 7.4");
+  Check(screens::FmtScore(0.0).empty(), "评分格式：0 不显示");
+
+  // ---------------- 窗口级 Toast / 已看覆盖层 / 卡片开关 ----------------
+  {
+    host.ShowToast(L"标记成已观看");
+    Check(host.ToastVisible() && host.CurrentToast() == L"标记成已观看",
+          "ToastHost：显示官方成功文案");
+    Step(host, input, 1.0);
+    Check(host.ToastVisible(), "ToastHost：1 秒内仍可见");
+    Step(host, input, 1.1);
+    Check(!host.ToastVisible(), "ToastHost：约 2 秒后自动消失");
+
+    auto& watched = host.Context().watched;
+    const std::uint64_t rev0 = watched.Revision();
+    watched.Set("watch-test", true);
+    Check(watched.Resolve("watch-test", false), "WatchedState：覆盖服务端 false");
+    const std::uint64_t rev1 = watched.Revision();
+    Check(rev1 == rev0 + 1, "WatchedState：首次写入推进 revision");
+    watched.Set("watch-test", true);
+    Check(watched.Revision() == rev1, "WatchedState：重复写同值不推进 revision");
+    watched.Set("watch-test", false);
+    Check(!watched.Resolve("watch-test", true), "WatchedState：覆盖为未看");
+    Check(watched.Revision() == rev1 + 1, "WatchedState：改值推进 revision");
+    watched.Clear();
+    Check(watched.Resolve("watch-test", true), "WatchedState：Clear 后回落到服务端值");
+
+    auto badges = screens::ReadCardBadgeStyle(host.Context());
+    Check(badges.score && badges.watched && badges.resolution, "卡片开关：默认全开");
+    services.Storage().SetString("pref_card_watched", "0");
+    badges = screens::ReadCardBadgeStyle(host.Context());
+    Check(!badges.watched && badges.score && badges.resolution,
+          "卡片开关：已观看关闭只影响 watched");
+    services.Storage().SetString("pref_card_watched", "1");
+  }
+
+  // ---------------- 列表页网格口径（官方实测） ----------------
+  // 6 列 260 宽 → 列步距 (1920−80−32)/6 = 301.33；首行 180；行距 390+12+40.6+36.2+48 = 526.8。
+  // 焦点项中心对齐视口 1/2（首行由 clamp 退化成 offset 0），翻页判据是「最后一行可见」。
+  {
+    GridMetrics grid;
+    grid.spans = 6;
+    grid.itemW = 260.0f;
+    grid.itemH = 478.8f;
+    grid.posterH = 390.0f;
+    grid.gapY = 48.0f;
+    grid.padTop = 180.0f;
+    Check(std::abs(grid.StrideX() - 301.333f) < 0.02f, "网格列步距 = 301.33（6 列）");
+    Check(std::abs(grid.ItemTop(0) - 180.0f) < 0.01f, "网格首行顶 = 180");
+    Check(std::abs((grid.ItemTop(6) - grid.ItemTop(0)) - 526.8f) < 0.01f, "网格行距 = 526.8");
+    Check(std::abs(grid.TargetOffset(0, 13)) < 0.01f, "首行聚焦不滚动（clamp 到 0）");
+    Check(std::abs(grid.TargetOffset(6, 13) - 406.2f) < 0.05f, "第二行聚焦居中（offset 406.2）");
+    Check(grid.LastRowVisible(13, grid.MaxOffset(13)), "滚到底时最后一行可见（翻页判据）");
+    grid.spans = 4;
+    grid.itemW = 410.0f;
+    Check(std::abs(grid.StrideX() - 452.0f) < 0.02f, "横幅版式列步距 = 452（4 列）");
+  }
+
+  // ---------------- 方向键算法：官方是 Android `FocusFinder` + Leanback 行容器 ----------------
+  // 三段离线用例（矩形取官方实测值），把「束优先 / 13×主距²+次距² / 网格列序号 / 行记忆」钉住：
+  //   1) 表单：整宽输入框按 DOWN 落到同排窄框而不是下方大按钮（旧打分算法会错）；
+  //   2) 网格（媒体库 6 列）：纵向同列序号、行末 RIGHT 绕到下一行第一项；
+  //   3) 行列表（首页）：上下行之间靠行记忆回到离开时那一项。
+  {
+    auto press = [](FocusManager& fm, Key key) { fm.Move(key); };
+
+    // 1) 表单（ServerAddScreen 实测矩形）
+    FocusManager form;
+    form.BeginFrame();
+    form.Add("host", Rect{690.0f, 305.0f, 540.0f, 88.0f}, true, []() {});
+    form.Add("port", Rect{690.0f, 481.0f, 245.0f, 88.0f}, true, []() {});
+    form.Add("protocol", Rect{985.0f, 481.0f, 245.0f, 88.0f}, true, []() {});
+    form.Add("connect", Rect{690.0f, 608.0f, 540.0f, 88.0f}, true, []() {});
+    form.EndFrame();
+    form.SetFocusById("host");
+    press(form, Key::DPadDown);
+    Check(form.FocusedId() == "port", "FocusFinder：整宽输入框 DOWN → 同排窄框（不越过到连接）");
+    press(form, Key::DPadRight);
+    Check(form.FocusedId() == "protocol", "FocusFinder：同排 RIGHT → 右侧控件");
+    form.SetFocusById("connect");
+    press(form, Key::DPadUp);
+    Check(form.FocusedId() == "port", "FocusFinder：连接 UP → 同束最近项（端口框）");
+
+    // 2) 网格：6 列 × 3 行，行内按列序号、行末环绕
+    FocusManager grid;
+    grid.BeginFrame();
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 6; ++c)
+        grid.Add("g" + std::to_string(r) + "-" + std::to_string(c),
+                 Rect{80.0f + static_cast<float>(c) * 300.0f, 200.0f + static_cast<float>(r) * 430.0f,
+                      260.0f, 390.0f},
+                 true, []() {}, {}, 16.0f, "g-row-" + std::to_string(r), true);
+    grid.EndFrame();
+    grid.SetFocusById("g0-5");
+    press(grid, Key::DPadDown);
+    Check(grid.FocusedId() == "g1-5", "网格 DOWN：同列序号（不是行记忆）");
+    press(grid, Key::DPadRight);
+    Check(grid.FocusedId() == "g2-0", "网格行末 RIGHT：绕到下一行第一项");
+    press(grid, Key::DPadLeft);
+    Check(grid.FocusedId() == "g1-5", "网格行首 LEFT：绕到上一行最后一项");
+    press(grid, Key::DPadDown);
+    Check(grid.FocusedId() == "g2-5", "网格 DOWN 仍按列序号（行记忆不参与网格）");
+    press(grid, Key::DPadRight);
+    Check(grid.FocusedId() == "g2-5", "网格最后一行行末 RIGHT：到头即停");
+
+    // 3) 行列表：上下行靠行记忆（行宽故意错开，让「几何对齐」和「行记忆」给出不同答案）
+    FocusManager rows;
+    rows.BeginFrame();
+    for (int i = 0; i < 4; ++i)
+      rows.Add("t" + std::to_string(i), Rect{1360.0f + static_cast<float>(i) * 74.0f, 72.0f,
+                                             60.0f, 60.0f},
+               true, []() {}, {}, 30.0f, "top");
+    for (int i = 0; i < 3; ++i)
+      rows.Add("a" + std::to_string(i), Rect{80.0f + static_cast<float>(i) * 440.0f, 260.0f,
+                                             400.0f, 300.0f},
+               true, []() {}, {}, 16.0f, "row-a");
+    rows.Add("b0", Rect{900.0f, 620.0f, 300.0f, 300.0f}, true, []() {}, {}, 16.0f, "row-b");
+    rows.Add("b1", Rect{1360.0f, 620.0f, 300.0f, 300.0f}, true, []() {}, {}, 16.0f, "row-b");
+    rows.EndFrame();
+    rows.SetFocusById("a1");
+    press(rows, Key::DPadDown);
+    Check(rows.FocusedId() == "b0", "行列表 DOWN：几何取同束最近项（b0）");
+    press(rows, Key::DPadRight);
+    Check(rows.FocusedId() == "b1", "行列表 RIGHT：行内右移");
+    press(rows, Key::DPadUp);
+    Check(rows.FocusedId() == "a1", "行列表 UP：回到上行离开时那一项（行记忆；几何会给 a2）");
+    press(rows, Key::DPadDown);
+    Check(rows.FocusedId() == "b1", "行列表 DOWN：回到下行离开时那一项（行记忆；几何会给 b0）");
+    rows.SetFocusById("t2");
+    press(rows, Key::DPadDown);
+    Check(rows.FocusedId() == "a1", "顶栏 DOWN：落进内容行的记忆项（几何会给 a2）");
+  }
+
+  Target target;
+  if (!CreateTarget(device.Get(), 1920, 1080, target))
+  {
+    std::printf("FATAL: create target failed\n");
+    return 1;
+  }
+
+  // 登录无 host → 自动进服务器列表（mDNS）；渲染列表。
+  for (int i = 0; i < 4; ++i) Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "无服务器时先进入选择服务器页");
+  auto* listProbe = Probe(host);
+  std::printf("  server-list: %s\n", listProbe ? listProbe->DebugState().c_str() : "(null)");
+  Check(listProbe && listProbe->DebugState().find("servers=3") != std::string::npos,
+        "mDNS + 历史服务器合并为 3 台");
+  host.Nav().FinishTransition();
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"01-server-list.png");
+
+  // 添加服务器 + 文本输入流程。
+  host.Focus().SetFocusById("srv-add");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "server-add") == 0, "添加服务器卡进入 server-add");
+  host.Nav().FinishTransition(); // 落地后再截图：否则拍到的是转场中间态（上一屏叠在下层）
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"02-server-add.png");
+
+  auto* addProbe = Probe(host);
+
+  // 方向键：官方 et_port 写死 nextFocusUp=et_ip_host，且 DOWN 不能越过端口框直接落到「连接」。
+  auto focusId = [&host]() { return host.Focus().FocusedId(); };
+  PushKey(input, Key::DPadDown);
+  Step(host, input);
+  Check(focusId() == "add-port", "地址框 DOWN → 端口框（不越过到连接）");
+  PushKey(input, Key::DPadRight);
+  Step(host, input);
+  Check(focusId() == "add-protocol", "端口框 RIGHT → 协议框");
+  PushKey(input, Key::DPadLeft);
+  Step(host, input);
+  Check(focusId() == "add-port", "协议框 LEFT → 端口框");
+  PushKey(input, Key::DPadDown);
+  Step(host, input);
+  Check(focusId() == "add-connect", "端口框 DOWN → 连接");
+  PushKey(input, Key::DPadUp);
+  Step(host, input);
+  Check(focusId() == "add-port", "连接 UP → 端口框");
+  PushKey(input, Key::DPadUp);
+  Step(host, input);
+  Check(focusId() == "add-host", "端口框 UP → 地址框");
+  // 键盘方向键（本机调试/自动化走的通道）与手柄 DPad 是两套枚举，都要生效。
+  PushKey(input, Key::Down);
+  Step(host, input);
+  Check(focusId() == "add-port", "键盘 Down 同样进端口框");
+  PushKey(input, Key::Up);
+  Step(host, input);
+  Check(focusId() == "add-host", "键盘 Up 回到地址框");
+
+  // 协议开关（官方 cl_protocol）：焦点在同一矩形内换成 4dp 白边，A 切 https↔http 且端口跟着 5667↔5666；
+  // 左侧 "https" 是官方写死的说明文字，切换时不变。
+  host.Focus().SetFocusById("add-protocol");
+  Step(host, input);
+  std::printf("  protocol focus: %s\n", addProbe ? addProbe->DebugState().c_str() : "(null)");
+  Check(addProbe && addProbe->DebugState().find("https=1") != std::string::npos,
+        "协议框默认 https=1");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"31-server-add-protocol.png");
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  std::printf("  protocol toggled: %s\n", addProbe ? addProbe->DebugState().c_str() : "(null)");
+  Check(addProbe && addProbe->DebugState().find("https=0") != std::string::npos,
+        "A 切到 http（https=0）");
+  Check(addProbe && addProbe->DebugState().find("port=5666") != std::string::npos,
+        "切到 http 时端口跟着变 5666");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target,
+            L"32-server-add-protocol-http.png");
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  Check(addProbe && addProbe->DebugState().find("https=1") != std::string::npos &&
+            addProbe->DebugState().find("port=5667") != std::string::npos,
+        "再按一次回到 https/5667");
+
+  host.Focus().SetFocusById("add-host");
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  Check(addProbe && addProbe->Editing(), "A 进入地址框编辑（请求系统键盘）");
+  Check(host.TextInput().Editing(), "宿主文本输入处于编辑态");
+  // 预填 "192.168."（8 字符）：逐个退格，验证删除走同一个编辑会话。
+  for (int i = 0; i < 8; ++i) PushChar(input, 0x08);
+  Step(host, input);
+  std::printf("  after delete: %s\n", addProbe ? addProbe->DebugState().c_str() : "(null)");
+  // 输入 192.168.1.10
+  const wchar_t* address = L"192.168.1.10";
+  for (const wchar_t* p = address; *p; ++p) PushChar(input, *p);
+  Step(host, input);
+  std::printf("  typed=%ls state=%s\n", addProbe ? addProbe->InputText().c_str() : L"",
+              addProbe ? addProbe->DebugState().c_str() : "(null)");
+  Check(addProbe && addProbe->InputText() == address, "能完整输入 192.168.1.10");
+  // Enter = 提交（系统键盘上对应「完成」键）
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  Check(addProbe && !addProbe->Editing() && addProbe->InputText() == address,
+        "Enter=Submitted：提交并保留文本");
+  // 再进编辑、输入 x、B 取消 → 文本保留（系统键盘不回滚，见 ITextInput::EndEdit）
+  host.Focus().SetFocusById("add-host");
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  PushChar(input, L'x');
+  Step(host, input);
+  PushKey(input, Key::B);
+  Step(host, input);
+  std::printf("  after cancel=%ls\n", addProbe ? addProbe->InputText().c_str() : L"");
+  Check(addProbe && addProbe->InputText() == std::wstring(address) + L"x",
+        "B=Cancelled：文本保留（含已输入的 x）");
+
+  // 键盘遮挡让位：注入系统键盘顶边 636，表单位移 > 0。
+  host.Focus().SetFocusById("add-host");
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  if (addProbe) addProbe->DebugInjectOccluded(636.0f);
+  Step(host, input);
+  std::printf("  occlusion: %s\n", addProbe ? addProbe->DebugState().c_str() : "(null)");
+  Check(addProbe && addProbe->DebugState().find("shift=84") != std::string::npos,
+        "OnOccluded(636) → 表单上移 84（表单底 696 + 24 让到键盘顶 636）");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"03-server-add-keyboard.png");
+  PushKey(input, Key::B);
+  Step(host, input);
+  PushKey(input, Key::B);
+  Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "server-add 返回 server-list");
+
+  // 选择服务器 → 登录扫码。
+  Settle(host, input, drawContext, context.Get(), target);
+  host.Focus().SetFocusById("srv-192.168.1.10:45346");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 3; ++i) Step(host, input);
+  RenderOnly(host, drawContext, context.Get(), target);
+  Check(std::strcmp(host.CurrentScreenName(), "login") == 0, "选择服务器后回到登录屏");
+  auto* loginProbe = Probe(host);
+  std::printf("  login: %s\n", loginProbe ? loginProbe->DebugState().c_str() : "(null)");
+  Check(loginProbe && loginProbe->DebugState().find("matrix=") != std::string::npos,
+        "扫码二维码矩阵已生成（来自 services QrEncoder）");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"04-login-qr.png");
+
+  // 账号 tab + 遮挡让位（取消不回滚：系统键盘逐字同步文本）。
+  host.Focus().SetFocusById("login-tab-account");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"05-login-account.png");
+  host.Focus().SetFocusById("login-user");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  for (const wchar_t* p = L"tester"; *p; ++p) PushChar(input, *p);
+  Step(host, input);
+  PushKey(input, Key::Menu);
+  Step(host, input);
+  Settle(host, input, drawContext, context.Get(), target);
+  host.Focus().SetFocusById("login-pass");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  // 系统键盘的遮挡区由输入面板给（主机上恒 0 → 屏不让位）：这里注入顶边 636 验证登录页的让位公式。
+  {
+    auto* ti = dynamic_cast<selfcheck::TestTextInput*>(&host.TextInput());
+    if (ti && host.TextInput().Editing()) ti->SetOccluded(Rect{0.0f, 636.0f, 1920.0f, 444.0f});
+  }
+  Step(host, input);
+  std::printf("  account occlusion: %s\n",
+              loginProbe ? loginProbe->DebugState().c_str() : "(null)");
+  Check(loginProbe && loginProbe->DebugState().find("shift=") != std::string::npos &&
+            loginProbe->DebugState().find("shift=58") != std::string::npos,
+        "账号密码输入框按 OnOccluded 让位（shift=58）");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"06-login-account-keyboard.png");
+  PushKey(input, Key::B);
+  Step(host, input);
+
+  // 回扫码 tab，轮询到 Confirmed。
+  Settle(host, input, drawContext, context.Get(), target);
+  host.Focus().SetFocusById("login-tab-qr");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  for (int poll = 0; poll < 4; ++poll)
+  {
+    Step(host, input, 1.6);
+    Step(host, input);
+  }
+  std::printf("  after polls screen=%s\n", host.CurrentScreenName());
+  Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "扫码 Confirmed → Replace(home)");
+
+  // 首页
+  for (int i = 0; i < 6; ++i) Step(host, input);
+  auto* homeProbe = Probe(host);
+  std::printf("  home: %s\n", homeProbe ? homeProbe->DebugState().c_str() : "(null)");
+  Check(homeProbe && homeProbe->DebugState().find("rows=") != std::string::npos,
+        "首页行已构建（继续播放/媒体库/分类/库行）");
+  // 分类行（官方 6 张 410×180 卡：收藏/全部/电影/电视节目/直播/其他）必须先于库行出现，
+  // 收藏也要是可聚焦的一张卡（id 固定 `home-cls-Favorite`）。
+  {
+    host.Focus().SetFocusById("home-cls-Favorite");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "home-cls-Favorite", "首页分类行：收藏卡可聚焦");
+    host.Focus().SetFocusById("home-surface");
+    Settle(host, input, drawContext, context.Get(), target);
+  }
+  host.Nav().FinishTransition();
+  std::vector<uint8_t> homePixels;
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"07-home.png", false,
+            &homePixels);
+
+  // 库卡几何（官方 `item_main_list_item_media_library`）：海报是 `layout_height=0dp`，高度由
+  // 「父顶 → 倒影顶」求解 = 内高 − 60（底部 60 是倒影 + 名称条，两者重叠）。判据取第一张库卡
+  // 第二列列心的竖线：海报要贴内衬顶、一直铺到名称条上沿，名称条压住最后 60。
+  {
+    const FocusEntry* lib = nullptr;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id.rfind("home-lib-", 0) == 0)
+      {
+        lib = &entry;
+        break;
+      }
+    Check(lib != nullptr, "首页媒体库卡已注册");
+    const size_t expect = static_cast<size_t>(target.width) * target.height * 4;
+    Check(homePixels.size() == expect, "首页截图回读 1920×1080");
+    if (lib && homePixels.size() == expect)
+    {
+      struct Rgb
+      {
+        int r, g, b;
+      };
+      auto pixel = [&](int x, int y) {
+        const size_t i = (static_cast<size_t>(y) * target.width + static_cast<size_t>(x)) * 4;
+        return Rgb{homePixels[i + 2], homePixels[i + 1], homePixels[i]}; // BGRA
+      };
+      const float posterW = screens::size::LibraryPosterW(lib->rect.w);
+      const float posterH = screens::size::LibraryPosterH(lib->rect.h);
+      const int x = static_cast<int>(lib->rect.x + screens::size::libraryPad + posterW +
+                                     screens::size::libraryPosterGap + posterW * 0.5f);
+      const int top = static_cast<int>(lib->rect.y + screens::size::libraryPad) + 2;
+      const int bottom = static_cast<int>(lib->rect.y + screens::size::libraryPad + posterH) - 2;
+      const int barY = static_cast<int>(lib->rect.y + screens::size::libraryPad + posterH) + 8;
+      // 卡片底色 `#23242B`：海报没铺到的地方会露出它（假海报是纯色，最小通道也 ≥60）。
+      auto isCardBg = [](Rgb c) {
+        return std::abs(c.r - 35) <= 6 && std::abs(c.g - 36) <= 6 && std::abs(c.b - 43) <= 6;
+      };
+      Check(!isCardBg(pixel(x, top)), "库卡：海报贴内衬顶（不再让出 60 空带）");
+      Check(!isCardBg(pixel(x, bottom)), "库卡：海报铺到名称条上沿（高 222，不是 162）");
+      const Rgb bar = pixel(x, barY);
+      Check((bar.r + bar.g + bar.b) / 3 < 80, "库卡：名称条压住底部 60");
+
+      // 自定义封面（`poster_type==1`）：官方只画一张、宽度铺满 394。三格拼贴时
+      // `inner.x+130..132` 是列缝（露出卡片底色），自定义封面在那里必须是海报色。
+      const FocusEntry* custom = nullptr;
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id == "home-lib-lib-custom")
+        {
+          custom = &entry;
+          break;
+        }
+      Check(custom != nullptr, "首页自定义封面卡已注册");
+      if (custom)
+      {
+        const int gapX = static_cast<int>(custom->rect.x + screens::size::libraryPad +
+                                          screens::size::LibraryPosterW(custom->rect.w) + 1.0f);
+        const int gapY = static_cast<int>(custom->rect.y + screens::size::libraryPad +
+                                          screens::size::LibraryPosterH(custom->rect.h) * 0.5f);
+        Check(!isCardBg(pixel(gapX, gapY)), "库卡：自定义封面单图铺满（列缝处也是海报）");
+        // 这一支官方连倒影都隐藏：名称条下面是卡片底色，不是海报（否则会透出封面的颜色）。
+        const int customBarY = static_cast<int>(custom->rect.y + screens::size::libraryPad +
+                                                screens::size::LibraryPosterH(custom->rect.h)) + 8;
+        const Rgb customBar = pixel(gapX, customBarY);
+        Check(std::abs(customBar.r - 19) <= 6 && std::abs(customBar.g - 22) <= 6 &&
+                  std::abs(customBar.b - 26) <= 6,
+              "库卡：自定义封面不画倒影（名称条下是卡片底色）");
+      }
+    }
+  }
+
+  // 顶栏（官方 `view_menu_info.xml` + `FocusButtonView`）：聚焦展开成白胶囊、右锚固定、
+  // 左邻连续左移、不叠焦点框。几何只有一份，所以这里断言的就是绘制用的矩形。
+  {
+    auto entryOf = [&host](char const* id) -> FocusEntry const* {
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id == id) return &entry;
+      return nullptr;
+    };
+    host.Focus().SetFocusById("home-search");
+    for (int i = 0; i < 3; ++i) Settle(host, input, drawContext, context.Get(), target);
+    const FocusEntry* early = entryOf("home-search");
+    const float earlyW = early ? early->rect.w : 0.0f;
+    for (int i = 0; i < 17; ++i) Settle(host, input, drawContext, context.Get(), target);
+    const FocusEntry* search = entryOf("home-search");
+    const FocusEntry* refresh = entryOf("home-refresh");
+    Check(search && refresh, "顶栏四项已注册");
+    Check(search && earlyW > 60.5f && earlyW < 110.0f,
+          "顶栏展开是逐帧动画（3 帧后宽仍在 60 与终点之间）");
+    if (search && refresh)
+    {
+      Check(search->rect.w > 100.0f, "顶栏聚焦：search 展开成「图标 + 文字」胶囊");
+      Check(std::fabs((refresh->rect.x - search->rect.Right()) - 28.0f) < 0.6f,
+            "顶栏间距 28 不随展开变化");
+      Check(search->ringRadius < 0.0f, "顶栏按钮自绘焦点态、不叠焦点框");
+    }
+    host.Focus().SetFocusById("home-settings");
+    for (int i = 0; i < 20; ++i) Settle(host, input, drawContext, context.Get(), target);
+    const FocusEntry* settings = entryOf("home-settings");
+    const FocusEntry* collapsed = entryOf("home-search");
+    if (settings && collapsed)
+    {
+      Check(settings->rect.w > 100.0f, "顶栏聚焦：settings 也展开");
+      Check(std::fabs(collapsed->rect.w - 60.0f) < 0.6f, "失焦后收回 60×60");
+      Check(collapsed->rect.Right() < settings->rect.x, "展开的胶囊不覆盖左邻（左邻已左移）");
+    }
+  }
+
+  // 首页的行语义（官方 = Leanback 行容器 + 每行自己的焦点记忆）：
+  // 顶栏 DOWN 落进继续播放行；行内 RIGHT 之后上下往返都要回到离开时那一张。
+  {
+    host.Focus().SetFocusById("home-search");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    const std::string firstCard = host.Focus().FocusedId();
+    Check(firstCard.rfind("home-c-", 0) == 0, "顶栏 DOWN → 继续播放行的记忆项");
+    // 行内 RIGHT：先显式落到行首，避免依赖「从顶栏进哪一列」的几何结果（官方是行记忆/行首）。
+    host.Focus().SetFocusById("home-c-continue-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    const std::string secondCard = host.Focus().FocusedId();
+    Check(secondCard.rfind("home-c-", 0) == 0 && secondCard != "home-c-continue-1",
+          "继续播放行 RIGHT → 行内第二张");
+    TapKey(host, input, Key::DPadDown);
+    const std::string libCard = host.Focus().FocusedId();
+    Check(libCard.rfind("home-lib-", 0) == 0, "继续播放 DOWN → 媒体库行");
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId() == secondCard, "UP 回继续播放：回到离开时那一张（行记忆）");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == libCard, "DOWN 回媒体库：回到离开时那一张（行记忆）");
+    // 反向：从卡片 UP 必须进顶栏。占位 `home-surface`（1×1、什么都不画）不能和顶栏同一行，
+    // 否则行记忆把 UP 送回占位，顶栏（含搜索入口）就永远进不去。
+    host.Focus().SetFocusById("home-c-continue-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);
+    const std::string above = host.Focus().FocusedId();
+    Check(above == "home-search" || above == "home-refresh" || above == "home-user" ||
+              above == "home-menu" || above == "home-settings",
+          "继续播放 UP → 顶栏（不是 1×1 占位）");
+  }
+
+  // 详情页骨架屏（官方 `skeleton_movie_episode_detail`）：挂起详情接口 → 停在 loading → 截图。
+  // 这里在 EnterScreen lambda 之前，导航手写一遍。
+  {
+    g_holdVod = true;
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    host.NavigateTo("detail", std::move(params));
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    auto* skel = Probe(host);
+    std::printf("  detail loading: %s\n", skel ? skel->DebugState().c_str() : "(null)");
+    Check(skel && skel->DebugState().find("loading=1") != std::string::npos,
+          "详情页加载态：骨架屏（loading=1）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08b-detail-loading.png");
+    g_holdVod = false;
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+  }
+
+  // 首页 → 详情（焦点记忆）
+  Settle(host, input, drawContext, context.Get(), target);
+  host.Focus().SetFocusById("home-p-test-movie");
+  Settle(host, input, drawContext, context.Get(), target);
+  ResetVodCalls();
+  // 字幕轨桩要在进入详情页之前打开：详情页 `LoadStreams` 与 `play/info` 都在
+  // OnEnter 里发，晚置位会让详情页拿到 0 条字幕轨、选不中生效项。
+  g_subtitleStreamsForTest = true;
+  g_audioStreamsForTest = true;
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 3; ++i) Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "首页卡片 → 详情");
+  auto* detailProbe = Probe(host);
+  std::printf("  detail: %s\n", detailProbe ? detailProbe->DebugState().c_str() : "(null)");
+  Check(detailProbe && detailProbe->DebugState().find("type=Movie") != std::string::npos,
+        "详情使用 MediaDetail.type/runtime/contentRating/resolutions");
+  host.Nav().FinishTransition();
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08-detail.png");
+  // 有字幕时列表 = 「关闭字幕」+ 2 条真实轨（官方 `h0()` 无条件把 close 项插在第一位，
+  // 所以 detail-pick-0 是关闭、1/2 才是真实轨）。这里只查可聚焦项存在与否，不改导航。
+  host.Focus().SetFocusById("detail-subtitle");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 3; ++i) Step(host, input);
+  Settle(host, input, drawContext, context.Get(), target);
+  host.Focus().SetFocusById("detail-pick-2");
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(host.Focus().FocusedId() == "detail-pick-2",
+        "有字幕时「关闭字幕」占第 0 行，真实轨从第 1 行开始");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08f-detail-withsub.png");
+  PushKey(input, Key::B);  // 关面板
+  for (int i = 0; i < 3; ++i) Step(host, input);
+  // 请求数按「ResetVodCalls 之后是否还在飞」口径：详情屏的 actor/stream 是详情回调里
+  // 链式发的（`LoadActors` / `LoadStreams`），回调到本行前已跑完，故这里能读全。
+  // 另有 1 次 `play/info`（`LoadRememberedStreams`：服务端记住的音轨/字幕，官方
+  // `Yh0.F(guid)` 同），它不占 item/actor/stream 的计数，但会触发一次 stream 重拉
+  // （回包的 media_guid 与预拉不同）——桩里两者相同，所以 streamCalls 仍是 1。
+  Check(g_detailCalls == 1 && g_seasonCalls == 0 && g_episodeCalls == 0 &&
+            g_actorCalls == 1 && g_streamCalls == 1,
+        "电影详情请求：item + actor + stream，无 season/episode");
+  // 详情页必须发一次 `play/info` 拿服务端记住的音轨/字幕（官方 `Yh0.F(guid)`，
+  // 5 个空 guid）。这是「详情页显示中文、进片变英文」的修复点：选择只在服务端。
+  Check(g_lastPlayInfoRequest.itemGuid == "test-movie" &&
+            g_lastPlayInfoRequest.subtitleGuid.empty() &&
+            g_lastPlayInfoRequest.audioGuid.empty(),
+        "详情页 play/info：只带 item_guid，其余留空交给服务端记忆");
+  // 无字幕条目（实测《机动战士高达》`subtitle_streams=0`）：点字幕框必须能打开面板、
+  // 面板里有一条可聚焦的「关闭字幕」占位，且框上不显示「未知字幕」。
+  // 官方 `h0()` 的列表永远至少有一个 close 项，不会出现「弹层打开却没有可聚焦元素」。
+  {
+    g_subtitleStreamsForTest = false;  // 模拟服务端 0 条字幕
+    host.NavigateTo("detail", [] {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      return p;
+    }());
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    host.Focus().SetFocusById("detail-subtitle");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    // 模态项在下一帧的 Layout 里注册，焦点由 pending 落下 —— 再 Settle 一帧。
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "detail-pick-0",
+          "无字幕条目：面板有可聚焦的「关闭字幕」占位（不会卡死）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08e-detail-nosub.png");
+    PushKey(input, Key::Enter);  // 关闭面板
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    g_subtitleStreamsForTest = true;
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  ResetVodCalls();
+
+  // ---- 评审 P0-2：关字幕后音频面板仍要显示当前音轨的勾 ----
+  // 要在同一个实例上先点「关闭字幕」，再开音频面板 —— 这是原 bug 的唯一触发路径。
+  // 断言方式：关闭标记生效后，`detail-pick-0`（关闭字幕行）有勾；音频面板里当前音轨行
+  // 也要有勾（修复前因为共用 `!m_subtitleClosed` 会一条都没有）。
+  // 读勾选态用 DebugState 暴露的计数（pickerChecks = 当前面板里带勾的行数）。
+  {
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    host.NavigateTo("detail", [] {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      return p;
+    }());
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    auto* pkProbe = Probe(host);
+
+    // ① 打开字幕面板，点「关闭字幕」（第一行）。
+    host.Focus().SetFocusById("detail-subtitle");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    // 面板打开后焦点可能因记忆落在上次选项上；显式定位到「关闭字幕」行。
+    host.Focus().SetFocusById("detail-pick-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "detail-pick-0", "P0-2：字幕面板首行 = 关闭字幕");
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  after close subtitle: %s\n", pkProbe ? pkProbe->DebugState().c_str() : "(null)");
+    Check(pkProbe && pkProbe->DebugState().find("subclosed=1") != std::string::npos,
+          "P0-2：已进入「关闭字幕」状态");
+
+    // ② 关字幕后打开音频面板：当前音轨行必须有勾。
+    host.Focus().SetFocusById("detail-audio");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  audio picker after sub closed: %s focus=%s\n",
+                pkProbe ? pkProbe->DebugState().c_str() : "(null)",
+                host.Focus().FocusedId().c_str());
+    Check(pkProbe && pkProbe->DebugState().find("pickerChecks=1") != std::string::npos,
+          "P0-2：关字幕后音频面板仍勾选当前音轨（修复前为 0）");
+    PushKey(input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    g_subtitleStreamsForTest = false;
+    g_audioStreamsForTest = false;
+  }
+  ResetVodCalls();
+
+  // ---- 评审 P0-1：轨列表两条加载线的竞态（旧请求晚到不能覆盖新结果）----
+  // 场景：进页面预拉（mediaGuid 为空，桩给它多加一条「audio-dup-unfiltered」模拟未过滤）
+  // 与 play/info 回包后的按文件重拉同时挂起；逆序释放 —— 预拉最后到。
+  // 守卫要求：最终列表必须按文件那份（2 条，不含 dup）。
+  {
+    g_audioStreamsForTest = true;
+    g_streamReorder = true;
+    g_streamPending.clear();
+    host.NavigateTo("detail", [] {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      return p;
+    }());
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    auto* raceProbe = Probe(host);
+    Check(g_streamPending.size() == 2,
+          "轨列表竞态：预拉 + 按文件重拉各挂起一次（共 2 个在途）");
+    // 逆序放行：后发起的（按 media_guid）先回，先发起的（未过滤预拉）后回。
+    g_streamReleaseAll();
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  stream race: %s\n", raceProbe ? raceProbe->DebugState().c_str() : "(null)");
+    // 打开音频面板数行数：2 条音轨时面板是 2 行（音频没有「关闭」项）。
+    host.Focus().SetFocusById("detail-audio");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    size_t pickRows = 0;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id.rfind("detail-pick-", 0) == 0) ++pickRows;
+    Check(pickRows == 2,
+          "轨列表竞态：旧请求晚到被丢弃，音频面板仍是按文件过滤的 2 条（无重复）");
+    // 顺带验 P0-2：关掉字幕后再开音频面板，当前音轨行仍要有勾（不是靠行数能看出来，
+    // 这里验行为：关字幕后选中下标不被清零，面板可正常打开且焦点落在第 0 条）。
+    Check(host.Focus().FocusedId() == "detail-pick-0" && pickRows == 2,
+          "音频面板：关字幕后仍能正常打开且列表完整（勾选条件已只限字幕分支）");
+    PushKey(input, Key::B);  // 关面板
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    g_streamReorder = false;
+    g_streamPending.clear();
+    g_audioStreamsForTest = false;
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  ResetVodCalls();
+  {
+    ResetVodCalls();
+    ScreenParams tvParams;
+    tvParams.guid = "test-show";
+    tvParams.title = "测试剧集";
+    tvParams.type = "TV";
+    host.NavigateTo("detail-tv", std::move(tvParams));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "detail-tv") == 0, "TV 卡片 → TV 详情");
+    auto* tvProbe = Probe(host);
+    std::printf("  tv detail: %s\n", tvProbe ? tvProbe->DebugState().c_str() : "(null)");
+    Check(tvProbe && tvProbe->DebugState().find("type=TV") != std::string::npos &&
+              tvProbe->DebugState().find("seasons=2") != std::string::npos &&
+              tvProbe->DebugState().find("episodes=0") != std::string::npos,
+          "TV 详情：只展示季，不展示剧集");
+    // 剧集请求恰好 1 次：TV 详情的「播放」按钮文案要取当前季第一集的真实集号
+    // （`LoadPlayLabel` 的注释），但不会把剧集灌进本页列表（`episodes=0`）。
+    Check(g_detailCalls == 1 && g_seasonCalls == 1 && g_episodeCalls == 1 &&
+              g_actorCalls == 0 && g_streamCalls == 0,
+          "TV 详情请求：item + season + 播放按钮取集号，无 actor/stream/剧集列表");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08c-detail-tv.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+  }
+
+  // 详情 → 播放
+  ResetVodCalls();
+  // 字幕/音轨轨要在进入播放页之前打开：轨列表在 OnEnter 里就拉了一次。
+  g_subtitleStreamsForTest = true;
+  g_audioStreamsForTest = true;
+  // 详情页先用 `play/info` 取服务端记住的字幕（桩回 sub-builtin）→ 详情页把它作为
+  // 生效项随起播请求再上报。这里让回包给 `_no_display_`（模拟服务端旧记忆/关闭态），
+  // 制造「请求值 ≠ 回包值」，验证心跳写的是请求值（见下面的上报断言）。
+  g_playInfoStaleSubtitleGuid = "_no_display_";
+  // 让测试桥的时长为 1 小时：播完判定（片尾 5 s）在后面的 FinishPlayback 里单独触发。
+  bridge.SetDurationMs(3600000);
+  bridge.RenderVideo();
+  const int noopBefore = bridge.NoopRenders();
+  // 这里还没有起播，RenderVideo 应为 no-op（fake 记录）。
+  host.Focus().SetFocusById("detail-play");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 4; ++i) Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "player") == 0, "详情播放 → player");
+  // 详情页选定的流随 `play/info` 上报（官方 `PlayInfoRequest` 五个 guid）：桩里
+  // `stream/list` 给的是 video-1，详情页把它带进播放页，播放页原样发给 play/info。
+  Check(g_lastPlayInfoRequest.itemGuid == "test-movie" &&
+            g_lastPlayInfoRequest.videoGuid == "video-1",
+        "play/info 请求带 item_guid + 详情页选定的 video_guid");
+  auto* playerProbe = Probe(host);
+  std::printf("  player: %s\n", playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  Check(playerProbe && bridge.LastStart() == 682000, "PlayUrl.startMs=682000 传入 OpenAsync");
+  // 起播选音轨：桩回包 audio_guid=audio-1 不在轨列表里 → 落到 is_default 的 eng（内嵌号 1），
+  // 直连会话下发给桥（纯客户端切轨，官方 `PlayerActivity.F` 分支 A）。
+  {
+    bool startAudioSent = false;
+    for (auto const& entry : bridge.Log())
+      if (entry == "audio:1") startAudioSent = true;
+    Check(startAudioSent, "起播：默认音轨经桥 SelectAudio(1) 下发（直连客户端切轨）");
+  }
+  host.Nav().FinishTransition();
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"09-player-hud.png", true);
+
+  // ---- t108 进度上报与已看 ----
+  // 起播首帧：官方进入 PLAYING 立即发一次（`PlayerViewModel.v(true)`），用当前秒数；
+  // 字段全部来自 play/info（+ stream/list 的档位）。
+  // 注意：起播回调之后又跑了几帧，`m_positionMs` 按 dt 插值到 682xxx；
+  // 只断言第一发在续播点附近（±2 s），不锁死 682。
+  if (!g_reports.empty())
+  {
+    const auto& first = g_reports.front();
+    std::printf("  first report: ts=%d item=%s media=%s video=%s sub=%s link=%s res=%s br=%d idx=%d\n",
+                first.ts, first.itemGuid.c_str(), first.mediaGuid.c_str(),
+                first.videoGuid.c_str(), first.subtitleGuid.c_str(), first.playLink.c_str(),
+                first.resolution.c_str(), first.bitrate, first.directLinkAudioIndex);
+  }
+  // `sub=sub-builtin`：详情页把生效的字幕轨随 `play/info` 上报，桩回包却是
+  // `_no_display_`（模拟服务端旧记忆）。心跳要写请求值 —— 写回包值等于
+  // 把用户刚选的轨覆盖回旧值（`play/info` 不持久化，实测确认）。
+  Check(!g_reports.empty() &&
+            std::llabs(g_reports.front().ts - 682) <= 2 &&
+            g_reports.front().itemGuid == "test-movie" &&
+            g_reports.front().mediaGuid == "media-test-movie" &&
+            g_reports.front().videoGuid == "video-1" &&
+            g_reports.front().subtitleGuid == "sub-builtin" &&
+            g_reports.front().playLink == "/v/api/v1/media/range/media-test-movie" &&
+            g_reports.front().resolution == "2160" && g_reports.front().bitrate == 15000000 &&
+            g_reports.front().directLinkAudioIndex == 0,
+        "进度上报：起播立即发一次（会话字段来自 play/info + stream/list）");
+  const size_t reportsAfterStart = g_reports.size();
+
+  // 暂停 → 立即发一次（官方 case 2）。
+  // A 键落在 `player-surface` 上是「暂停/继续」。起播回调之后的帧数不固定，
+  // 连续两次 Step 之间会不会已越过 HUD 自动隐藏？不会——HUD 要 4 s 才隐藏。
+  host.Focus().SetFocusById("player-surface");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  std::printf("  bridge after pause-log: size=%zu last=%s\n", bridge.Log().size(),
+              bridge.Log().empty() ? "-" : bridge.Log().back().c_str());
+  Check(g_reports.size() == reportsAfterStart + 1 && g_reports.back().ts >= 682 &&
+            !bridge.Log().empty() && bridge.Log().back() == "pause",
+        "进度上报：暂停立即发一次");
+  PushKey(input, Key::Enter);  // 恢复：也立即发一次
+  Step(host, input);
+  Check(!bridge.Log().empty() && bridge.Log().back() == "resume", "进度上报：恢复播放");
+
+  // 15 s 心跳：推进位置 15 s 并跑 15.2 s 帧时间，必须正好多一次。
+  // （假桥不会自己走时钟：只推 dt 不推 position，发出去的 ts 会与上一次相同而被去重。）
+  bridge.AdvanceTo(700000);
+  const size_t beforeHeartbeat = g_reports.size();
+  Step(host, input, 15.2);
+  Check(g_reports.size() == beforeHeartbeat + 1, "进度上报：15 s 周期心跳");
+  g_playInfoStaleSubtitleGuid.clear();  // 后续用例回到默认桩（回包 = sub-builtin）
+
+  // 播放设置抽屉（官方 `C1511jT.a(true)`）：seekbar 按 DOWN（`w()`）展开 444dp 底部抽屉，
+  // 焦点给 tab 条；tab 上的 LEFT/RIGHT 换页（`C0866c2` case 3 焦点驱动），DOWN 才进内容。
+  // 上面 15.2 s 的空闲推进会越过 4 s 把 HUD 自动隐藏，先按任意键唤出。
+  if (!playerProbe->DebugState().empty() &&
+      playerProbe->DebugState().find("hud=0") != std::string::npos)
+  {
+    TapKey(host, input, Key::Menu);
+  }
+  host.Focus().SetFocusById("player-seekbar");
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::DPadDown);
+  // 抽屉高度动画 300ms；多走几帧到 444，截图才是展开态。
+  for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  player drawer: %s\n",
+              playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  Check(playerProbe && playerProbe->DebugState().find("drawer=1") != std::string::npos,
+        "seekbar DOWN：底部抽屉展开");
+  Check(host.Focus().FocusedId().rfind("player-tab-", 0) == 0,
+        "抽屉展开后焦点在 tab 条（官方 w() 的 tabView.requestFocus）");
+  // 选中「设置」页：焦点换到 tab-4（非剧集：设置在第 4 位）。
+  const int settingsTab = 4;
+  host.Focus().SetFocusById("player-tab-" + std::to_string(settingsTab));
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(playerProbe->DebugState().find("tab=5") != std::string::npos,
+        "tab 焦点跟随：设置对应 TabPage::Settings");
+  TapKey(host, input, Key::DPadDown);  // 进内容（几何）
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  settings content focus=%s\n", host.Focus().FocusedId().c_str());
+  // 官方 `C0722aR.Q()`：电影（无「连播」tile）默认 tile = 画面比例，右栏跟着显示
+  // 它的 4 个选项（`YQ` 的 setOnFocusListener，焦点驱动）。
+  Check(host.Focus().FocusedId() == "player-set-1", "设置抽屉：电影默认焦点 = 画面比例 tile");
+  Check(playerProbe->DebugState().find("settile=1") != std::string::npos,
+        "设置页：右栏 = 画面比例（settile=1）");
+  // 电影（桩 type=Movie）没有「连播」tile（官方 `C0722aR.Q()`：只有 Episode/Video 显示）。
+  Check(playerProbe->DebugState().find("type=Movie") != std::string::npos &&
+            playerProbe->DebugState().find("autonext=0") != std::string::npos,
+        "设置页：电影不显示「连播」tile（官方 Q() 的 Episode/Video 判定）");
+  // 右 → 进右栏列表（官方 G9：右 = `p0.requestFocus()`）；首行「默认」即当前选中项。
+  TapKey(host, input, Key::DPadRight);
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  aspect list focus=%s\n", host.Focus().FocusedId().c_str());
+  Check(host.Focus().FocusedId() == "player-aspect-0", "画面比例：RIGHT 进列表，落在首行");
+  // 下到「4:3」（官方取值 5）→ A：写 LocalState + 通知桥，不重启播放器。
+  TapKey(host, input, Key::DPadDown);
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(host.Focus().FocusedId() == "player-aspect-1", "画面比例：DOWN 到 4:3 行");
+  {
+    const auto opensBefore =
+        std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    const auto opensAfter =
+        std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+    Check(playerProbe->DebugState().find("aspect=5") != std::string::npos,
+          "画面比例：A 选中 4:3（aspect=5，官方取值表 5=4:3）");
+    Check(bridge.LastAspectRatio() == 5, "画面比例：桥收到 SetAspectRatio(5)");
+    Check(opensAfter == opensBefore, "画面比例：切换不重启播放器（官方不重开）");
+    std::string storedAspect;
+    services.Storage().GetString("player_aspect_test-movie", storedAspect);
+    Check(storedAspect == "5", "画面比例：按视频 guid 落盘 player_aspect_test-movie=5");
+  }
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"30-player-settings.png");
+  // 左 → 回左列 tile；下 → 播放信息；A 打开「播放信息」浮层（原有功能不能被挤掉）。
+  TapKey(host, input, Key::DPadLeft);
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::DPadDown);
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  settings tile back=%s\n", host.Focus().FocusedId().c_str());
+  Check(host.Focus().FocusedId() == "player-set-2", "设置抽屉：DOWN 到播放信息");
+  TapKey(host, input, Key::Enter);
+  std::printf("  player info panel: %s\n",
+              playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  PushKey(input, Key::B);
+  Step(host, input);
+  host.Nav().FinishTransition();
+  RenderOnly(host, drawContext, context.Get(), target);
+  Check(playerProbe && playerProbe->DebugState().find("drawer=1") != std::string::npos,
+        "B 只关播放信息浮层，抽屉不收起");
+  Check(host.Focus().FocusedId() == "player-set-2", "关浮层后焦点回播放信息项");
+  // 内容 → UP：先按几何回到上面的「画面比例」tile（官方 FocusFinder 同行为 ——
+  // 两个 tile 都可聚焦时先落最近的那个），再 UP 才回 tab 条；tab 条 → UP 收抽屉、
+  // 焦点回 seekbar（`Ma0.n` case 0）。
+  TapKey(host, input, Key::DPadUp);
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(host.Focus().FocusedId() == "player-set-1",
+        "抽屉内容上按 UP：先回左侧「画面比例」tile");
+  TapKey(host, input, Key::DPadUp);
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  after content up: focus=%s drawer=%s\n", host.Focus().FocusedId().c_str(),
+              playerProbe->DebugState().find("drawer=1") != std::string::npos ? "1" : "0");
+  Check(host.Focus().FocusedId().rfind("player-tab-", 0) == 0,
+        "抽屉内容上按 UP：回到 tab 条");
+  Check(playerProbe->DebugState().find("drawer=1") != std::string::npos,
+        "回 tab 条时抽屉仍展开");
+  TapKey(host, input, Key::DPadUp);
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  after tab up: focus=%s %s\n", host.Focus().FocusedId().c_str(),
+              playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  Check(playerProbe && playerProbe->DebugState().find("drawer=0") != std::string::npos,
+        "tab 条上按 UP：抽屉收起");
+  Check(host.Focus().FocusedId() == "player-seekbar", "抽屉收起：焦点回 seekbar");
+
+  // 倍速：官方 7 档（`C1739m40`），选中即 `SetSpeed` 并把 tab 文案改成「1.5x」。
+  // 打开路径同设置页：seekbar DOWN → tab 条焦点换到「倍速」→ DOWN 进内容。
+  {
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-3");  // 非剧集：倍速在第 3 位
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("tab=4") != std::string::npos,
+          "倍速 tab：焦点跟随切页");
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  speed drawer: %s focus=%s\n", playerProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(playerProbe->DebugState().find("drawer=1") != std::string::npos,
+          "倍速抽屉展开");
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-speed-4");  // 1.5x
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    std::printf("  after speed: %s\n", playerProbe->DebugState().c_str());
+    Check(playerProbe->DebugState().find("speed=1.500000") != std::string::npos,
+          "倍速抽屉：选 1.5x");
+    Check(!bridge.Log().empty() && bridge.Log().back() == "speed", "倍速抽屉：桥 SetSpeed");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"38-player-drawer-speed.png");
+    // B：收起 HUD（抽屉随之收起，官方 `v(true)`）；再打开恢复 1.0，避免影响后续断言。
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("drawer=0") != std::string::npos, "倍速抽屉收起");
+    TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-speed-2");  // 1.0x
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    TapKey(host, input, Key::DPadUp);  // 内容 → tab 条
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);  // tab 条 → 收抽屉、焦点回 seekbar
+    Settle(host, input, drawContext, context.Get(), target);
+  }
+
+  // 字幕页（官方 `fragment_subtitle.xml`）：
+  //   · 左列两个入口互斥；右列列表「关闭」固定首位 + 真实轨（内置在前、外挂在后）；
+  //   · 选内置轨 → 桥 SelectSubtitle(index)；选关闭 → SetSubtitleVisible(false)；
+  //   · 调整页四项：大小循环、偏移 ±100ms、重置。
+  {
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-1");  // 非剧集：字幕在第 1 位
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  subtitle drawer: %s focus=%s\n", playerProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(playerProbe->DebugState().find("drawer=1") != std::string::npos, "字幕抽屉展开");
+    Check(host.Focus().FocusedId() == "player-sub-tab-select", "字幕页：焦点 = 选择字幕入口");
+    // 列表 = 关闭 + 两条轨（内置、外挂）
+    Check(playerProbe->DebugState().find("subtracks=2") != std::string::npos,
+          "字幕页：两条字幕轨");
+
+    // 选内置轨（下标 0 → 行 id player-subrow-0）→ 桥 SelectSubtitle
+    // 注意：起播时已按服务端记住的轨自动选中了内置轨（`ApplyServerSubtitleSelection`），
+    // 此时再点同一项会早退（`index == m_subtitleSelected`，官方同样不重复切）。
+    // 先切到外挂轨再切回内置，才能真正走到 `SelectSubtitle`。
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-subrow-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    Check(!bridge.Log().empty() && bridge.Log().back().rfind("subtitle:", 0) == 0,
+          "字幕页：选内置轨 → 桥 SelectSubtitle");
+
+    // 选关闭（下标 -1 → player-subrow--1）→ SetSubtitleVisible(false)
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-subrow--1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    Check(!bridge.Log().empty() && bridge.Log().back() == "subtitle-off",
+          "字幕页：选关闭 → SetSubtitleVisible(false)");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"42-player-drawer-subtitle.png");
+
+    // 外挂字幕：选外挂轨 → 下载 → 落盘 → LoadSubtitleFile(绝对路径)。
+    // 假服务的 FetchSubtitleFile 返回一段 SRT，StubStorage 的 LocalFolderPath 是固定目录。
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-subrow-1");  // 外挂轨（内置在前、外挂在后）
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(!g_subtitleFetches.empty(), "外挂字幕：已发 dl 请求");
+    Check(bridge.LastSubtitleFile() == "C:\\stub\\LocalState\\sub-sub-external.ass",
+          "外挂字幕：绝对路径交给 LoadSubtitleFile");
+    Check(playerProbe->DebugState().find("subsel=1") != std::string::npos,
+          "外挂字幕：选中态已更新");
+
+    // 调整页：必须先选中一条可调整的轨（选关闭后 `SubtitleAdjustable()` 为 false，
+    // 官方同样不给死开关）。所以顺序是：回「选择字幕」→ 选内置轨 → 进「调整字幕」。
+    host.Focus().SetFocusById("player-sub-tab-select");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    host.Focus().SetFocusById("player-sub-tab-adjust");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-sub-adjust-0", "字幕调整页：焦点 = 调整位置");
+    // 调整项现在弹独立对话框（官方四个 Dialog）。验证「大小」：进对话框 → 选 150% → 桥 SetSubtitleStyle
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-sub-adjust-1");  // 调整大小
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("subdlg=2") != std::string::npos,
+          "调整大小 → 打开大小对话框");
+    host.Focus().SetFocusById("player-subadjust-scale-3");  // 150%
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(!bridge.Log().empty() && bridge.Log().back() == "subtitle-style",
+          "调整大小：选 150% → 桥 SetSubtitleStyle");
+    Check(playerProbe->DebugState().find("subdlg=0") != std::string::npos,
+          "调整大小：选完自动关闭");
+    // 重置对话框：打开 → 取消（不改值）
+    host.Focus().SetFocusById("player-sub-adjust-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("subdlg=4") != std::string::npos, "重置 → 打开确认框");
+    Check(host.Focus().FocusedId() == "player-subadjust-confirm", "重置确认框：焦点 = 重置");
+    host.Focus().SetFocusById("player-subadjust-cancel");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("subdlg=0") != std::string::npos, "重置确认框：取消关闭");
+    // 回到「选择字幕」再测「添加字幕」
+    host.Focus().SetFocusById("player-sub-tab-select");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-sub-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  subtitle search: %s\n", playerProbe->DebugState().c_str());
+    Check(playerProbe->DebugState().find("subsearch=1") != std::string::npos,
+          "添加字幕 → 打开搜索对话框");
+    Check(!g_subtitleSearches.empty(), "搜索对话框：已发 search 请求");
+    // 切语言 → 再发一次（官方只有 zh-CN / en）
+    const size_t searchesBefore = g_subtitleSearches.size();
+    host.Focus().SetFocusById("player-subsearch-lang");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(g_subtitleSearches.size() > searchesBefore, "搜索对话框：切语言重新搜索");
+    // B 关闭对话框
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("subsearch=0") != std::string::npos,
+          "搜索对话框：B 关闭");
+    // B 收起，恢复状态
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+  }
+
+  // 音频页（官方 `fragment_audio.xml` + `C1488j8`）：
+  //   · 1150 宽居中列表，无关闭项；行文本 = 语言名（默认轨加「(默认)」）；
+  //   · 直连（原画）选轨 = 桥 SelectAudio（纯客户端，不打接口）；
+  //   · 转码会话选轨 = ResetAudioAsync + Close/Open 重开 + seek 回原位。
+  // 轨列表在进页时一次性取走（本用例进页前已把 `g_audioStreamsForTest` 打开）。
+  {
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-2");  // 非剧集：音频在第 2 位
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("tab=3") != std::string::npos,
+          "音频 tab：焦点跟随切页");
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  audio drawer: %s focus=%s\n", playerProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(playerProbe->DebugState().find("drawer=1") != std::string::npos, "音频抽屉展开");
+    Check(playerProbe->DebugState().find("audiotracks=2") != std::string::npos,
+          "音频页：两条音轨（默认 eng + 备用 chi）");
+    // 起播按回包 audio_guid（桩 = "audio-1"，不在轨列表里）→ 落到 is_default 的 eng（下标 0）。
+    Check(playerProbe->DebugState().find("audiosel=0") != std::string::npos,
+          "音频页：回包 guid 未命中时选 is_default 轨");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"43-player-drawer-audio.png");
+
+    // 选备用轨（下标 1 → index 3）→ 桥 SelectAudio(3)，不打 resetAudio（直连会话）。
+    bridge.ResetLog();
+    g_audioResets.clear();
+    host.Focus().SetFocusById("player-audirow-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    Check(!bridge.Log().empty() && bridge.Log().back() == "audio:3",
+          "音频页：选备用轨 → 桥 SelectAudio(3)");
+    Check(g_audioResets.empty(), "音频页：直连会话切轨不打 resetAudio");
+    Check(playerProbe->DebugState().find("audiosel=1") != std::string::npos,
+          "音频页：选中态已更新");
+    // 心跳带上新选的音频 guid（`direct_link_audio_index` 是 play/info 的字段，
+    // 客户端切轨不改它 —— 官方 `PlayerViewModel.v` 取的是 `PlayInfoModel` 的原值）。
+    // 切轨不发心跳，先推进时钟跨过 15 s 周期让下一次上报带上新值。
+    bridge.AdvanceTo(716000);
+    Step(host, input, 15.2);
+    Check(!g_reports.empty() && g_reports.back().audioGuid == "audio-chi" &&
+              g_reports.back().directLinkAudioIndex == 0,
+          "音频页：切轨后进度上报用新 audio_guid（direct_link_audio_index 不变）");
+
+    // 再选回默认轨：去重（`index == m_audioSelected` 直接返回）。
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-audirow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    Check(!bridge.Log().empty() && bridge.Log().back() == "audio:1",
+          "音频页：选回默认轨 → 桥 SelectAudio(1)");
+
+    // 内容 → UP 回 tab 条 → UP 收抽屉。
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("drawer=0") != std::string::npos,
+          "音频页：tab 条上 UP 收抽屉");
+  }
+
+  // 转码会话切音轨：ResetAudioAsync → Close/Open 重开 + 位置保持。
+  // 复用分辨率页的「切到 1080 转码档」把会话置成转码，再回音频页切轨。
+  {
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");  // 分辨率
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-res-row-1");  // 1080 转码档
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(!bridge.Log().empty() && bridge.Log().back() == "open",
+          "转码前置：切 1080 档已重开（转码会话成立）");
+    // 回音频页：tab 条上 LEFT 到音频（分辨率 → （字幕）→ 音频），或直接 SetFocusById。
+    host.Focus().SetFocusById("player-tab-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    bridge.ResetLog();
+    g_audioResets.clear();
+    host.Focus().SetFocusById("player-audirow-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(!g_audioResets.empty() && g_audioResets.back().index == 3,
+          "转码会话：切轨走 ResetAudioAsync（audioIndex=3）");
+    Check(!bridge.Log().empty() && bridge.Log().back() == "open",
+          "转码会话：切轨后同 URL 重开（官方 setVideoPath 同语义）");
+    // resetAudio 失败：回退选中态、不重开。
+    g_audioResetOk = false;
+    bridge.ResetLog();
+    g_audioResets.clear();
+    host.Focus().SetFocusById("player-audirow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    bool reopened = false;
+    for (auto const& entry : bridge.Log())
+      if (entry == "open") reopened = true;
+    Check(!g_audioResets.empty() && !reopened, "转码会话：resetAudio 失败不重开");
+    Check(playerProbe->DebugState().find("audiosel=1") != std::string::npos,
+          "转码会话：resetAudio 失败回退选中态");
+    g_audioResetOk = true;
+    g_audioStreamsForTest = false;
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+  }
+
+  // 分辨率页（官方 `fragment_resoluion.xml` + `AX.java`，t109）：
+  //   · 左列「常规 / 高级」两个 tile，切换由焦点驱动（A 无动作）；
+  //   · 常规页：每分辨率一行（原画行显示「原始画质」），A 切档 = play/play → 重开；
+  //   · 高级页：分组行 + 右侧码率列表。
+  {
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");  // 非剧集：分辨率在第 0 位
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("tab=1") != std::string::npos,
+          "分辨率 tab：焦点跟随切页");
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  quality drawer: %s focus=%s\n", playerProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(host.Focus().FocusedId() == "player-res-tile-0", "分辨率页：内容焦点 = 常规 tile");
+    Check(playerProbe->DebugState().find("queloaded=1") != std::string::npos &&
+              playerProbe->DebugState().find("que=4") != std::string::npos,
+          "分辨率页：play/quality 拉到 4 个档位");
+    Check(playerProbe->DebugState().find("quen=4") != std::string::npos,
+          "分辨率页：常规页 4 行（每分辨率一行）");
+    Check(g_qualityCalls == 1, "分辨率页：档位只拉一次（切档不重拉）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"40-player-drawer-resolution.png");
+
+    // 常规页第 2 行（1080，first非原画）：A → play/play → Close+Open 重开到 HLS 地址。
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-res-row-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-res-row-1", "分辨率页：1080 行可聚焦");
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  after quality: %s resets=%zu plays=%zu log=%s\n",
+                playerProbe->DebugState().c_str(), g_qualityResets.size(),
+                g_playStreams.size(),
+                bridge.Log().empty() ? "-" : bridge.Log().back().c_str());
+    // 第一次从直连切到转码档：此时还没有转码会话，必须先 play/play 建一条
+    // （服务端只认这条路径创建会话，且 video_guid 必填）；建好之后转码档之间才是原地
+    // resetQuality。见下面「再切一档」用例。
+    Check(!g_playStreams.empty() && g_playStreams.back().resolution == "1080" &&
+              g_playStreams.back().bitrate == 5998061,
+          "直连→转码：play/play 建会话（带 resolution/bitrate）");
+    Check(!g_playStreams.empty() && g_playStreams.back().startMs >= 682000,
+          "直连→转码：play/play 带当前位置（start_timestamp，官方 C1856nU 同款）");
+    Check(g_qualityResets.empty(), "直连→转码：首次不调 resetQuality（还没有会话）");
+    Check(bridge.LastUrl().find("preset.m3u8") != std::string::npos,
+          "直连→转码：重开到 HLS play_link");
+    Check(playerProbe->DebugState().find("queact=1") != std::string::npos,
+          "切清晰度：当前档位 → 1080");
+    Check(bridge.LastStart() >= 682000, "切清晰度：重开时保留位置");
+
+    // 转码档之间：原地 resetQuality，零 play/play（t110 的核心）。
+    // 之前每次都 play/play 新建会话，服务端冷启动 → 实机切档后黑屏。
+    {
+      const std::string urlBefore = bridge.LastUrl();
+      const size_t playsBefore = g_playStreams.size();
+      host.Focus().SetFocusById("player-res-row-2");  // 720P
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      std::printf("  in-place switch: resets=%zu plays=%zu url=%s\n",
+                  g_qualityResets.size(), g_playStreams.size(), bridge.LastUrl().c_str());
+      Check(!g_qualityResets.empty() && g_qualityResets.back().resolution == "720",
+            "转码档间：resetQuality 切到 720");
+      Check(g_playStreams.size() == playsBefore,
+            "转码档间：零 play/play（不新建转码会话）");
+      Check(bridge.LastUrl() == urlBefore,
+            "转码档间：重读同一个 preset.m3u8（hash 不变）");
+      Check(!g_qualityResets.empty() &&
+                g_qualityResets.back().playLink.find("/v/media/") != std::string::npos,
+            "转码档间：resetQuality 带 play_link");
+      Check(playerProbe->DebugState().find("queact=2") != std::string::npos,
+            "转码档间：当前档位 → 720");
+    }
+
+    // 高级页：焦点落到高级 tile → 右栏换成分组+码率两列；点分组行换右侧列表。
+    host.Focus().SetFocusById("player-res-tile-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 3; ++i) Step(host, input, 0.016);
+    Check(playerProbe->DebugState().find("queadv=1") != std::string::npos,
+          "分辨率页：高级 tile 焦点 → 高级模式");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"41-player-drawer-resolution-advanced.png");
+    host.Focus().SetFocusById("player-res-group-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 3; ++i) Step(host, input, 0.016);
+    Check(playerProbe->DebugState().find("quegrp=2") != std::string::npos,
+          "高级页：焦点到 720 分组 → 右侧换该组码率");
+
+    // 切回原画：不发 play/play（直接回 media/range），恢复到直连地址。
+    bridge.ResetLog();
+    const size_t playsBefore = g_playStreams.size();
+    host.Focus().SetFocusById("player-res-tile-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 3; ++i) Step(host, input, 0.016);
+    Check(playerProbe->DebugState().find("queadv=0") != std::string::npos,
+          "分辨率页：常规 tile 焦点 → 常规模式");
+    host.Focus().SetFocusById("player-res-row-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(g_playStreams.size() == playsBefore + 1 &&
+              g_playStreams.back().resolution.empty(),
+          "切回原画：play/play 请求 resolution 为空（走 media/range）");
+    Check(bridge.LastUrl().find("/v/api/v1/media/range/") != std::string::npos,
+          "切回原画：重开到直连地址");
+    Check(playerProbe->DebugState().find("queact=0") != std::string::npos,
+          "切回原画：当前档位 → 原画");
+
+    // resetQuality 失败：播放器不动、档位不变。先用一次 play/play 回到转码档，
+    // 让 m_record.playLink 重新是 /v/media/...（原地切档的前提）。
+    {
+      host.Focus().SetFocusById("player-res-row-1");  // 1080
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      const std::string beforeUrl = bridge.LastUrl();
+      const int activeBefore = [&] {
+        const auto s = playerProbe->DebugState();
+        const auto p = s.find("queact=");
+        return p == std::string::npos ? -1 : std::atoi(s.c_str() + p + 7);
+      }();
+      g_failQualityReset = true;
+      host.Focus().SetFocusById("player-res-row-2");  // 720（转码档 → 转码档）
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(bridge.LastUrl() == beforeUrl, "resetQuality 失败：播放地址不变（不切档）");
+      const std::string after = playerProbe->DebugState();
+      Check(after.find("queact=" + std::to_string(activeBefore)) != std::string::npos,
+            "resetQuality 失败：当前档位不变");
+      // 关抽屉，避免影响后续用例。
+      TapKey(host, input, Key::DPadUp);
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadUp);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+  }
+
+  // seek 的上报口径由 PlaybackSessionReporter 自己的 `seekJustHappened` 分支保证；
+  // PlayerScreen 里 `SeekBy` 目前没有对外焦点入口（方向键快进是后续任务接线），
+  // 所以这里不再经 UI 触发 seek，只验 pause/resume/close 三种桥调用。
+  // ---- 左右键快进/快退（官方 `TrimPlayerView.x()`：按住累计、松键提交一次）----
+  // HUD 可见、焦点不在 seekbar 时，左右键归焦点系统 —— 不该产生 seek。
+  {
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Check(bridge.Log().empty() || bridge.Log().back() != "seek",
+          "左右键（焦点在 tab 上）不产生 seek");
+  }
+  // seekbar 聚焦、HUD 可见时按右键：进入累计（官方第二个入口），松键提交一次。
+  {
+    bridge.ResetLog();
+    input.Flush();
+    if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-seekbar", "seekbar 可聚焦");
+    PushKey(input, Key::DPadRight, false);  // 只按下
+    Step(host, input);
+    Check(playerProbe->DebugState().find("seeking=1") != std::string::npos,
+          "按住右键：进入累计（seeking=1）");
+    Check(playerProbe->DebugState().find("hud=1") != std::string::npos,
+          "seekbar 上按住右键：HUD 保持可见（官方 seek 不改显隐）");
+    // 按住 4.5 s（模拟补发 Repeat）：档位升到 60 s，且期间桥一次 seek 都没有。
+    const int seekCountDuringHold = [&] {
+      int n = 0;
+      for (auto const& call : bridge.Log())
+        if (call == "seek") ++n;
+      return n;
+    }();
+    Check(seekCountDuringHold == 0, "按住期间不 seek（只累计）");
+    for (int i = 0; i < 45; ++i)
+    {
+      InputEvent repeat;
+      repeat.kind = InputKind::Repeat;
+      repeat.key = Key::DPadRight;
+      input.Push(repeat);
+      Step(host, input, 0.1);
+    }
+    std::printf("  holding right: %s\n", playerProbe->DebugState().c_str());
+    Check(playerProbe->DebugState().find("seeking=1") != std::string::npos,
+          "按住 4.5 s：仍在累计");
+    Check(seekCountDuringHold == 0 && bridge.Log().empty(), "按住 4.5 s：桥仍零 seek");
+    {
+      InputEvent up;
+      up.kind = InputKind::KeyUp;
+      up.key = Key::DPadRight;
+      input.Push(up);
+    }
+    Step(host, input);
+    int seeks = 0;
+    for (auto const& call : bridge.Log())
+      if (call == "seek") ++seeks;
+    std::printf("  after release: seeks=%d %s\n", seeks, playerProbe->DebugState().c_str());
+    Check(seeks == 1, "松键后恰好提交一次 seek（按住只累计）");
+    Check(playerProbe->DebugState().find("seeking=0") != std::string::npos,
+          "松键后退出累计态");
+    RenderOnly(host, drawContext, context.Get(), target);
+  }
+
+  bridge.ResetLog();
+  host.Focus().SetFocusById("player-surface");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  host.Focus().SetFocusById("player-surface");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  Step(host, input);
+  // 官方 B 键三层（`TrimPlayerView.dispatchKeyEvent` + `PlayerActivity.onKeyDown`）：
+  //   HUD 可见 → 只收起 HUD；HUD 已收起 → 提示「再按一次退出播放器」；
+  //   2 秒内再按 → 关流退出（strings.xml `press_again_to_exit_player`）。
+  Step(host, input, 3.0);  // 把时钟推过「等待确认」窗口
+  // 先确保 HUD 可见（上面的空闲推进可能已把它收起），否则第一次 B 就落到「提示」层。
+  if (playerProbe && playerProbe->DebugState().find("hud=0") != std::string::npos)
+    TapKey(host, input, Key::Menu);
+  PushKey(input, Key::B);
+  Step(host, input);
+  std::printf("  after hud-layer back: screen=%s %s\n", host.CurrentScreenName(),
+              playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+        "HUD 可见时第一次 B 只收起 HUD");
+  Check(playerProbe && playerProbe->DebugState().find("hud=0") != std::string::npos,
+        "第一次 B：hud=0");
+  PushKey(input, Key::B);
+  Step(host, input);
+  std::printf("  after first back: screen=%s %s\n", host.CurrentScreenName(),
+              playerProbe ? playerProbe->DebugState().c_str() : "(null)");
+  Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+        "HUD 收起后第一次 B 只提示、不关流（官方「再按一次」语义）");
+  RenderPng(host, drawContext, device.Get(), context.Get(), target, L"31-player-exit-hint.png");
+  PushKey(input, Key::B);
+  Step(host, input);
+  std::printf("  bridge log:");
+  for (auto const& call : bridge.Log()) std::printf(" %s", call.c_str());
+  std::printf("\n");
+  const auto& calls = bridge.Log();
+  Check(calls.size() >= 3 && calls[0] == "pause" && calls[1] == "resume" && calls[2] == "close",
+        "桥调用序列 pause→resume→close");
+  // 退出补发：离开播放页的最后一发进度（官方 onDestroy 的 v(false)）。
+  // 注意上面的「再按一次」流程已经触发了 close，这里是 OnLeave 里的补发。
+  Check(!g_reports.empty() && g_reports.back().ts > 0,
+        "进度上报：退出补发一次最终进度");
+  Check(g_watchedCalls.empty(), "退出不写已看（只有播完才写）");
+  Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "B：player → 详情");
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(host.Focus().FocusedId() == "detail-play", "返回详情焦点记忆 = detail-play");
+  std::printf("  renderVideo noop=%d（起播前）\n", noopBefore);
+  Check(noopBefore >= 1, "未起播时 RenderVideo 是 no-op");
+
+  // 播完 → item/watched 恰好一次、record 不再发（用假桥 FinishPlayback 触发）。
+  {
+    ResetVodCalls();
+    bridge.SetDurationMs(60000);
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0, "播完用例：再次进入播放页");
+    const size_t reportsBeforeEnd = g_reports.size();
+    bridge.FinishPlayback();  // 位置=60 s，OnPosition + OnEnded
+    Step(host, input);        // 下一帧消费「播完」
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls.back().first == "test-movie" &&
+              g_watchedCalls.back().second,
+          "播完：item/watched 标记已看一次");
+    Step(host, input);
+    Check(g_watchedCalls.size() == 1, "播完：已看不重复标记");
+    Check(g_reports.size() == reportsBeforeEnd, "播完：不再发进度（避免覆盖已看）");
+    // 播完页（官方 `PlayerEndView`）：整页覆盖 + 「播放结束 / 重新播放 / 退出播放」。
+    // 本片不是剧集（没有同季数据），所以没有「下个视频」。
+    // 这里是重新进入的播放页，屏实例是新的；`playerProbe` 还指着上一个实例。
+    auto* endProbe = Probe(host);
+    Check(endProbe && endProbe->DebugState().find("end=1") != std::string::npos,
+          "播完：显示结束页");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"35-player-end.png");
+    Check(host.Focus().FocusedId() == "player-end-exit",
+          "结束页默认焦点：没有下一集时落在「退出播放」");
+    // 退出不补发（FinalTick 返回 0）：结束页按 B 直接退页（结束页是静止态，不做两次确认）。
+    PushKey(input, Key::B);
+    Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "播完：结束页 B 返回详情");
+    Check(g_reports.size() == reportsBeforeEnd, "播完退出：不补发进度");
+    bridge.SetDurationMs(3600000);
+  }
+
+  PushKey(input, Key::B);
+  Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "B：详情 → 首页");
+  Settle(host, input, drawContext, context.Get(), target);
+  std::printf("  home focus after pop=%s\\n", host.Focus().FocusedId().c_str());
+  Check(host.Focus().FocusedId() == "home-p-test-movie", "返回首页焦点记忆 = home-p-test-movie");
+  // ---------------- t80：其余屏走查（PNG + 焦点可达性 + 目录/搜索/设置/账号行为） ----------------
+  auto EnterScreen = [&](std::string_view id, ScreenParams params) {
+    host.NavigateTo(id, std::move(params));
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+  };
+  auto LeaveScreen = [&]() {
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+  };
+
+  // ---- B 档：错误页 / 重试；剧集结束页的「下个视频」与 3 s 自动连播 ----
+  {
+    // 错误页：让 play/info 返回业务错误 → 整页错误态 + 「重试 / 退出」。
+    g_failPlayUrl = true;
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    auto* errProbe = Probe(host);
+    std::printf("  player error: %s\n", errProbe ? errProbe->DebugState().c_str() : "(null)");
+    Check(errProbe && errProbe->DebugState().find("err=1") != std::string::npos,
+          "错误页：取址失败进入错误态");
+    Check(host.Focus().FocusedId() == "player-error-retry", "错误页默认焦点 = 重试");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"36-player-error.png");
+    // 错误页上 B 直接退页（官方「退出」按钮同一动作；静止态不做两次确认）。
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0,
+          "错误页 B 返回（不要求两次确认）");
+  }
+
+  {
+    // 重试：再进一次错误页 → 按「重试」→ 重新 play/info 成功、桥重新 open。
+    g_failPlayUrl = true;
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    auto* retryProbe = Probe(host);
+    bridge.ResetLog();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  after retry: %s\n", retryProbe ? retryProbe->DebugState().c_str() : "(null)");
+    Check(retryProbe && retryProbe->DebugState().find("err=0") != std::string::npos,
+          "错误页重试：重新取址并起播");
+    // 起播后还会按回包的 `subtitle_guid` 选轨（桩回 `_no_display_` → 关字幕），
+    // 所以「桥重新 open」只要求日志里出现 open，不再锁死最后一条。
+    bool reopened = false;
+    for (auto const& call : bridge.Log()) reopened = reopened || call == "open";
+    Check(reopened, "错误页重试：桥重新 open");
+    // 退出：正常播放页的 B 仍是三层（收 HUD → 提示 → 退出）。
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "重试后 B 三次返回");
+  }
+
+  {
+    // 剧集结束页：选集/下一集的判据只认 play/info 的 parent_guid（官方 `C0839bi.s()`），
+    // 入口参数不参与。假数据里 test-season-1 有 5 集；这里播 ep2，下一集应是 ep3。
+    bridge.SetDurationMs(60000);
+    ScreenParams params;
+    params.guid = "test-season-1-ep2";
+    params.title = "测试剧 · 测试剧集 2";
+    params.index = 1;
+    params.extra.push_back({"series", "测试剧"});
+    EnterScreen("player", std::move(params));
+    auto* epProbe = Probe(host);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  episode player: %s\n", epProbe ? epProbe->DebugState().c_str() : "(null)");
+    Check(epProbe && epProbe->DebugState().find("siblings=5") != std::string::npos,
+          "剧集播放：取到同季 5 集（下个视频用）");
+    // 选集 tab（官方 `TT.java:38-41`：剧集时第 0 位插「选集」）：6 个 tab，tab=0 是选集，
+    // 打开抽屉即 15 列网格；当前集 ep2 在焦点默认落点。路径同其它页：
+    // seekbar DOWN → tab 条 → DOWN 进内容。
+    if (epProbe->DebugState().find("hud=0") != std::string::npos) TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  episode drawer: %s focus=%s\n", epProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(epProbe->DebugState().find("drawer=1") != std::string::npos &&
+              epProbe->DebugState().find("tab=0") != std::string::npos,
+          "剧集：tab 第 0 位是选集抽屉");
+    Check(epProbe->DebugState().find("type=Episode") != std::string::npos &&
+              epProbe->DebugState().find("autonext=1") != std::string::npos,
+          "剧集：设置页保留「连播」tile（官方 Q() 的 Episode 分支）");
+    // 官方 `C0722aR.Q()` 的 Episode 分支：默认 tile = 连播（0），右栏是开启/关闭两行。
+    // 抽屉打开在「选集」页，先切到设置页再 DOWN 进内容。
+    host.Focus().SetFocusById("player-tab-5");  // 剧集：6 个 tab，设置在第 5 位
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  episode settings: %s focus=%s\n", epProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(host.Focus().FocusedId() == "player-set-0", "剧集设置：默认 tile = 连播（官方 Q() 的 r0）");
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-auto-open", "连播右栏：RIGHT 落在「开启」行");
+    // 关掉自动连播 → 落盘 0，结束页不再倒计时（官方 `KT.d()` 门控 postAtTime）。
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(epProbe->DebugState().find("autonextoff=1") != std::string::npos,
+          "连播开关：A 选「关闭」后 autonextoff=1");
+    {
+      std::string stored;
+      services.Storage().GetString("player_autonext_test-season-1-ep2", stored);
+      Check(stored == "0", "连播开关：按视频 guid 落盘 player_autonext_test-season-1-ep2=0");
+    }
+    // 回到连播「开启」，避免影响后续结束页倒计时用例。
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    // 重新打开抽屉/选集路径（B 已收 HUD）继续原用例。
+    TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-ep-1", "选集抽屉：默认焦点 = 当前集 ep2（index 1）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"39-player-drawer-episode.png");
+    // B 收 HUD（抽屉随之收）；再打开选集切集：点 ep4（index 3）→ 原地切到 ep4。
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-ep-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* switched = Probe(host);
+    std::printf("  episode switch: screen=%s %s\n", host.CurrentScreenName(),
+                switched ? switched->DebugState().c_str() : "(null)");
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0 &&
+              switched && switched->DebugState().find("guid=test-season-1-ep4") != std::string::npos,
+          "选集切集：原地切到 ep4（不重建屏实例）");
+    // 原地切集不能换实例：切换前后必须是同一个 PlayerScreen 指针，否则就是又走了
+    // Replace（在 Frame 里销毁自己，实机 0.1.0.150 的 SEH 根因）。
+    Check(switched == epProbe, "选集切集：PlayerScreen 实例未重建");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    std::printf("  after episode switch exit: %s\n", host.CurrentScreenName());
+    bridge.SetDurationMs(3600000);
+    // 重新进入 ep2 结束页用例（上面切集已经离开了播放页）。
+    ScreenParams again;
+    again.guid = "test-season-1-ep2";
+    again.title = "测试剧 · 测试剧集 2";
+    again.index = 1;
+    again.extra.push_back({"series", "测试剧"});
+    EnterScreen("player", std::move(again));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    epProbe = Probe(host);
+    bridge.FinishPlayback();
+    Step(host, input);
+    Check(epProbe && epProbe->DebugState().find("end=1") != std::string::npos &&
+              epProbe->DebugState().find("next=1") != std::string::npos,
+          "剧集播完：结束页有「下个视频」");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"37-player-end-next.png");
+    // 默认焦点在渲染帧的 Layout 里落地（pending 机制），所以断言放在截图之后。
+    Check(host.Focus().FocusedId() == "player-end-next", "剧集结束页默认焦点 = 下个视频");
+    // 3 s 倒计时到点自动切下一集（官方 `postAtTime(..., 3000L)`）。
+    Step(host, input, 3.2);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* nextProbe = Probe(host);
+    std::printf("  auto next: screen=%s %s\n", host.CurrentScreenName(),
+                nextProbe ? nextProbe->DebugState().c_str() : "(null)");
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0, "自动连播仍在 player 屏");
+    Check(nextProbe && nextProbe->DebugState().find("guid=test-season-1-ep3") != std::string::npos,
+          "自动连播：切到下一集 ep3");
+    // 同上：自动连播也必须原地切，实例不变。
+    Check(nextProbe == epProbe, "自动连播：PlayerScreen 实例未重建");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "剧集播放 B 三次返回");
+    bridge.SetDurationMs(3600000);
+  }
+
+  {
+    // 「继续播放」直接起播：入口没有 season（PlayRecord 里也没有季 guid），选集 tab 与
+    // 同季列表只能由 play/info 的 parent_guid 补出（官方 `C0839bi.s()` → `TT.java:38-41`）。
+    ScreenParams params;
+    params.guid = "test-season-1-ep2";
+    params.title = "测试剧集 2";
+    EnterScreen("player", std::move(params));
+    auto* contProbe = Probe(host);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  continue player: %s\n",
+                contProbe ? contProbe->DebugState().c_str() : "(null)");
+    Check(contProbe && contProbe->DebugState().find("siblings=5") != std::string::npos,
+          "继续播放直起：parent_guid 补出同季 5 集");
+    Check(contProbe && contProbe->DebugState().find("tab=0") != std::string::npos,
+          "继续播放直起：默认抽屉页 = 选集（tab=0）");
+    // 选集网格的默认焦点要落在当前集（ep2 在列表第 1 项）：直起时没有入口 index，
+    // 由 guid 反查下标。
+    if (contProbe->DebugState().find("hud=0") != std::string::npos) TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-ep-1", "继续播放直起：选集默认焦点 = 当前集 ep2");
+    // 标题两行（官方 `PlayerMediaInfoView`）：大标题 = tv_title，上一行 = 第N集 · 集名。
+    // test-season-1 是单季（number_of_seasons=1）→ 不带「第 1 季」前缀。
+    std::printf("  continue title: %s\n", contProbe->DebugState().c_str());
+    Check(contProbe->DebugState().find("title=测试剧 ") != std::string::npos,
+          "标题：剧集大标题 = item.tv_title（剧名）");
+    Check(contProbe->DebugState().find("ep=第 2 集 · 测试剧集 2") != std::string::npos,
+          "标题：上一行 = 第N集 · 集名（单季不带季前缀）");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "继续播放直起 B 三次返回");
+  }
+
+  {
+    // 多季剧集（number_of_seasons=2）：上一行带「第 2 季 · 」前缀（官方 >1 才加）。
+    ScreenParams params;
+    params.guid = "test-season-2-ep1";
+    params.title = "占位标题";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* msProbe = Probe(host);
+    std::printf("  multi-season title: %s\n",
+                msProbe ? msProbe->DebugState().c_str() : "(null)");
+    Check(msProbe && msProbe->DebugState().find("title=测试剧 ") != std::string::npos,
+          "标题：多季剧集大标题仍是剧名");
+    Check(msProbe && msProbe->DebugState().find("ep=第 2 季 · 第 1 集 · 测试剧集 1") !=
+                        std::string::npos,
+          "标题：多季带季前缀（第 2 季 · 第 1 集 · 集名）");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "多季剧集 B 三次返回");
+  }
+
+  {
+    // 反向：入口带了 season、但 play/info 的 parent_guid 为空（电影/普通视频）→ 没有选集
+    // tab，默认抽屉页是分辨率。官方判据就只看回包（`C0839bi.s()`），入口参数不参与。
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    params.extra.push_back({"season", "test-season-1"});  // 故意给一个不该被采纳的值
+    EnterScreen("player", std::move(params));
+    auto* movieProbe = Probe(host);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  movie player: %s\n",
+                movieProbe ? movieProbe->DebugState().c_str() : "(null)");
+    Check(movieProbe && movieProbe->DebugState().find("siblings=0") != std::string::npos,
+          "入口 season 不被采纳：parent_guid 为空就不拉同季");
+    Check(movieProbe && movieProbe->DebugState().find("tab=1") != std::string::npos,
+          "入口 season 不被采纳：默认抽屉页仍是分辨率（tab=1）");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "电影播放 B 三次返回");
+  }
+
+  {
+    // 片头跳过（官方 `C0839bi.f()` / `y(true)`）：起点 = max(续播点 682 s, 片头 300 s)
+    // = 682 s，且「片头不是实际起点」→ 不弹「已自动跳过片头」，续播提示条照常出现。
+    g_playConfigStub = PlayConfigStub{300, 0, false};
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* skipProbe = Probe(host);
+    std::printf("  skip-opening(player): %s lastStart=%lld configured=%d\n",
+                skipProbe ? skipProbe->DebugState().c_str() : "(null)",
+                static_cast<long long>(bridge.LastStart()), g_playConfigStub.applied ? 1 : 0);
+    Check(g_playConfigStub.applied, "片头：play_config 送入 FakeVod");
+    Check(bridge.LastStart() == 682000, "片头 300 s < 续播 682 s：起点仍取续播点");
+    Check(skipProbe && skipProbe->DebugState().find("resume=1") != std::string::npos,
+          "片头不是实际起点：续播提示条照常出现");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    g_playConfigStub = PlayConfigStub{};
+  }
+
+  {
+    // 片头跳过成为实际起点：续播点 0 → 起点 300 s，只弹「已自动跳过片头」，不弹续播条。
+    g_playConfigStub = PlayConfigStub{300, 0, false};
+    g_zeroResume = true;
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* openProbe = Probe(host);
+    std::printf("  skip-opening(auto): %s lastStart=%lld toast=%d\n",
+                openProbe ? openProbe->DebugState().c_str() : "(null)",
+                static_cast<long long>(bridge.LastStart()), host.ToastVisible() ? 1 : 0);
+    Check(bridge.LastStart() == 300000, "片头生效：起点 = 片头 300 s");
+    Check(host.ToastVisible() && host.CurrentToast() == L"已自动跳过片头",
+          "片头生效：提示「已自动跳过片头」");
+    Check(openProbe && openProbe->DebugState().find("resume=0") != std::string::npos,
+          "片头生效：不弹续播提示条");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    g_zeroResume = false;
+    g_playConfigStub = PlayConfigStub{};
+  }
+
+  {
+    // 片尾跳过（官方 `TrimPlayerView.syncTime` + `Ha0` case 3）：剩 <= 90 s 时提示，
+    // 3.5 s 后进结束页（与自然播完同路：写 item/watched 一次）。时长 8700 s、片尾 90 s。
+    bridge.SetDurationMs(8700 * 1000);
+    g_playConfigStub = PlayConfigStub{0, 90, false};
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* endSkipProbe = Probe(host);
+    bridge.AdvanceTo(8700 * 1000 - 80 * 1000);  // 剩 80 s：进片尾区间
+    Step(host, input);
+    Step(host, input);
+    std::printf("  skip-ending: %s toast=%d\n",
+                endSkipProbe ? endSkipProbe->DebugState().c_str() : "(null)",
+                host.ToastVisible() ? 1 : 0);
+    Check(host.ToastVisible() && host.CurrentToast().find(L"即将自动跳过片尾") == 0,
+          "片尾：区间内提示「即将自动跳过片尾」");
+    // 3.5 s 倒计时到点进结束页。
+    for (int i = 0; i < 230; ++i) Step(host, input, 0.016);
+    std::printf("  skip-ending after: %s\n",
+                endSkipProbe ? endSkipProbe->DebugState().c_str() : "(null)");
+    Check(endSkipProbe && endSkipProbe->DebugState().find("end=1") != std::string::npos,
+          "片尾：3.5 s 后进入结束页");
+    Check(bridge.Log().size() > 0 && bridge.Log().back() == "close",
+          "片尾跳过：进结束页前已关流（官方 completionListener 的 stop/reset）");
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0, "片尾跳过仍停在 player 屏");
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "片尾结束页 B 退出");
+    bridge.SetDurationMs(3600000);
+    g_playConfigStub = PlayConfigStub{};
+  }
+
+  // 骨架屏（加载态）：把数据源挂起 → 屏停在 loading → 截「6 列 2 行骨块 + 扫光」。
+  // 官方是 `skeleton_vertical_poster` + ShimmerLayout（1000 ms / 24°）。
+  {
+    g_holdVod = true;
+    ScreenParams params;
+    params.guid = "lib-movie";
+    params.title = "电影库";
+    params.extra.push_back({"libraryKind", "Movie"});
+    EnterScreen("library", std::move(params));
+    auto* skel = Probe(host);
+    std::printf("  library loading: %s\n", skel ? skel->DebugState().c_str() : "(null)");
+    Check(skel && skel->DebugState().find("loading=1") != std::string::npos &&
+              skel->DebugState().find("cards=0") != std::string::npos,
+          "列表页加载态：骨架屏（loading=1 / cards=0）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"10a-library-loading.png");
+    g_holdVod = false;
+    LeaveScreen();
+  }
+
+  // 媒体库：网格 + 排序 + 分类筛选。
+  {
+    ScreenParams params;
+    params.guid = "lib-movie";
+    params.title = "电影库";
+    params.library = "电影库";
+    params.extra.push_back({"libraryKind", "Movie"});
+    EnterScreen("library", std::move(params));
+    Check(std::strcmp(host.CurrentScreenName(), "library") == 0, "首页库卡 → media library");
+    auto* probe = Probe(host);
+    std::printf("  library: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("cards=3") != std::string::npos,
+          "媒体库网格加载 3 张卡片");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"10-library.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "library");
+
+    host.Focus().SetFocusById("lib-sort");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(probe && probe->DebugState().find("panel=1") != std::string::npos,
+          "排序胶囊打开筛选/排序面板");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"11-library-sort.png");
+    host.Focus().SetFocusById("lib-panel-3");  // 按发行日期；不同字段保持当前降序
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  library after sort: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("asc=0") != std::string::npos,
+          "ItemListQuery.ascending=false 生效（降序）");
+
+    host.Focus().SetFocusById("lib-filter");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("lib-tag-0-1");  // 影视类型 → 电影
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  library after filter: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    bool typeMovie = false;
+    for (auto type : g_lastItemQuery.types)
+      if (type == MediaType::Movie) typeMovie = true;
+    Check(probe && probe->DebugState().find("tags=1") != std::string::npos && typeMovie,
+          "ItemListQuery.types=Movie 生效");
+    Step(host, input, 0.4);  // 展开动画
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"12-library-filtered.png");
+    PushKey(input, Key::B);  // 先收起内联筛选条，再离开页面
+    Settle(host, input, drawContext, context.Get(), target);
+    LeaveScreen();
+  }
+
+  // 目录页：parentGuid + 拼贴 + folder 角标；点目录继续进目录页，不进详情。
+  {
+    ScreenParams params;
+    params.guid = "test-folder";
+    params.title = "测试目录";
+    params.library = "其他视频";
+    params.extra.push_back({"folder", "1"});
+    params.extra.push_back({"parentTitle", "其他视频"});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  directory: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("folder=1") != std::string::npos &&
+              probe->DebugState().find("cards=2") != std::string::npos,
+          "目录页按 parentGuid 列出 2 项（含子目录）");
+    // 列表版式（官方 `item_list_movies`）：目录页支持版式切换，切到「列表」后行高 144、
+    // 聚焦行是白底 r20、缩略图 120 在左、标题与时长在右。
+    host.Focus().SetFocusById("lib-layout");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("lib-panel-0");  // 「列表」是第一行
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  directory list: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("view=2") != std::string::npos,
+          "目录页切到列表版式（view=2）");
+    host.Focus().SetFocusById("lib-card-test-folder2");
+    // 先跑几帧再截图。自检里动画只随渲染推进（Frame 不推进 Focus 的缩放动画），
+    // 所以这张快照可能拍到缩放中间态（内容相对布局矩形有轻微位移），几何以主机实测为准。
+    for (int i = 0; i < 4; ++i)
+    {
+      Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"13b-directory-list.png");
+
+    host.Focus().SetFocusById("lib-card-test-folder2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  nested directory: screen=%s state=%s\n", host.CurrentScreenName(),
+                probe ? probe->DebugState().c_str() : "(null)");
+    Check(std::strcmp(host.CurrentScreenName(), "library") == 0 &&
+              probe->DebugState().find("folder=1") != std::string::npos,
+          "点目录仍进目录页（不是详情，AGENTS 7c）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"13-directory.png");
+    LeaveScreen();
+    LeaveScreen();
+  }
+
+  // 空态 / 错误态。
+  {
+    ScreenParams params;
+    params.guid = "lib-empty";
+    params.title = "空库";
+    params.extra.push_back({"libraryKind", "Movie"});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  empty library: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("cards=0") != std::string::npos,
+          "媒体库空态可渲染");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"14-library-empty.png");
+    LeaveScreen();
+
+    g_failNextVod = true;
+    ScreenParams errorParams;
+    errorParams.guid = "lib-error";
+    errorParams.title = "错误库";
+    errorParams.extra.push_back({"libraryKind", "Movie"});
+    EnterScreen("library", std::move(errorParams));
+    probe = Probe(host);
+    std::printf("  error library: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("error=1") != std::string::npos,
+          "统一错误态（网络未通）可渲染");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"15-library-error.png");
+    LeaveScreen();
+  }
+
+  // 收藏页骨架（官方 `skeleton_favorite`）：tab 条属于 Activity 层，加载时仍在；内容区换成
+  // 上边距 260 的 6×2 骨块阵（真内容从 268 起，官方骨架就是差这 8）。
+  {
+    // 用「延迟队列」而不是 g_holdVod：请求要留着，才能模拟旧响应晚于新请求到达。
+    g_deferVod = true;
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", ""});
+    EnterScreen("library", std::move(params));
+    auto* skel = Probe(host);
+    std::printf("  favorites loading: %s\n", skel ? skel->DebugState().c_str() : "(null)");
+    Check(skel && skel->DebugState().find("loading=1") != std::string::npos &&
+              skel->DebugState().find("cards=0") != std::string::npos,
+          "收藏页加载态：skeleton_favorite + 保留 tab 条");
+    Check(host.Focus().FocusedId() == "lib-favtab-0", "收藏页加载态：tab 条保持可聚焦");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"10b-favorite-loading.png");
+
+    // 加载中切 tab：新请求必须真的发出去。放行顺序是「旧的先、新的后」，
+    // 旧响应按 epoch 作废但不能把 loading 留在 true（否则骨架永久卡死）。
+    TapKey(host, input, Key::DPadRight);
+    TapKey(host, input, Key::DPadRight);
+    TapKey(host, input, Key::A);
+    auto* switching = Probe(host);
+    std::printf("  favorites switching: %s\n", switching ? switching->DebugState().c_str() : "(null)");
+    Check(switching && switching->DebugState().find("favType=Movie") != std::string::npos &&
+              switching->DebugState().find("loading=1") != std::string::npos,
+          "收藏页加载中切 tab：已发起新请求");
+    g_deferVod = false;
+    FlushDeferredVod();
+    Settle(host, input, drawContext, context.Get(), target);
+    auto* switched = Probe(host);
+    std::printf("  favorites switched: %s\n", switched ? switched->DebugState().c_str() : "(null)");
+    Check(switched && switched->DebugState().find("cards=4") != std::string::npos &&
+              switched->DebugState().find("loading=0") != std::string::npos,
+          "收藏页加载中切 tab：旧响应作废、新请求落地");
+    LeaveScreen();
+  }
+
+  // 收藏：LibraryPage 的 favorite 模式（6 个分类 tab）。
+  {
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", ""});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  favorites: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("cards=4") != std::string::npos,
+          "收藏页加载 4 张收藏卡");
+
+    // 官方 `activity_favorite.xml` + `fragment_favorite_type.xml` 的收藏页几何：
+    // 悬浮 tab 条 60..136（条内 padding 8 → tab 68..128）、水平居中；网格内容顶 268。
+    // 直接读注册矩形，不用 SetFocusById：焦点落到 tab 上会触发「焦点即切页」，几何检查不该有副作用。
+    Rect favTabs[6] = {};
+    int favTabCount = 0;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id.rfind("lib-favtab-", 0) == 0)
+      {
+        const int idx = entry.id.back() - '0';
+        if (idx >= 0 && idx < 6)
+        {
+          favTabs[idx] = entry.rect;
+          ++favTabCount;
+        }
+      }
+    Check(favTabCount == 6, "收藏页 6 个 tab 已注册");
+    const Rect tab0 = favTabs[0];
+    const Rect tab5 = favTabs[5];
+    std::printf("  favorite tab0=(%.1f,%.1f %.1fx%.1f) tab5=(%.1f,%.1f %.1fx%.1f)\n", tab0.x,
+                tab0.y, tab0.w, tab0.h, tab5.x, tab5.y, tab5.w, tab5.h);
+    Check(std::abs(tab0.y - 68.0f) < 0.5f && std::abs(tab0.h - 60.0f) < 0.5f,
+          "收藏页 tab 条：条顶 60（高 76）、tab 68..128");
+    Check(std::abs((1920.0f - (tab5.x + tab5.w + 8.0f)) - (tab0.x - 8.0f)) < 0.5f,
+          "收藏页 tab 条水平居中");
+
+    host.Focus().SetFocusById("lib-card-fav-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    const Rect firstCard = host.Focus().FocusedRect();
+    std::printf("  favorite card0 y=%.1f\n", firstCard.y);
+    Check(std::abs(firstCard.y - 268.0f) < 0.5f, "收藏页网格内容顶 = 268");
+    std::vector<uint8_t> favPixels;
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"16-favorites.png", false,
+              &favPixels);
+
+    // 官方 tab 条三态（`C0286Kr.a`、`ViewTreeObserverOnGlobalFocusChangeListenerC1835n90:57/85`）：
+    // 焦点在内容区时只有“当前项”有 btn_selected 胶囊；其余项透明、常规字重、#A6FFFFFF。
+    // 判据取每项左侧内距里的空白点（胶囊内、字形外），比直接量文字稳。
+    const size_t favExpect = static_cast<size_t>(target.width) * target.height * 4;
+    Check(favPixels.size() == favExpect, "收藏页截图回读 1920×1080");
+    if (favTabCount == 6 && favPixels.size() == favExpect)
+    {
+      struct Rgb
+      {
+        int r, g, b;
+      };
+      auto pixel = [&](std::vector<uint8_t> const& buf, int x, int y) {
+        const size_t i = (static_cast<size_t>(y) * target.width + static_cast<size_t>(x)) * 4;
+        return Rgb{buf[i + 2], buf[i + 1], buf[i]};  // BGRA
+      };
+      // 条底色：条顶 padding（60..68）里、远离圆角的一点。
+      const Rgb barBg = pixel(favPixels, static_cast<int>(favTabs[0].x) + 40,
+                              static_cast<int>(favTabs[0].y) - 4);
+      auto isBarBg = [&](Rgb c) {
+        return std::abs(c.r - barBg.r) <= 6 && std::abs(c.g - barBg.g) <= 6 &&
+               std::abs(c.b - barBg.b) <= 6;
+      };
+      int pills = 0;
+      int pillIndex = -1;
+      for (int i = 0; i < 6; ++i)
+      {
+        const Rgb c = pixel(favPixels, static_cast<int>(favTabs[i].x) + 26,
+                            static_cast<int>(favTabs[i].y) + 10);
+        if (!isBarBg(c))
+        {
+          ++pills;
+          pillIndex = i;
+        }
+      }
+      std::printf("  favorite pills=%d pillIndex=%d barBg=(%d,%d,%d)\n", pills, pillIndex, barBg.r,
+                  barBg.g, barBg.b);
+      Check(pills == 1 && pillIndex == 0, "收藏页 tab 条：静止态只有当前项一个胶囊（btn_selected）");
+
+      // 当前项文字是 #A6FFFFFF（叠在胶囊上 ≈186），不是纯白；纯白会盖掉“胶囊=选中”的语义。
+      int textMax = 0;
+      for (int y = static_cast<int>(favTabs[0].y) + 14; y < static_cast<int>(favTabs[0].y) + 52; ++y)
+        for (int x = static_cast<int>(favTabs[0].x) + 40;
+             x < static_cast<int>(favTabs[0].x + favTabs[0].w) - 40; ++x)
+        {
+          const Rgb c = pixel(favPixels, x, y);
+          textMax = std::max(textMax, (c.r + c.g + c.b) / 3);
+        }
+      Check(textMax >= 170 && textMax <= 205, "收藏页 tab 条：当前项文字 #A6FFFFFF（不是纯白）");
+
+      // 焦点进条：聚焦项白胶囊；条内浏览时当前项不再保留常态胶囊（官方 adapter 会重置它）。
+      host.Focus().SetFocusById("lib-favtab-2");
+      Settle(host, input, drawContext, context.Get(), target);
+      // 焦点回调只记目标，切页在下一帧、响应再下一帧；多跑一帧让内容落地再截图。
+      Settle(host, input, drawContext, context.Get(), target);
+      auto* tabProbe = Probe(host);
+      std::printf("  favorites tab focus: %s\n", tabProbe ? tabProbe->DebugState().c_str() : "(null)");
+      Check(tabProbe && tabProbe->DebugState().find("favType=Movie") != std::string::npos &&
+                tabProbe->DebugState().find("cards=4") != std::string::npos,
+            "收藏页：焦点移到 tab 即切页（不需要按 A）");
+      std::vector<uint8_t> favFocusPixels;
+      RenderPng(host, drawContext, device.Get(), context.Get(), target,
+                L"16b-favorites-tab-focus.png", false, &favFocusPixels);
+      Check(favFocusPixels.size() == favExpect, "收藏页焦点态截图回读 1920×1080");
+      if (favFocusPixels.size() == favExpect)
+      {
+        const Rgb focused = pixel(favFocusPixels, static_cast<int>(favTabs[2].x) + 26,
+                                  static_cast<int>(favTabs[2].y) + 10);
+        const Rgb current = pixel(favFocusPixels, static_cast<int>(favTabs[0].x) + 26,
+                                  static_cast<int>(favTabs[0].y) + 10);
+        Check(focused.r > 240 && focused.g > 240 && focused.b > 240,
+              "收藏页 tab 条：聚焦项是白胶囊");
+        Check(isBarBg(current), "收藏页 tab 条：条内浏览时当前项不画常态胶囊");
+        int focusPills = 0;
+        for (int i = 0; i < 6; ++i)
+          if (!isBarBg(pixel(favFocusPixels, static_cast<int>(favTabs[i].x) + 26,
+                             static_cast<int>(favTabs[i].y) + 10)))
+            ++focusPills;
+        Check(focusPills == 1, "收藏页 tab 条：焦点态仍只有一个胶囊");
+      }
+    }
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "favorites");
+    LeaveScreen();
+  }
+
+  // 收藏筛选：选项按 tab 构造，选中后真的进 `tags`，且不改变列表 tab。
+  {
+    g_lastFavoriteTags.clear();
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", ""});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  favorite filter all: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("groups=3") != std::string::npos &&
+              probe->DebugState().find("groupSig=type:4;genres:3;watched:3;") != std::string::npos,
+          "收藏「全部」筛选：影视类型含电视直播（4 项）/类型/观看状态");
+
+    host.Focus().SetFocusById("lib-filter");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::A);
+    Step(host, input, 0.4);  // 等 300 ms 展开动画走完
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    std::printf("  favorite filter open: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(host.Focus().FocusedId() == "lib-tag-0-0", "收藏筛选：展开后焦点在第一项");
+    auto intField = [](std::string const& state, char const* key) {
+      const std::string marker = std::string(key) + "=";
+      const size_t at = state.find(marker);
+      if (at == std::string::npos) return -1;
+      return std::atoi(state.c_str() + at + marker.size());
+    };
+    const std::string state = probe ? probe->DebugState() : std::string();
+    const int filterTop = intField(state, "filterTop");
+    const int filterH = intField(state, "filterH");
+    const int gridTop = intField(state, "gridTop");
+    Check(filterH > 0 && gridTop >= filterTop + filterH + 24,
+          "收藏筛选：内联展开器真实下推网格（网格顶在面板底之后）");
+
+    TapKey(host, input, Key::DPadRight);
+    TapKey(host, input, Key::DPadRight);
+    TapKey(host, input, Key::A);
+    Settle(host, input, drawContext, context.Get(), target);
+    bool hasTypeTv = false;
+    for (auto const& tag : g_lastFavoriteTags)
+      if (tag.first == "type" && tag.second == "TV") hasTypeTv = true;
+    Check(hasTypeTv, "收藏筛选：选「电视节目」后请求 tags.type=TV");
+    probe = Probe(host);
+    std::printf("  favorite filter tv: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("cards=2") != std::string::npos &&
+              probe->DebugState().find("tags=1") != std::string::npos,
+          "收藏筛选：电视节目只剩 2 张卡");
+
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("lib-favtab-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    std::printf("  favorite filter tv tab: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("favType=TV") != std::string::npos &&
+              probe->DebugState().find("groupSig=genres:3;watched:3;") != std::string::npos,
+          "收藏电视节目筛选：没有影视类型组，按类型/观看状态构造");
+
+    host.Focus().SetFocusById("lib-favtab-4");
+    Settle(host, input, drawContext, context.Get(), target);
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    std::printf("  favorite filter episode: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("favType=Episode") != std::string::npos &&
+              probe->DebugState().find("groupSig=recognition_status:3;watched:3;") !=
+                  std::string::npos,
+          "收藏单集筛选：只有匹配状态/观看状态");
+
+    host.Focus().SetFocusById("lib-favtab-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    Check(probe && probe->DebugState().find("favType=LiveChannel") != std::string::npos &&
+              probe->DebugState().find("groupSig=genres:3;") != std::string::npos,
+          "收藏电视直播筛选：只有类型组");
+    LeaveScreen();
+  }
+
+  // 筛选最后一行 DOWN：官方先收起筛选条，再把焦点交给网格；不能让面板保持展开。
+  {
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", ""});
+    EnterScreen("library", std::move(params));
+    host.Focus().SetFocusById("lib-filter");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::A);
+    Step(host, input, 0.4);
+    host.Focus().SetFocusById("lib-tag-2-0");  // fake 最后一组：是否已观看
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Step(host, input, 0.4);  // 收起动画结束
+    Settle(host, input, drawContext, context.Get(), target);
+    auto* probe = Probe(host);
+    std::printf("  favorite filter exit: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("filter=0") != std::string::npos &&
+              probe->DebugState().find("gridTop=268") != std::string::npos &&
+              host.Focus().FocusedId() == "lib-card-fav-1",
+          "筛选最后一行 DOWN：收起面板并回网格第一张卡");
+    LeaveScreen();
+  }
+
+  // 收藏「人物」：Person 卡点击必须走人物页（官方 `AbstractC0860bz.T` 的 PERSON 分支），
+  // 不能当影视条目进详情（`/item/{personGuid}` 会回 -6，用户实测报错）。
+  {
+    g_favoritePerson = true;
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", "Person"});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  favorite person: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("cards=1") != std::string::npos &&
+              probe->DebugState().find("favType=Person") != std::string::npos,
+          "收藏人物 tab：只列 1 张人物卡");
+    host.Focus().SetFocusById("lib-card-person-test");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::A);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "person") == 0,
+          "收藏人物卡 → 人物页（不是详情，不再触发 -6）");
+    auto* person = Probe(host);
+    std::printf("  favorite person page: %s\n", person ? person->DebugState().c_str() : "(null)");
+    Check(person && person->DebugState().find("person=person-test") != std::string::npos,
+          "人物页按人物 guid 加载");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "library") == 0, "人物页 B 返回收藏页");
+    LeaveScreen();
+    g_favoritePerson = false;
+  }
+
+  // 收藏页排序行按类型裁剪（官方 `C0234Ir.T()`）：全部/Episode/LiveChannel = 2 行，
+  // Movie/TV = 4 行，Person = 1 行。这里顺带验证切 tab 后排序设置跟随类型重建。
+  {
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", ""});
+    EnterScreen("library", std::move(params));
+    auto panelRows = [&]() {
+      int rows = 0;
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id.rfind("lib-panel-", 0) == 0) ++rows;
+      return rows;
+    };
+    auto openSort = [&]() {
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+    };
+    openSort();
+    Check(panelRows() == 2, "收藏页「全部」排序 2 行（日期/标题）");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+
+    host.Focus().SetFocusById("lib-favtab-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    Settle(host, input, drawContext, context.Get(), target);
+    openSort();
+    Check(panelRows() == 4, "收藏页「电影」排序 4 行");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+
+    host.Focus().SetFocusById("lib-favtab-5");
+    Settle(host, input, drawContext, context.Get(), target);
+    Settle(host, input, drawContext, context.Get(), target);
+    openSort();
+    Check(panelRows() == 1, "收藏页「人物」排序 1 行（按添加日期）");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    LeaveScreen();
+  }
+
+  // 排序弹窗是模态作用域（Kodi `CGUIDialog`）：方向键不能穿到页面，B 关闭回打开者。
+  {
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", "TV"});
+    EnterScreen("library", std::move(params));
+    host.Focus().SetFocusById("lib-sort");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::A);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId().rfind("lib-panel-", 0) == 0, "排序弹窗：打开后焦点在弹窗内");
+
+    TapKey(host, input, Key::DPadLeft);
+    TapKey(host, input, Key::DPadDown);
+    TapKey(host, input, Key::DPadRight);
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId().rfind("lib-panel-", 0) == 0,
+          "排序弹窗：四方向都不逃逸到页面");
+
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "lib-sort", "排序弹窗 B 关闭：焦点回到排序胶囊");
+    LeaveScreen();
+  }
+
+  // 排序应用后的异步重载：弹窗关闭记住 lib-sort，加载帧的兜底不能把 tab 选中成「全部」。
+  {
+    g_deferVod = true;
+    ScreenParams params;
+    params.title = "收藏";
+    params.extra.push_back({"favorite", "1"});
+    params.extra.push_back({"favoriteType", "TV"});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    Check(probe && probe->DebugState().find("favType=TV") != std::string::npos,
+          "收藏页非「全部」tab 加载：兜底不切走 tab");
+
+    // 先放行首屏数据：骨架态没有排序胶囊，必须等列表落地后再打开弹窗。
+    g_deferVod = false;
+    FlushDeferredVod();
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("lib-sort");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::A);
+    Settle(host, input, drawContext, context.Get(), target);
+
+    // 只延迟「排序后的重载」，模拟真实慢网络。
+    g_deferVod = true;
+    host.Focus().SetFocusById("lib-panel-2");  // TV：按标题
+    TapKey(host, input, Key::A);
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    Check(probe && probe->DebugState().find("favType=TV") != std::string::npos &&
+              probe->DebugState().find("panel=0") != std::string::npos,
+          "排序应用：弹窗关闭后仍是电视节目");
+
+    g_deferVod = false;
+    FlushDeferredVod();
+    Settle(host, input, drawContext, context.Get(), target);
+    probe = Probe(host);
+    Check(probe && probe->DebugState().find("favType=TV") != std::string::npos &&
+              probe->DebugState().find(" sort=1 ") != std::string::npos,
+          "排序应用：电视节目仍保留，按标题生效");
+    Check(host.Focus().FocusedId() == "lib-sort", "排序应用：焦点回到排序胶囊");
+    LeaveScreen();
+  }
+
+  // 人物页（官方 `activity_person_detail.xml`）：头像 80/80、右列姓名/原名/简介/收藏按钮，
+  // 下面三段横排（作为演员 8 / 作为导演 2 / 作为编剧 0 → 整段连同标题都不显示）。
+  {
+    ScreenParams params;
+    params.guid = "person-test";
+    params.title = "测试人物";
+    EnterScreen("person", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  person: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("Actor=8") != std::string::npos &&
+              probe->DebugState().find("Director=2") != std::string::npos &&
+              probe->DebugState().find("Writer=0") != std::string::npos,
+          "人物页三段：作为演员 8 / 作为导演 2 / 作为编剧 0");
+
+    // 右列几何（设计坐标）：姓名 80..136、原名 140..174、简介 190..390、收藏按钮 y=418、x=456。
+    host.Focus().SetFocusById("person-favorite");
+    Settle(host, input, drawContext, context.Get(), target);
+    const Rect fav = host.Focus().FocusedRect();
+    std::printf("  person favorite=(%.1f,%.1f %.1fx%.1f)\n", fav.x, fav.y, fav.w, fav.h);
+    Check(std::abs(fav.x - 456.0f) < 0.5f && std::abs(fav.y - 418.0f) < 0.5f,
+          "人物页右列：收藏按钮 456/418（80 圆）");
+
+    // 首段：标题 590（头像底 554 + 36）、作品行 666（标题 44 + 32）；
+    // 整行底 1144.8 超出视口 → 官方最小滚动把整张卡滚进来（offset 64.8）。
+    host.Focus().SetFocusById("person-card-0-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    const Rect card0 = host.Focus().FocusedRect();
+    std::printf("  person card0=(%.1f,%.1f) scroll=%s\n", card0.x, card0.y,
+                probe ? probe->DebugState().c_str() : "");
+    Check(std::abs(card0.x - 80.0f) < 0.5f && std::abs(card0.y - 601.2f) < 1.0f,
+          "人物页首段：作品行 666、最小滚动 64.8、首卡从 80 起");
+
+    // 横向居中：焦点第 5 张 → offset = (80 + 4×300 + 130) − 960 = 450，节点 x = 830。
+    host.Focus().SetFocusById("person-card-0-4");
+    for (int i = 0; i < 40; ++i)
+    {
+      Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+    }
+    const Rect card4 = host.Focus().FocusedRect();
+    std::printf("  person card4 x=%.1f\n", card4.x);
+    Check(std::abs(card4.x - 830.0f) < 2.0f, "人物页作品行：焦点卡居中（offset 450）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"29-person.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "person");
+    LeaveScreen();
+  }
+
+  // 人物页骨架（官方 `skeleton_person_detail`）：挂起人物接口 → 停在 loading。
+  {
+    g_holdVod = true;
+    ScreenParams params;
+    params.guid = "person-test";
+    params.title = "测试人物";
+    EnterScreen("person", std::move(params));
+    auto* skel = Probe(host);
+    std::printf("  person loading: %s\n", skel ? skel->DebugState().c_str() : "(null)");
+    Check(skel && skel->DebugState().find("loaded=0") != std::string::npos,
+          "人物页加载态：skeleton_person_detail");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"29b-person-loading.png");
+    g_holdVod = false;
+    LeaveScreen();
+  }
+
+  // 全部剧集：季切换 + 集列表 + 已看 + 播放入口。
+  {
+    ScreenParams params;
+    params.guid = "test-show";
+    params.title = "测试剧集";
+    EnterScreen("episode-list", std::move(params));
+    auto* probe = Probe(host);
+    std::printf("  episodes: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("seasons=2") != std::string::npos &&
+              probe->DebugState().find("episodes=5") != std::string::npos,
+          "全部剧集：2 季、首季 5 集");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"17-episodes.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "episodes");
+    host.Focus().SetFocusById("ep-season-test-season-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  episodes season2: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("episodes=3") != std::string::npos,
+          "季切换后加载第 2 季 3 集");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"18-episodes-season2.png");
+    LeaveScreen();
+  }
+
+  // 搜索：官方 6×6 字母网格 + 输入框（系统键盘）→ 结果；清空；中文走 IME。
+  {
+    EnterScreen("search", ScreenParams{});
+    auto* probe = Probe(host);
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"19-search-empty.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "search");
+    host.Focus().SetFocusById("search-system-key");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    for (const wchar_t* p = L"test"; *p; ++p) PushChar(input, *p);
+    Step(host, input);
+    PushKey(input, Key::Enter);
+    Step(host, input);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    std::printf("  search: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("results=16") != std::string::npos,
+          "ASCII 关键词 test → 16 条结果");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"20-search-results.png");
+
+    // 结果网格滚动：官方 `SearchResultView` 是可滚动的 Leanback 网格（4 列），
+    // 焦点走到第 3 行以后必须把网格滚起来，否则屏幕外的结果永远走不到。
+    // 导航路径照官方：键盘里按 RIGHT 进结果网格（`setOnFocusDirectionListener`）。
+    host.Focus().SetFocusById("search-key-35");
+    Step(host, input);
+    for (int i = 0; i < 8 && host.Focus().FocusedId().rfind("search-card-", 0) != 0; ++i)
+    {
+      PushKey(input, Key::DPadRight);
+      Step(host, input);
+    }
+    Check(host.Focus().FocusedId().rfind("search-card-", 0) == 0,
+          "搜索结果：键盘 RIGHT 进入结果网格");
+    for (int i = 0; i < 6; ++i)
+    {
+      PushKey(input, Key::DPadDown);
+      Step(host, input);
+    }
+    // 滚动动画 ~353 ms（官方时长公式），16 ms/帧 → 30 帧足够落位。
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    std::printf("  search scrolled: focus=%s entries=%zu %s\n", host.Focus().FocusedId().c_str(),
+                host.Focus().Entries().size(),
+                probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("offset=0") == std::string::npos,
+          "结果网格可滚动（下移到第 4 行后 offset > 0）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"20b-search-scrolled.png");
+
+    // 删除：退格按钮删掉最后一个字符（test → tes），防抖后重新搜索（无结果）。
+    host.Focus().SetFocusById("search-back");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Step(host, input);
+    Step(host, input, 0.5);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    std::printf("  search after backspace: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("text=tes") != std::string::npos &&
+              probe->DebugState().find("results=0") != std::string::npos,
+          "删除一个字符后重新搜索（tes → 无结果）");
+
+    host.Focus().SetFocusById("search-clear");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(probe && probe->DebugState().find("results=0") != std::string::npos,
+          "清空按钮恢复空态");
+
+    host.Focus().SetFocusById("search-system-key");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    // 中文只能经 TSF 送来：主机上系统键盘接管后窗口字符被门丢弃（见 ITextInput.h）。
+    if (auto* ti = dynamic_cast<selfcheck::TestTextInput*>(&host.TextInput()))
+      ti->PushTsfText(L"测");
+    Step(host, input);
+    std::printf("  search cn: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("results=0") != std::string::npos,
+          "中文字符进入搜索（假服务无匹配）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"21-search-cn.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    LeaveScreen();
+  }
+
+  // 设置：播放偏好 + 外观三开关（写 LocalSettings 同名键）。
+  {
+    EnterScreen("settings", ScreenParams{});
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"22-settings-play.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "settings");
+    host.Focus().SetFocusById("set-tab-appearance");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"23-settings-appearance.png");
+    auto* probe = Probe(host);
+    host.Focus().SetFocusById("set-row-score");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  settings: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("score=0") != std::string::npos,
+          "外观开关写 pref_card_score=0");
+    std::string stored;
+    services.Storage().GetString("pref_card_score", stored);
+    Check(stored == "0", "LocalSettings 键 pref_card_score 落盘为 0");
+    LeaveScreen();
+    Step(host, input, 1.2);  // Home 每秒刷新一次卡片角标偏好
+    RenderOnly(host, drawContext, context.Get(), target);
+    auto* homeProbe = Probe(host);
+    std::printf("  home prefs: %s\n", homeProbe ? homeProbe->DebugState().c_str() : "(null)");
+    Check(homeProbe && homeProbe->DebugState().find("scorePref=0") != std::string::npos,
+          "设置关掉评分角标后首页生效");
+    EnterScreen("settings", ScreenParams{});
+    host.Focus().SetFocusById("set-tab-appearance");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("set-row-score");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);  // 恢复默认
+    Settle(host, input, drawContext, context.Get(), target);
+    LeaveScreen();
+  }
+
+  // 账号：服务器名/IP + 账号卡 + 移除确认（X 键；长按 OK 宿主不转发）。
+  {
+    EnterScreen("account", ScreenParams{});
+    for (int i = 0; i < 3; ++i) Step(host, input);  // GetUserInfo/GetServerConfig 回投
+    RenderOnly(host, drawContext, context.Get(), target);
+    auto* probe = Probe(host);
+    std::printf("  account: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("accounts=2") != std::string::npos,
+          "账号页列出 2 个账号");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"24-account.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "account");
+
+    // 卡片内动作按钮（官方 `tv_account_login`）：只在卡片聚焦时出现，DOWN 进入、UP/LEFT 回卡片。
+    host.Focus().SetFocusById("account-card-guest");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "account-card-guest", "账号卡可聚焦");
+    TapKey(host, input, Key::DPadDown);
+    const std::string accountAction = host.Focus().FocusedId();
+    Check(accountAction.rfind("account-action-", 0) == 0, "卡片聚焦后 DOWN 进入卡内动作按钮");
+    Check(host.Focus().IsFocused("account-card-guest"),
+          "按钮聚焦时父卡片仍算 focused（边框与 1.10 缩放不掉）");
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId() == "account-card-guest", "UP 从动作按钮回卡片");
+    TapKey(host, input, Key::DPadDown);
+    TapKey(host, input, Key::Enter);
+    // 对话框的焦点条目在 Layout 里注册，必须先渲染一帧再断言焦点。
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(probe && probe->DebugState().find("dialog=1") != std::string::npos,
+          "动作按钮 A → 打开确认框");
+    Check(host.Focus().FocusedId() == "account-dialog-primary", "确认框默认焦点在「确定」");
+    TapKey(host, input, Key::DPadLeft);
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId().rfind("account-dialog-", 0) == 0,
+          "账号确认框：方向键不逃逸到账号卡");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "account-card-guest", "账号确认框 B 关闭：焦点回账号卡");
+
+    host.Focus().SetFocusById("account-card-guest");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::X);
+    Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(probe && probe->DebugState().find("dialog=1") != std::string::npos,
+          "X 打开移除账号确认框");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"25-account-remove.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    LeaveScreen();
+  }
+
+  // 更多 / 关于：3 张卡一行（设置/版本更新/关于飞牛XBOX）。
+  {
+    EnterScreen("more", ScreenParams{});
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"26-more.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "more");
+
+    host.Focus().SetFocusById("more-about");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Nav().FinishTransition();
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"27-about.png");
+    Check(std::string(host.CurrentScreenName()) == "about", "关于飞牛XBOX 卡片进入关于屏");
+    LeaveScreen();
+    LeaveScreen();
+
+    EnterScreen("about", ScreenParams{});
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"33-about.png");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "about");
+    Check(host.Focus().FocusedId() == "about-back", "关于页只剩返回按钮可聚焦");
+    LeaveScreen();
+  }
+
+  PushKey(input, Key::B);
+  Step(host, input);
+  Check(host.ExitRequested(), "B 在根屏（home）请求退出");
+
+  std::printf("[screens-selfcheck] checks=%d failures=%d\n", g_checks, g_failures);
+  host.Shutdown();
+  return g_failures == 0 ? 0 : 1;
+}
