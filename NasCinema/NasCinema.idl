@@ -1,0 +1,13 @@
+// Produces NasCinema.winmd: the UWP manifest requires an exe-adjacent winmd
+// when Application has both Executable and EntryPoint.
+// This app is a plain CoreWindow wWinMain program; the interface is never used.
+// Windows.Foundation.idl is required so MIDL knows IInspectable.
+import "Windows.Foundation.idl";
+
+namespace NasCinema
+{
+    runtimeclass Dummy
+    {
+        static Int32 Ping();
+    }
+}

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+    xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+    xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+    IgnorableNamespaces="uap mp rescap">
+
+  <!-- 探针与主应用共用同一张自签名证书，Publisher 必须与主清单一致（见 Package.appxmanifest）。 -->
+  <Identity Name="NasCinemaMin" Publisher="CN=NasCinema" Version="0.1.0.0" />
+  <mp:PhoneIdentity PhoneProductId="9b4d2f83-2c9e-4a67-b3d8-4f5e6a7b8c92" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
+  <Properties>
+    <DisplayName>NasCinemaMin</DisplayName>
+    <PublisherDisplayName>NAS 影院</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+  <Applications>
+    <!-- EntryPoint 用系统内置的 CoreApplication 激活器：
+         纯 CoreWindow 路线（无 XAML 宿主），系统起 exe 的 wWinMain 后
+         由我们的 IFrameworkViewSource 接管，不需要自建 XAML Application -->
+    <Application Id="App" Executable="NasCinema.Min.exe" EntryPoint="Windows.UI.Core.CoreApplication">
+      <uap:VisualElements DisplayName="NasCinemaMin" Description="D3D11 UWP probe"
+                          BackgroundColor="#101114"
+                          Square150x150Logo="Assets\Square150x150Logo.png"
+                          Square44x44Logo="Assets\Square44x44Logo.png">
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+  </Capabilities>
+</Package>

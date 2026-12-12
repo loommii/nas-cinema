@@ -2,7 +2,7 @@
     <img src="images/logo.png" alt="logo" height="128" width="128"/>
 </p>
 <p align="center">
-  <b>飞牛XBOX</b> —— 一个专为Xbox设计的第三方 <a href="https://www.fnnas.com/">飞牛影视（fnOS）</a> 客户端
+  <b>NAS 影院</b> —— 专为 Xbox 设计的大屏影视应用，适配 <a href="https://www.fnnas.com/">飞牛影视（fnOS）</a> 媒体服务器
 </p>
 <p align="center">
 <b><a href="#特点">特点</a></b>
@@ -23,7 +23,7 @@
 
 # 特点
 
-**飞牛XBOX** 把飞牛影视的片库搬到电视上：一台手柄、一台电视、一个自己的 NAS 就够了。  
+**NAS 影院** 把飞牛影视的片库搬到电视上：一台手柄、一台电视、一个自己的 NAS 就够了。  
 界面按官方安卓版**逐屏一比一还原**，功能对齐安卓版，**不额外增加官方没有的功能**。
 
 <br>
@@ -34,22 +34,22 @@
 
 | 版本 | 面向 | 获取方式 | 说明 |
 |---|---|---|---|
-| **商店版**（免费/待提交微软审核） | 所有人 | Microsoft Store 搜「飞牛XBOX」 | 免开发者模式，自动更新 |
+| **商店版**（免费/待提交微软审核） | 所有人 | Microsoft Store 搜「NAS 影院」 | 免开发者模式，自动更新 |
 | **侧载版** | 开发者 / 想自己装 | 本仓库 Releases 下载 zip | 需要主机开启开发者模式 |
 
 > Xbox开发者模式是免费的开源BiliBili搜索相关教程
 
 ### 商店版（待提交微软审核）
 
-- Xbox：主机商店搜 **飞牛XBOX** → 安装 → 打开，填自己的飞牛服务器地址登录
+- Xbox：主机商店搜 **NAS 影院** → 安装 → 打开，填自己的飞牛服务器地址登录
 - 需要你自己的 fnOS 服务器 + 账号；应用不含任何影视内容
 
 ### 侧载版（零售机 + 开发者模式）
 
-从本仓库 **Releases** 下载最新的 `FnTvXbox-<版本>-x64.zip`，解压后：
+从本仓库 **Releases** 下载最新的 `NasCinema-<版本>-x64.zip`，解压后：
 
 ```
-FnTvXbox_<版本>_x64.msix    主程序（安装后应用名显示为「飞牛XBOX」）
+NasCinema_<版本>_x64.msix    主程序（安装后应用名显示为「NAS 影院」）
 Dependencies\x64\             框架依赖（VCLibs，首次安装需要）
 安装说明.md                    同样的步骤，离线版
 ```
@@ -141,14 +141,14 @@ Xbox Series 实机验证；One 系列与 4K60 未实机验证。
 
 # 免责声明
 
-- 本项目是**非官方**第三方客户端，与飞牛官方及其关联公司**无关**。
+- 本项目是**非官方**应用，与飞牛官方及其关联公司**无关**。
 - 应用本身不提供任何影视资源，片库、账号与内容全部来自你自己的 fnOS 服务端。
 - 请遵守你所在地区的法律法规与飞牛的服务条款；因使用本软件产生的一切后果由使用者自负。
 
 # Acknowledgement
 
 - [飞牛影视（fnOS）](https://www.fnnas.com/) —— 官方 APK 提供了接口语义与全部视觉基准
-- [Kodi](https://kodi.tv/) —— 播放层（`FnTvXbox/src/kodi/`）移植自 Kodi 21.1-Omega
+- [Kodi](https://kodi.tv/) —— 播放层（`NasCinema/src/kodi/`）移植自 Kodi 21.1-Omega
 - Microsoft —— UWP / MSBuild / Device Portal 文档；Xbox 系统虚拟键盘与 D2D 渲染平台事实
 
 # License
@@ -156,6 +156,6 @@ Xbox Series 实机验证；One 系列与 4K60 未实机验证。
 本项目以 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布，全文见 [LICENSE](LICENSE)。
 
 
-> 注意：`FnTvXbox/Assets/fn/` 下的界面素材来自飞牛官方客户端，不在本许可证的授权范围内；
-> `FnTvXbox/src/kodi/` 下按 Kodi 移植的文件遵循其原有 `GPL-2.0-or-later`（逐文件见 SPDX 头）；
+> 注意：`NasCinema/Assets/fn/` 下的界面素材版权归各自权利人所有，不在本许可证的授权范围内；
+> `NasCinema/src/kodi/` 下按 Kodi 移植的文件遵循其原有 `GPL-2.0-or-later`（逐文件见 SPDX 头）；
 > 第三方依赖（ffmpeg / libass / freetype / harfbuzz / fribidi）各自遵循其原有许可证。

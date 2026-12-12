@@ -1,0 +1,9 @@
+import "Windows.Foundation.idl";
+
+namespace NasCinemaMin
+{
+    runtimeclass Dummy
+    {
+        static Int32 Ping();
+    }
+}

@@ -18,6 +18,9 @@ BundleArtifacts/
 project.lock.json
 project.fragment.lock.json
 
+# MIDLRT 从 .idl 生成的 C 头，落在工程目录（不进包，每次构建重写）
+NasCinema/*_h.h
+
 # ============ 签名证书（私钥绝不入库）============
 *.pfx
 *.cer
@@ -47,12 +50,12 @@ Thumbs.db
 scripts/store-identity.json
 
 # ============ Authx 签名口令（官方内置常量，逆向所得，不入库）============
-# 仓库只保留 FnTvXbox/Assets/authx.example.json 模板；build-player.ps1 缺文件直接报错。
-FnTvXbox/Assets/authx.json
+# 仓库只保留 NasCinema/Assets/authx.example.json 模板；build-player.ps1 缺文件直接报错。
+NasCinema/Assets/authx.json
 
 # ============ 播放器自测产物（源码与脚本入库，PNG/exe/obj 不入库）============
-FnTvXbox/selfcheck/integrate/out/
-FnTvXbox/selfcheck/render/out/
+NasCinema/selfcheck/integrate/out/
+NasCinema/selfcheck/render/out/
 
 # ============ 多智能体协作的本地状态（任务板/邮箱，不入库）============
 .agent-teams/
