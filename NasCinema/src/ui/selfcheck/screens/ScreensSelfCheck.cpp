@@ -8,8 +8,10 @@
 #include <windows.h>
 #include <d2d1_1.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <d3d11.h>
+#include <thread>
 #include <wincodec.h>
 #include <wrl/client.h>
 
@@ -163,6 +165,8 @@ bool g_audioResetOk = true;
 bool g_audioStreamsForTest = false;
 // 打开时让 stream/list 带上两条字幕轨（内置 + 外挂），供字幕 tab 用例使用。
 bool g_subtitleStreamsForTest = false;
+// 只给一条外挂轨（删掉它后列表变空，用来验证空态下「添加字幕」行仍可聚焦）。
+bool g_subtitleExternalOnlyForTest = false;
 // 播放信息面板：转码统计请求的 playLink 列表 + 是否返回空回包（模拟服务端没给字段）。
 std::vector<std::string> g_transcodeCalls;
 bool g_transcodeStatsEmpty = false;
@@ -1323,13 +1327,16 @@ public:
     // 桩只造一组轨，不看 mediaGuid；过滤规则由服务层自测覆盖。
     if (g_subtitleStreamsForTest)
     {
-      StreamOption builtIn;
-      builtIn.label = "中文";
-      builtIn.detail = "subrip";
-      builtIn.title = "简体";
-      builtIn.guid = "sub-builtin";
-      builtIn.index = 2;  // 内嵌轨道号（切轨用）
-      streams.subtitleOptions.push_back(builtIn);
+      if (!g_subtitleExternalOnlyForTest)
+      {
+        StreamOption builtIn;
+        builtIn.label = "中文";
+        builtIn.detail = "subrip";
+        builtIn.title = "简体";
+        builtIn.guid = "sub-builtin";
+        builtIn.index = 2;  // 内嵌轨道号（切轨用）
+        streams.subtitleOptions.push_back(builtIn);
+      }
       StreamOption external;
       external.label = "英文";
       external.detail = "ass";  // 纯格式名，外挂标记走 isExternal
@@ -3346,6 +3353,142 @@ int main()
     // B 收起，恢复状态
     TapKey(host, input, Key::B);
     Settle(host, input, drawContext, context.Get(), target);
+  }
+
+  // 长按删除外挂字幕（官方 `AS.java` 长按 → `SubtitleDeleteDialog` → `subtitle/delete`）。
+  // 夹具：只留一条外挂轨（`g_subtitleExternalOnlyForTest`），删完列表就是空态 ——
+  // 同时验证「空态下『添加字幕』行仍在、仍可聚焦」（官方 `C0839bi.l()` 里它永远存在）。
+  // 长按判定走 `steady_clock`，用例里真的睡 900 ms，不然按住时长不够。
+  {
+    g_subtitleExternalOnlyForTest = true;
+    // 退到详情页再重进播放页，让轨列表按新夹具重拉（轨在 OnEnter 里取一次）。
+    // 退出语义是「HUD 可见先收 HUD；已收起则 2 秒内按两次」——按状态决定次数，
+    // 不靠固定次数硬试（多按一次会把详情页也弹掉）。
+    if (auto* pre = Probe(host))
+      if (pre->DebugState().find("hud=1") != std::string::npos)
+        TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    if (std::strcmp(host.CurrentScreenName(), "player") == 0)
+      TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    std::printf("  long-press setup screen=%s\n", host.CurrentScreenName());
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "长按删除：先退回详情页");
+    ResetVodCalls();
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "长按删除：重进播放页（只剩一条外挂轨）");
+    auto* delProbe = Probe(host);
+    playerProbe = delProbe;  // 旧实例已随出栈销毁，后续用例继续用新实例
+    Check(delProbe && delProbe->DebugState().find("subtracks=1") != std::string::npos,
+          "长按删除：夹具只有一条外挂轨");
+    // 抽屉 → 字幕页 → 外挂轨行（唯一一条轨 = 下标 0）。
+    // 重进播放页会出续播提示条并抢焦点（startMs>0）：先显式关掉它，否则
+    // SetFocusById("player-seekbar") 会被它每帧的 pending 焦点顶回去。
+    if (delProbe->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    if (delProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  lp seekbar focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                delProbe->DebugState().c_str());
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    std::printf("  lp drawer focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                delProbe->DebugState().c_str());
+    host.Focus().SetFocusById("player-tab-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  lp subrow focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                delProbe->DebugState().c_str());
+    // 短按：不开删除框（按住不足 800 ms）。
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(delProbe->DebugState().find("subdel=0") != std::string::npos,
+          "长按删除：短按只选中轨，不弹删除框");
+    // 长按 ≥800 ms：按住 KeyDown → 睡 900 ms → KeyUp。
+    // `PushKey(..., false)` 只发 KeyDown；睡眠在真实时钟上推进长按计时。
+    input.Flush();
+    PushKey(input, Key::Enter, false);
+    Step(host, input);
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    {
+      InputEvent up;
+      up.kind = InputKind::KeyUp;
+      up.key = Key::Enter;
+      input.Push(up);
+    }
+    Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  long-press delete: %s focus=%s\n", delProbe->DebugState().c_str(),
+                host.Focus().FocusedId().c_str());
+    Check(delProbe->DebugState().find("subdel=1") != std::string::npos,
+          "长按删除：按住 900 ms 弹出删除框");
+    Check(host.Focus().FocusedId() == "player-subdelete-confirm", "删除框：默认焦点在「删除」");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"46b-player-subtitle-delete.png");
+    // 取消：不发 delete 请求、框关闭。
+    host.Focus().SetFocusById("player-subdelete-cancel");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(delProbe->DebugState().find("subdel=0") != std::string::npos &&
+              g_subtitleDeletes.empty(),
+          "删除框：「取消」不发删除请求");
+    // 再来一次，这次确认删除。先显式把焦点放回轨行（取消后焦点恢复规则不该被用例假设）。
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    input.Flush();
+    PushKey(input, Key::Enter, false);
+    Step(host, input);
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    {
+      InputEvent up;
+      up.kind = InputKind::KeyUp;
+      up.key = Key::Enter;
+      input.Push(up);
+    }
+    Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-subdelete-confirm", "删除框：再次长按重新打开");
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(!g_subtitleDeletes.empty() && g_subtitleDeletes.back() == "sub-external|英文",
+          "删除框：确认 → subtitle/delete 带 guid + 语言名");
+    Check(delProbe->DebugState().find("subtracks=0") != std::string::npos,
+          "删除框：确认后本地列表移除该轨");
+    Check(delProbe->DebugState().find("subsel=-1") != std::string::npos,
+          "删除框：删的是当前选中轨 → 回到「关闭」");
+    // 空态：列表仍有「添加字幕」行且可聚焦（修复前整块被 empty 提示取代）。
+    host.Focus().SetFocusById("player-sub-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  after delete focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                delProbe->DebugState().c_str());
+    Check(host.Focus().FocusedId() == "player-sub-add",
+          "空态：删光字幕后「添加字幕」行仍可聚焦");
+    // 「关闭」行只在有轨时插入：空态下 player-subrow--1 不应存在。
+    Check(!host.Focus().SetFocusById("player-subrow--1"),
+          "空态：「关闭字幕」行不注册（官方 `Q()` 的 remove 分支）");
+    // SetFocusById 失败时会把 id 留在 pending 里，显式落回真实行清掉。
+    host.Focus().SetFocusById("player-sub-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"46c-player-subtitle-empty.png");
+    g_subtitleExternalOnlyForTest = false;
   }
 
   // 音频页（官方 `fragment_audio.xml` + `C1488j8`）：

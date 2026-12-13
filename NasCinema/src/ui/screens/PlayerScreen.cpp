@@ -2191,8 +2191,14 @@ public:
                      [this](Key key) {
                        if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
                          return false;
-                       const int index = m_subtitleSelected >= 0 ? m_subtitleSelected : -1;
-                       Host().Focus().SetFocusById(SubtitleItemId(index));
+                       // 没有真实轨时列表里只有「添加字幕」行，「关闭」行不注册（官方同语义）。
+                       if (m_subtitleTracks.empty())
+                         Host().Focus().SetFocusById("player-sub-add");
+                       else
+                       {
+                         const int index = m_subtitleSelected >= 0 ? m_subtitleSelected : -1;
+                         Host().Focus().SetFocusById(SubtitleItemId(index));
+                       }
                        return true;
                      });
     m_subtitleTileRects[1] =
@@ -2212,11 +2218,17 @@ public:
       // 选择字幕列表骨架（官方 `C0839bi.l()` + `Q()`）：
       //   [0] 添加字幕 → [1] 关闭 → 内置轨 → 「长按编辑外挂字幕」提示 → 外挂轨。
       // 提示行是 inert（不可聚焦，只画标签），只在有外挂轨时出现。
+      // 「关闭」行只在有真实轨时插入（官方 `Q()` 用 `k()` 判断：无真实轨就 remove）；
+      // 「添加字幕」行永远在，删光字幕后仍要能从列表里再加。
       const bool hasExternal = std::any_of(
           m_subtitleTracks.begin(), m_subtitleTracks.end(),
           [](SubtitleTrack const& t) { return t.isExternal; });
-      // 行序：0=添加、1=关闭、2..=轨；轨迹下标 = 行 - 2；提示行插在第一个外挂轨前。
-      const int rows = static_cast<int>(m_subtitleTracks.size()) + 2 + (hasExternal ? 1 : 0);
+      const bool hasTracks = !m_subtitleTracks.empty();
+      // 行序：0=添加、（有轨时）1=关闭、其后是轨；提示行插在第一个外挂轨前。
+      // 轨迹下标一律以行 id 末尾的数字为准（`SubtitleItemId`），不按行序推算 ——
+      // 无轨时行序与下标不再是固定偏移。
+      const int rows = static_cast<int>(m_subtitleTracks.size()) + (hasTracks ? 1 : 0) + 1 +
+                       (hasExternal ? 1 : 0);
       const float contentH =
           static_cast<float>(rows) * (kDrawerItemH + kDrawerItemGap) - kDrawerItemGap;
       m_drawerScroll.SetExtents(kDrawerH - kDrawerListPadY * 2.0f, contentH);
@@ -2230,8 +2242,11 @@ public:
       };
       AddDrawerItem("player-sub-add", listX, nextRow(), listW, kDrawerItemH,
                     [this]() { OnAddSubtitleClicked(); });
-      AddDrawerItem(SubtitleItemId(-1), listX, nextRow(), listW, kDrawerItemH,
-                    [this]() { SelectSubtitle(-1); });
+      if (hasTracks)
+      {
+        AddDrawerItem(SubtitleItemId(-1), listX, nextRow(), listW, kDrawerItemH,
+                      [this]() { SelectSubtitle(-1); });
+      }
       bool hintAdded = false;
       for (int i = 0; i < static_cast<int>(m_subtitleTracks.size()); ++i)
       {
@@ -2852,6 +2867,18 @@ public:
     Host().Focus().PopModal();
   }
 
+  // `subtitle/del` 的 `label`（官方 `SubtitleDeleteDialog`：`subtitle.getLanguageName()`，
+  // 是**已解析的显示名**，不是 ISO 码，也不带「 - 外挂」——那是行文本才拼的）。
+  // 轨道结构上的 `languageName` 播放页没填，按同一套规则解析；未知语言官方回
+  // 「未知字幕」，不发空串。
+  std::string SubtitleDeleteLabel(SubtitleTrack const& t) const
+  {
+    std::wstring lang = Wide(t.languageName);
+    if (lang.empty()) lang = LanguageName(t.language);
+    if (lang.empty()) lang = L"未知字幕";
+    return Narrow(lang);
+  }
+
   void ConfirmSubDelete()
   {
     if (m_subDeleteIndex < 0 || m_subDeleteIndex >= static_cast<int>(m_subtitleTracks.size()))
@@ -2867,7 +2894,7 @@ public:
     MessageQueue* queue = &Host().Messages();
     const std::string guid = m_guid;
     Host().Context().vod.DeleteSubtitleAsync(
-        track.guid, track.languageName,
+        track.guid, SubtitleDeleteLabel(track),
         [this, queue, token, epoch, guid, index, track](ApiResult result) {
           queue->Post(0, [this, token, epoch, guid, index, track, result]() {
             if (!token->alive || epoch != m_epoch || guid != m_guid) return;
@@ -4178,16 +4205,10 @@ public:
 
     if (!m_subtitleAdjustPage)
     {
-      // 选择字幕列表：第一行「关闭字幕」，其余为真实轨。
-      // 空态只在确实加载过时显示：轨道列表要等 play/info 回包后才知道按哪个
-      // 媒体文件过滤（见 OnEnter），回包前直接判空会闪一下「当前没有字幕可设置」。
-      if (m_subtitlesLoaded && m_subtitleTracks.empty())
-      {
-        TextStyle hint = Text(28.0f, style::textTips, 400.0f, HAlign::Center, VAlign::Middle);
-        dc.DrawText(L"当前没有字幕可设置",
-                    Rect{listX, kDrawerBottom - m_drawerH, listW, m_drawerH}, hint);
-        return;
-      }
+      // 选择字幕列表：第一行「添加字幕」，有轨时才有「关闭字幕」，其余为真实轨。
+      // 空态（确实加载过且一条轨都没有）**叠加**官方 `empty_view` 的提示，
+      // 不是整块替换：「添加字幕」行仍然可聚焦可用（官方 `C0839bi.l()` 里它永远在）。
+      const bool empty = m_subtitlesLoaded && m_subtitleTracks.empty();
       for (size_t i = 0; i < m_drawerItemRects.size(); ++i)
       {
         if (i >= m_drawerItemIds.size()) break;
@@ -4250,6 +4271,22 @@ public:
                              HAlign::Right, VAlign::Middle);
           dc.DrawText(desc, Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, d);
         }
+      }
+      if (empty)
+      {
+        // 官方 `empty_view`（`fragment_subtitle.xml`）：marginTop 136（正好在「添加字幕」行
+        // 下方）、图标 `ic_play_error` 117 + 间隔 16 + 24sp `text_desc` 文案，区域内居中。
+        constexpr float kIconH = 117.0f;
+        constexpr float kGap = 16.0f;
+        constexpr float kTextH = 36.0f;
+        const Rect area{listX, kDrawerBottom - m_drawerH + 136.0f, listW,
+                        m_drawerH - 136.0f};
+        const float top = area.y + (area.h - (kIconH + kGap + kTextH)) * 0.5f;
+        auto icon = Asset(Host().Context(), kAssetPlayerError);
+        DrawAssetFit(dc, icon, Rect{area.x + (area.w - kIconH) * 0.5f, top, kIconH, kIconH});
+        TextStyle hint = Text(24.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+        dc.DrawText(L"当前没有字幕可设置", Rect{area.x, top + kIconH + kGap, area.w, kTextH},
+                    hint);
       }
       return;
     }
