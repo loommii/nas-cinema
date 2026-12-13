@@ -308,9 +308,10 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
 void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subStyle,
                                      renderOpts opts)
 {
-  // 对应 Kodi DVDSubtitlesLibass.cpp:365-520 的 ApplyStyle。
-  // 只实现 ADAPTED（文本/SubRip）路径 —— 那是字幕的常态；NATIVE（ASS 内嵌样式覆盖）
-  // 留给 ConfigureAssOverride（未实现，不影响字能显示）。
+  // 对应 Kodi DVDSubtitlesLibass.cpp:344-535 的 ApplyStyle。
+  // ADAPTED（文本/SubRip）走 track 里我们自建的 KodiDefault 样式；
+  // NATIVE（内嵌/外挂 ASS）只在启用了样式覆盖时才写样式，其余情况原样用文件自带样式
+  // （ConfigureAssOverride 里把 selective override 显式关掉）。
   CLog::Log(LOGDEBUG, "{} - Start setting up the LibAss style", __FUNCTION__);
 
   if (!subStyle)
@@ -319,30 +320,45 @@ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subSty
     return;
   }
 
-  if (m_subtitleType != ADAPTED)
+  // ASS_Style 是 POD，必须 {} 初始化；NATIVE 覆盖用局部副本，不动 track 里的样式表。
+  ASS_Style defaultStyle{};
+  ASS_Style* style = nullptr;
+
+  if (m_subtitleType == ADAPTED ||
+      (m_subtitleType == NATIVE &&
+       (subStyle->assOverrideStyles != OverrideStyles::DISABLED || subStyle->assOverrideFont)))
   {
-    // NATIVE 路径需要 ass_set_selective_style_override 的完整实现（未排期）。
-    // 不静默跳过：NATIVE 片源的内嵌样式会原样生效（ass 自带样式），这是可接受的行为。
-    CLog::Log(LOGDEBUG, "{} - NATIVE 样式覆盖留 M4，使用 ASS 内嵌样式", __FUNCTION__);
-    return;
-  }
+    m_currentDefaultStyleId = m_defaultKodiStyleId;
 
-  if (!m_track || m_defaultKodiStyleId < 0)
-  {
-    CLog::Log(LOGERROR, "{} - track/style not initialized", __FUNCTION__);
-    return;
-  }
+    if (m_subtitleType == NATIVE)
+    {
+      style = &defaultStyle;
+    }
+    else
+    {
+      if (!m_track || m_defaultKodiStyleId < 0)
+      {
+        CLog::Log(LOGERROR, "{} - track/style not initialized", __FUNCTION__);
+        return;
+      }
+      style = &m_track->styles[m_currentDefaultStyleId];
+    }
 
-  m_currentDefaultStyleId = m_defaultKodiStyleId;
-  ASS_Style* style = &m_track->styles[m_currentDefaultStyleId];
+    free(style->Name);
+    style->Name = strdup("KodiDefault");
 
-  free(style->Name);
-  style->Name = strdup("KodiDefault");
-
-  // 缩放：字号/边框等按 720 像素高度定义，要换算到本 track 的 PlayResY
-  double playResY{static_cast<double>(m_track->PlayResY)};
-  double scaleDefault{playResY / 720};
-  double scale{scaleDefault};
+    // 缩放：字号/边框等按 720 像素高度定义，要换算到本 track 的 PlayResY
+    double playResY{static_cast<double>(m_track->PlayResY)};
+    double scaleDefault{playResY / 720};
+    double scale{scaleDefault};
+    if (m_subtitleType == NATIVE &&
+        (subStyle->assOverrideStyles == OverrideStyles::STYLES ||
+         subStyle->assOverrideStyles == OverrideStyles::STYLES_POSITIONS ||
+         subStyle->assOverrideFont))
+    {
+      // 启用覆盖后 libass 把 PlayResY 改为 288（Kodi 同）
+      scale = 288.0 / 720;
+    }
 
   // FontName 必须设置，名字区分大小写
   free(style->FontName);
@@ -464,15 +480,50 @@ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subSty
            subStyle->alignment == FontAlign::MIDDLE_RIGHT ||
            subStyle->alignment == FontAlign::SUB_RIGHT)
     style->Alignment |= HALIGN_RIGHT;
+  }
+
+  if (m_subtitleType == NATIVE)
+  {
+    ConfigureAssOverride(subStyle, style);
+    m_currentDefaultStyleId = m_track->default_style;
+  }
 }
 
-void CDVDSubtitlesLibass::ConfigureAssOverride(const std::shared_ptr<struct style>& /*subStyle*/,
-                                               ASS_Style* /*style*/)
+void CDVDSubtitlesLibass::ConfigureAssOverride(const std::shared_ptr<struct style>& subStyle,
+                                               ASS_Style* style)
 {
-  // 未实现（未排期）：ASS 片源的用户强制字体/颜色覆盖（Kodi 的 ass_set_selective_style_override）。
-  // 不影响字能显示 —— NATIVE 片源按内嵌样式渲染。日志用 INFO：这不是错误，
-  // 否则用户日志里会出现一条看着像故障的记录。
-  CLog::Log(LOGINFO, "{} - ASS 样式覆盖未实现，按内嵌样式渲染", __FUNCTION__);
+  if (!subStyle)
+  {
+    CLog::Log(LOGERROR, "{} - The subtitle overlay style is not set.", __FUNCTION__);
+    return;
+  }
+
+  // 默认不覆盖片源自带样式（Kodi 的默认设置同为 OverrideStyles::DISABLED）。
+  int stylesFlags{ASS_OVERRIDE_DEFAULT};
+  if (style)
+  {
+    if (subStyle->assOverrideStyles == OverrideStyles::STYLES)
+    {
+      stylesFlags = ASS_OVERRIDE_BIT_COLORS | ASS_OVERRIDE_BIT_ATTRIBUTES |
+                    ASS_OVERRIDE_BIT_BORDER | ASS_OVERRIDE_BIT_MARGINS;
+    }
+    else if (subStyle->assOverrideStyles == OverrideStyles::STYLES_POSITIONS)
+    {
+      stylesFlags = ASS_OVERRIDE_BIT_COLORS | ASS_OVERRIDE_BIT_ATTRIBUTES |
+                    ASS_OVERRIDE_BIT_BORDER | ASS_OVERRIDE_BIT_MARGINS | ASS_OVERRIDE_BIT_ALIGNMENT;
+    }
+    else if (subStyle->assOverrideStyles == OverrideStyles::POSITIONS)
+    {
+      stylesFlags = ASS_OVERRIDE_BIT_ALIGNMENT | ASS_OVERRIDE_BIT_MARGINS;
+    }
+    if (subStyle->assOverrideFont)
+    {
+      stylesFlags |= ASS_OVERRIDE_BIT_FONT_SIZE_FIELDS | ASS_OVERRIDE_BIT_FONT_NAME;
+    }
+    ass_set_selective_style_override(m_renderer, style);
+  }
+
+  ass_set_selective_style_override_enabled(m_renderer, stylesFlags);
 }
 
 int CDVDSubtitlesLibass::GetPlayResY()

@@ -552,6 +552,10 @@ public:
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, {});
   }
+  void ListServerPathAsync(std::string const&, ServerPathCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, {});
+  }
   void ResetSubtitleAsync(std::string const&, int64_t, int, SubtitleResetCallback cb) override
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, SubtitleResetResult{});

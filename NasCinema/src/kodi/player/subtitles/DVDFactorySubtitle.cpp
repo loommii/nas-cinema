@@ -9,7 +9,12 @@
 
 #include "kodi/player/subtitles/DVDFactorySubtitle.h"
 
+#include "kodi/player/subtitles/DVDSubtitleParserMPL2.h"
+#include "kodi/player/subtitles/DVDSubtitleParserMicroDVD.h"
+#include "kodi/player/subtitles/DVDSubtitleParserSami.h"
+#include "kodi/player/subtitles/DVDSubtitleParserSSA.h"
 #include "kodi/player/subtitles/DVDSubtitleParserSubrip.h"
+#include "kodi/player/subtitles/DVDSubtitleParserVplayer.h"
 #include "kodi/player/subtitles/DVDSubtitleStream.h"
 #include "kodi/platform/KodiLog.h"
 
@@ -24,8 +29,9 @@ CDVDSubtitleParser* CDVDFactorySubtitle::CreateParser(std::string& strFile)
   if (!pStream->Open(strFile))
     return nullptr;
 
-  // Kodi 逐行嗅探格式（DVDFactorySubtitle.cpp:31-88）。这里只认 SRT 的时间行；
-  // 其余格式命中时记一行日志并放弃（不静默返回 nullptr —— 用户要知道「这个文件不支持」）。
+  // Kodi 逐行嗅探格式（DVDFactorySubtitle.cpp:31-88）。已接 SRT / ASS-SSA / MicroDVD /
+  // MPL2 / VPlayer / SAMI；WebVTT 暂不支持（1600 行 handler + CSSUtils/HTMLUtil 依赖，
+  // 收益低，另排）。
   for (int t = 0; t < 256; t++)
   {
     if (pStream->ReadLine(line))
@@ -39,33 +45,28 @@ CDVDSubtitleParser* CDVDFactorySubtitle::CreateParser(std::string& strFile)
       if (sscanf(line.c_str(), "{%d}{}", &i) == 1 ||
           sscanf(line.c_str(), "{%d}{%d}", &i, &i) == 2)
       {
-        CLog::Log(LOGERROR, "{} - MicroDVD 外挂字幕暂不支持：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserMicroDVD(std::move(pStream), strFile);
       }
       if (sscanf(line.c_str(), "[%d][%d]", &i, &i) == 2)
       {
-        CLog::Log(LOGERROR, "{} - MPL2 外挂字幕暂不支持：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserMPL2(std::move(pStream), strFile);
       }
       if (sscanf(line.c_str(), "%d:%d:%d:", &i, &i, &i) == 3)
       {
-        CLog::Log(LOGERROR, "{} - VPlayer 外挂字幕暂不支持：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserVplayer(std::move(pStream), strFile);
       }
       if (!strncmp(line.c_str(), "[Script Info]", 13) || !strncmp(line.c_str(), "[Events]", 8) ||
           !strncmp(line.c_str(), "Dialogue:", 9))
       {
-        CLog::Log(LOGERROR, "{} - 外挂 ASS/SSA 文件暂不支持：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserSSA(std::move(pStream), strFile);
       }
       if (line == "<SAMI>")
       {
-        CLog::Log(LOGERROR, "{} - 外挂 SAMI 字幕暂不支持：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserSami(std::move(pStream), strFile);
       }
       if (!strncmp(line.c_str(), "WEBVTT", 6))
       {
-        CLog::Log(LOGERROR, "{} - 外挂 WebVTT 字幕暂不支持：{}", __FUNCTION__, strFile);
+        CLog::Log(LOGERROR, "{} - WebVTT 外挂字幕暂不支持（后续版本）：{}", __FUNCTION__, strFile);
         return nullptr;
       }
     }

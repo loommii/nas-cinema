@@ -943,6 +943,20 @@ public:
   virtual void FetchSubtitleFileAsync(std::string const& subtitleGuid,
                                       SubtitleFileCallback cb) = 0;
 
+  // ---- NAS 目录浏览（播放页「添加 NAS 字幕文件」用）----
+  // `POST /v/api/v1/server/path {path}`（官方 `VB.a` / `SubtitleListRequest`）。
+  // 回包是该目录下的条目（目录带 files[]），官方 `AuthDirList` 的字段子集。
+  // 空 path = 服务器根；条目里的 path 是绝对路径（可直接传给 MarkNasSubtitleAsync）。
+  struct ServerDirEntry
+  {
+    std::string path;
+    std::string filename;
+    bool isDir = false;
+  };
+  using ServerPathCallback =
+      std::function<void(ApiResult, std::vector<ServerDirEntry> entries)>;
+  virtual void ListServerPathAsync(std::string const& path, ServerPathCallback cb) = 0;
+
   // 切字幕：`POST /v/api/v1/media/p` + `req="media.resetSubtitle"`（官方 `VB.S`）。
   // `subtitleIndex`：外挂/关闭/extra_file 传 -1，内置轨传 `SubtitleTrack.index`（null → 0）。
   // `startTimestampMs` 用当前播放位置；`playLink` 是 play/play 的 `play_link` 原样（空则调用方应报「切换字幕失败」）。

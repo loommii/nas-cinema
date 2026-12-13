@@ -9,6 +9,7 @@
 
 #include <cstdarg>
 #include <string>
+#include <vector>
 
 namespace StringUtils
 {
@@ -35,4 +36,9 @@ bool EqualsNoCase(const std::string& str1, const std::string& str2);
 // 字幕解析（DVDSubtitleParserSubrip / DVDOverlayCodecText）要用，语义与上游一致。
 std::string& Trim(std::string& str);
 int Replace(std::string& str, const std::string& oldStr, const std::string& newStr);
+
+// 按分隔符集合切分（Kodi ::Tokenize 的同一语义：跳过连续分隔符与首尾分隔符）。
+// CDVDOverlayCodecSSA 用它把 ASS 包按行切开。返回值写入 tokens，函数无返回。
+void Tokenize(const std::string& input, std::vector<std::string>& tokens,
+              const std::string& delimiters);
 } // namespace StringUtils

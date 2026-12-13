@@ -6,6 +6,7 @@
 
 #include "kodi/platform/KodiLog.h"
 #include "kodi/player/overlay/DVDOverlay.h"
+#include "kodi/player/overlay/DVDOverlayImage.h"
 #include "kodi/player/overlay/DVDOverlayLibass.h"
 #include "kodi/player/subtitles/DVDSubtitlesLibass.h"
 #include "kodi/render/dx/D3DResource.h"
@@ -303,7 +304,11 @@ void CSubtitleRenderer::RenderElement(const SElement& e)
       return;
     ConvertLibass(ovAss, e.pts, -1);
   }
-  // 图像类（PGS/DVD）未接：只做文本/ASS（都走 libass）。
+  else if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE))
+  {
+    RenderImageOverlay(static_cast<::CDVDOverlayImage&>(o), e.pts);
+  }
+  // SPU / GROUP 不接（DVD 导航菜单）。
 }
 
 bool CSubtitleRenderer::ConvertLibass(CDVDOverlayLibass& o, double pts, int /*index*/)
@@ -319,7 +324,9 @@ bool CSubtitleRenderer::ConvertLibass(CDVDOverlayLibass& o, double pts, int /*in
   rOpts.frameWidth = m_rv.Width();
   rOpts.frameHeight = m_rv.Height();
   rOpts.m_par = 1.0f;
-  rOpts.marginsMode = MarginsMode::DEFAULT;
+  // 内嵌/外挂 ASS 用 SetForcedMargins(true)（默认不覆盖文件自带样式）→ libass 不套
+  // 我们的 margin，位置由文件自己定（Kodi OverlayRenderer.cpp:461-464 同语义）。
+  rOpts.marginsMode = o.IsForcedMargins() ? MarginsMode::DISABLED : MarginsMode::DEFAULT;
   rOpts.position = 0.0; // 默认底部
   rOpts.horizontalAlignment = HorizontalAlign::CENTER;
   rOpts.fontScale = m_userFontScale; // UI 的字号倍率（1.0 = 100%）
@@ -336,9 +343,12 @@ bool CSubtitleRenderer::ConvertLibass(CDVDOverlayLibass& o, double pts, int /*in
 
   // 纹理缓存（对应 Kodi OverlayRenderer.cpp:517-533）：ASS 每秒几十次重绘，changes == 0
   // 表示这一帧的字形与上一帧完全相同，直接复用图集纹理 + 顶点，不重建。
-  // 这里是「单 overlay」模型（CDVDOverlayText 持整条 libass 事件表的句柄），
-  // 缓存键不需要 textureid，用「帧尺寸 + 字号」即可：它们变了才必须重建。
+  // 缓存键带 overlay 的 textureid：文本 overlay 与 SSA overlay 是两份独立的事件表，
+  // 不能共用一个图集缓存（Kodi 的 Convert 里同样是按 textureid 分桶）。
+  if (o.m_textureid == 0)
+    o.m_textureid = ++m_textureidCounter;
   CacheKey key;
+  key.textureid = o.m_textureid;
   key.frameW = static_cast<int>(rOpts.frameWidth);
   key.frameH = static_cast<int>(rOpts.frameHeight);
   key.fontScalePct = static_cast<int>(m_userFontScale * 100.0);
@@ -576,6 +586,285 @@ void CSubtitleRenderer::DrawQuads(const CachedQuads& cq, float frameWidth, float
 void CSubtitleRenderer::ReleaseCache()
 {
   m_textureCache.clear();
+  m_imageCache.clear();
+}
+
+// ---------------------------------------------------------------- 图像 overlay（PGS/DVD/DVB）
+// 对应 Kodi OverlayRendererDX.cpp:204-267（COverlayImageDX 构造 + ALIGN_VIDEO）与
+// OverlayRenderer.cpp:160-260（CRenderer::Render 的几何换算）。
+//
+// 与 libass 路径的差别：图不在字号/位置的语义里，用户「调整大小」按官方 PGS 语义
+// 对整张图做缩放（绕中心），「调整位置」按 marginV 与默认值的差做垂直位移。
+bool CSubtitleRenderer::RenderImageOverlay(::CDVDOverlayImage& o, double /*pts*/)
+{
+  if (o.width <= 0 || o.height <= 0)
+    return false;
+
+  // 纹理缓存：PGS 的每条字幕只出一次图，同一 overlay 的重绘直接复用。
+  if (o.m_textureid == 0)
+    o.m_textureid = ++m_textureidCounter;
+  auto it = m_imageCache.find(o.m_textureid);
+  if (it != m_imageCache.end() && it->second)
+  {
+    DrawImage(*it->second, m_rv.Width(), m_rv.Height());
+    return true;
+  }
+
+  auto img = BuildImage(o);
+  if (!img)
+    return false;
+  DrawImage(*img, m_rv.Width(), m_rv.Height());
+  // 只保留最近几张：PGS 每条字幕一张纹理，不清会随播放时长无限涨。
+  if (m_imageCache.size() > 8)
+    m_imageCache.clear();
+  m_imageCache[o.m_textureid] = img;
+  return true;
+}
+
+std::shared_ptr<CSubtitleRenderer::CachedImage> CSubtitleRenderer::BuildImage(
+    ::CDVDOverlayImage& o)
+{
+  auto* resources = DX::DeviceResources::Get();
+  if (!resources || !resources->GetD3DDevice())
+    return nullptr;
+  ID3D11Device* device = resources->GetD3DDevice();
+
+  // 调色板索引图 → RGBA32。palette 为空 = 已经是 RGBA32（ffmpeg 的 TX3G 等）。
+  std::vector<uint32_t> rgba;
+  bool premultiplied = false;
+  if (o.palette.empty())
+  {
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(o.pixels.data());
+    rgba.assign(src, src + static_cast<size_t>(o.width) * o.height);
+  }
+  else
+  {
+    // 对应 OverlayRendererUtil.cpp:47-61 的 convert_rgba（mergealpha=true：预乘）。
+    // 调色板是 Kodi 的 AARRGGBB 打包（PIXEL_ASHIFT=24 / RSHIFT=16 / GSHIFT=8 / BSHIFT=0，
+    // 与 ffmpeg 的 AVSubtitleRect palette 一致）。
+    constexpr int PIXEL_ASHIFT = 24, PIXEL_RSHIFT = 16, PIXEL_GSHIFT = 8, PIXEL_BSHIFT = 0;
+    uint32_t palette[256] = {};
+    for (size_t i = 0; i < o.palette.size() && i < 256; i++)
+    {
+      const int a = (o.palette[i] >> PIXEL_ASHIFT) & 0xff;
+      const int r = (o.palette[i] >> PIXEL_RSHIFT) & 0xff;
+      const int g = (o.palette[i] >> PIXEL_GSHIFT) & 0xff;
+      const int b = (o.palette[i] >> PIXEL_BSHIFT) & 0xff;
+      // B8G8R8A8 的内存序（Windows 的 32 位颜色），与 Kodi 的 DXGI_FORMAT_B8G8R8A8_UNORM 一致。
+      palette[i] = (static_cast<uint32_t>(a) << 24) |
+                   (static_cast<uint32_t>(r * a / 255) << 16) |
+                   (static_cast<uint32_t>(g * a / 255) << 8) |
+                   static_cast<uint32_t>(b * a / 255);
+    }
+    premultiplied = true;
+    rgba.resize(static_cast<size_t>(o.width) * o.height);
+    for (int row = 0; row < o.height; row++)
+      for (int col = 0; col < o.width; col++)
+        rgba[static_cast<size_t>(row) * o.width + col] =
+            palette[o.pixels[static_cast<size_t>(row) * o.linesize + col]];
+  }
+  (void)premultiplied;
+
+  auto img = std::make_shared<CachedImage>();
+  img->width = o.width;
+  img->height = o.height;
+
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = static_cast<UINT>(o.width);
+  td.Height = static_cast<UINT>(o.height);
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_IMMUTABLE;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  D3D11_SUBRESOURCE_DATA sd{};
+  sd.pSysMem = rgba.data();
+  sd.SysMemPitch = static_cast<UINT>(o.width * 4);
+  if (FAILED(device->CreateTexture2D(&td, &sd, img->texture.GetAddressOf())))
+  {
+    CLog::Log(LOGERROR, "{} - CreateTexture2D(图像字幕) 失败", __FUNCTION__);
+    return nullptr;
+  }
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+  srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvd.Texture2D.MipLevels = 1;
+  if (FAILED(device->CreateShaderResourceView(img->texture.Get(), &srvd,
+                                              img->srv.GetAddressOf())))
+  {
+    CLog::Log(LOGERROR, "{} - CreateShaderResourceView(图像字幕) 失败", __FUNCTION__);
+    return nullptr;
+  }
+
+  // ---- 几何：Kodi COverlayImageDX 构造 + CRenderer::Render（ALIGN_VIDEO）
+  float x, y, w, h;
+  if (o.source_width > 0 && o.source_height > 0)
+  {
+    // POSITION_RELATIVE → 按片源尺寸归一化，ALIGN_VIDEO 时再按 dest 放大。
+    const float nx = (0.5f * o.width + o.x) / o.source_width;
+    const float ny = (0.5f * o.height + o.y) / o.source_height;
+    const float nw = static_cast<float>(o.width) / o.source_width;
+    const float nh = static_cast<float>(o.height) / o.source_height;
+    const float scaleX = m_rd.Width() / m_rs.Width();
+    const float scaleY = m_rd.Height() / m_rs.Height();
+    w = nw * m_rd.Width();
+    h = nh * m_rd.Height();
+    x = nx * m_rd.Width() - w * 0.5f + m_rd.x1;
+    y = ny * m_rd.Height() - h * 0.5f + m_rd.y1;
+    (void)scaleX;
+    (void)scaleY;
+  }
+  else
+  {
+    // POSITION_ABSOLUTE + ALIGN_VIDEO：按片源→输出放大后平移到 dest 原点。
+    const float scaleX = m_rd.Width() / m_rs.Width();
+    const float scaleY = m_rd.Height() / m_rs.Height();
+    w = static_cast<float>(o.width) * scaleX;
+    h = static_cast<float>(o.height) * scaleY;
+    x = static_cast<float>(o.x) * scaleX + m_rd.x1;
+    y = static_cast<float>(o.y) * scaleY + m_rd.y1;
+  }
+
+  // 用户调整：字号缩放绕中心、位置按 marginV 与默认 30 的差上移（1080 画布像素）。
+  const double fontScale = m_userFontScale > 0.0 ? m_userFontScale : 1.0;
+  if (fontScale != 1.0)
+  {
+    const float cx = x + w * 0.5f;
+    const float cy = y + h * 0.5f;
+    w *= static_cast<float>(fontScale);
+    h *= static_cast<float>(fontScale);
+    x = cx - w * 0.5f;
+    y = cy - h * 0.5f;
+  }
+  const int marginV = m_style ? m_style->marginVertical : 30;
+  const float marginDelta = static_cast<float>(marginV - 30) * (m_rv.Height() / 1080.0f);
+  y -= marginDelta;
+
+  img->x = x;
+  img->y = y;
+  img->w = w;
+  img->h = h;
+  return img;
+}
+
+void CSubtitleRenderer::DrawImage(const CachedImage& img, float frameWidth, float frameHeight)
+{
+  auto* resources = DX::DeviceResources::Get();
+  if (!resources || !resources->GetD3DDevice() || !resources->GetD3DContext())
+    return;
+  ID3D11Device* device = resources->GetD3DDevice();
+  ID3D11DeviceContext* context = resources->GetD3DContext();
+
+  // shader：与文本/ASS 共用 VS（同一顶点格式），PS 换成 RGBA 采样版（离线字节码）。
+  static Microsoft::WRL::ComPtr<ID3D11VertexShader> s_vs;
+  static Microsoft::WRL::ComPtr<ID3D11PixelShader> s_ps;
+  static Microsoft::WRL::ComPtr<ID3D11InputLayout> s_il;
+  static Microsoft::WRL::ComPtr<ID3D11Buffer> s_cb;
+  static Microsoft::WRL::ComPtr<ID3D11SamplerState> s_sampler;
+  static Microsoft::WRL::ComPtr<ID3D11BlendState> s_blend;
+  if (!s_vs)
+  {
+    if (FAILED(device->CreateVertexShader(kSubtitleVS, kSubtitleVS_size, nullptr, &s_vs)) ||
+        FAILED(device->CreatePixelShader(kSubtitleImagePS, kSubtitleImagePS_size, nullptr, &s_ps)))
+    {
+      CLog::Log(LOGERROR, "{} - 创建图像字幕 shader 失败", __FUNCTION__);
+      return;
+    }
+    const D3D11_INPUT_ELEMENT_DESC layout[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device->CreateInputLayout(layout, 3, kSubtitleVS, kSubtitleVS_size, &s_il)))
+      return;
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(SubtitleCB);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, &s_cb)))
+      return;
+    D3D11_SAMPLER_DESC sdesc{};
+    sdesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sdesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sdesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sdesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sdesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sdesc.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device->CreateSamplerState(&sdesc, &s_sampler)))
+      return;
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE; // 预乘 alpha
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device->CreateBlendState(&bd, &s_blend)))
+      return;
+  }
+
+  D3D11_MAPPED_SUBRESOURCE ms{};
+  if (SUCCEEDED(context->Map(s_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms)))
+  {
+    auto* cb = static_cast<SubtitleCB*>(ms.pData);
+    cb->frameSize[0] = frameWidth;
+    cb->frameSize[1] = frameHeight;
+    cb->pad[0] = 0.0f;
+    cb->pad[1] = 0.0f;
+    context->Unmap(s_cb.Get(), 0);
+  }
+
+  // 6 个顶点（两张三角形）铺满 img 的像素矩形，u/v 全图。
+  SubtitleVertex verts[6];
+  const float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+  auto setV = [&](int i, float px, float py, float u, float v) {
+    verts[i] = SubtitleVertex{px, py, u, v, 1.0f, 1.0f, 1.0f, 1.0f};
+  };
+  setV(0, img.x, img.y, u0, v0);
+  setV(1, img.x + img.w, img.y, u1, v0);
+  setV(2, img.x, img.y + img.h, u0, v1);
+  setV(3, img.x + img.w, img.y, u1, v0);
+  setV(4, img.x + img.w, img.y + img.h, u1, v1);
+  setV(5, img.x, img.y + img.h, u0, v1);
+
+  D3D11_BUFFER_DESC vbd{};
+  vbd.ByteWidth = sizeof(verts);
+  vbd.Usage = D3D11_USAGE_IMMUTABLE;
+  vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+  D3D11_SUBRESOURCE_DATA vsd{};
+  vsd.pSysMem = verts;
+  Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+  if (FAILED(device->CreateBuffer(&vbd, &vsd, vb.GetAddressOf())))
+    return;
+
+  ID3D11RenderTargetView* rtv = resources->RenderTarget();
+  D3D11_VIEWPORT vp{};
+  vp.Width = frameWidth;
+  vp.Height = frameHeight;
+  vp.MaxDepth = 1.0f;
+  context->OMSetRenderTargets(1, &rtv, nullptr);
+  context->RSSetViewports(1, &vp);
+
+  const UINT stride = sizeof(SubtitleVertex);
+  const UINT offset = 0;
+  context->IASetInputLayout(s_il.Get());
+  context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(s_vs.Get(), nullptr, 0);
+  context->PSSetShader(s_ps.Get(), nullptr, 0);
+  context->PSSetConstantBuffers(0, 1, s_cb.GetAddressOf());
+  context->PSSetShaderResources(0, 1, img.srv.GetAddressOf());
+  context->PSSetSamplers(0, 1, s_sampler.GetAddressOf());
+  const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  context->OMSetBlendState(s_blend.Get(), blendFactor, 0xFFFFFFFF);
+  context->Draw(6, 0);
+
+  ID3D11ShaderResourceView* nullSrv[1] = {nullptr};
+  context->PSSetShaderResources(0, 1, nullSrv);
 }
 
 } // namespace OVERLAY

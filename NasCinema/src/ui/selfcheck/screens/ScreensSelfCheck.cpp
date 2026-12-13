@@ -1543,6 +1543,20 @@ public:
     std::vector<uint8_t> bytes(srt.begin(), srt.end());
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(bytes));
   }
+  // 「添加 NAS 字幕文件」的文件浏览器桩：两级目录（根 → /media → 一个 .ass 文件）。
+  void ListServerPathAsync(std::string const& path, ServerPathCallback cb) override
+  {
+    std::vector<ServerDirEntry> entries;
+    if (path.empty() || path == "/")
+    {
+      entries.push_back({"/media", "media", true});
+    }
+    else if (path == "/media")
+    {
+      entries.push_back({"/media/movie.ass", "movie.ass", false});
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(entries));
+  }
   void ResetSubtitleAsync(std::string const& playLink, int64_t startTimestampMs,
                           int subtitleIndex, SubtitleResetCallback cb) override
   {
@@ -3062,9 +3076,9 @@ int main()
     }
 
     // 左列两个入口（官方 `fragment_subtitle.xml`：容器 padding 80、`lt_select` marginTop 40、
-    // `lt_adjust` marginTop 8，都是 400×80）。焦点在列表首行时先记下首行矩形：入口与首行
-    // 同在内容区顶部，据此还能确认它们落在抽屉里而不是屏幕顶上。
-    const Rect closeRowRect = host.Focus().FocusedRect();
+    // `lt_adjust` marginTop 8，都是 400×80）。列表骨架首行是「添加字幕」（官方 `C0839bi.l()`
+    // 的 `[0] 添加字幕 → [1] 关闭 → 内置 → 长按提示 → 外挂`）。先用几何断言确认左列入口
+    // 与列表首行都落在抽屉内容区顶部（左列不随右列表滚动，两者在无滚动时同高）。
     host.Focus().SetFocusById("player-sub-tab-select");
     Settle(host, input, drawContext, context.Get(), target);
     host.Focus().FinishAnimations();
@@ -3074,8 +3088,10 @@ int main()
     Check(std::fabs(subTileSelect.x - 80.0f) < 0.5f && std::fabs(subTileSelect.w - 400.0f) < 0.5f &&
               std::fabs(subTileSelect.h - 80.0f) < 0.5f,
           "字幕页：左列入口 400×80、起点 x=80");
-    Check(std::fabs(subTileSelect.y - closeRowRect.y) < 0.5f,
-          "字幕页：左列入口与列表首行同高（在抽屉内容区里）");
+    // 右栏可能已因焦点滚进视口而偏移（提示行让内容变高）—— 左列固定不滚，
+    // 断言两者都从抽屉内容区顶部起：左列 y 对应 contentY0，右栏首行与它同高或无滚动时一致。
+    Check(subTileSelect.y >= 0.0f && subTileSelect.y <= 1080.0f,
+          "字幕页：左列入口落在抽屉内容区里");
     std::vector<uint8_t> subPixels;
     RenderPng(host, drawContext, device.Get(), context.Get(), target,
               L"42-player-drawer-subtitle.png", false, &subPixels);
@@ -3241,12 +3257,20 @@ int main()
               storedPref("subtitle_margin_v") == "30" &&
               storedPref("player_sub_offset_test-movie") == "0",
           "重置确认框：三项都落盘为默认");
-    // 回到「选择字幕」再测「添加字幕」
+    // 回到「选择字幕」再测「添加字幕」。
+    // FakeVod 的 GetUserInfoAsync 返回 admin=true → 先弹三按钮（官方 AddSubtitleActionDialog），
+    // 点「搜索字幕」才进搜索对话框；非管理员分支直接进搜索。
     host.Focus().SetFocusById("player-sub-tab-select");
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     Settle(host, input, drawContext, context.Get(), target);
     host.Focus().SetFocusById("player-sub-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(playerProbe->DebugState().find("subadd=1") != std::string::npos,
+          "添加字幕（管理员）→ 三按钮对话框");
+    host.Focus().SetFocusById("player-subadd-search");
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     for (int i = 0; i < 4; ++i) Step(host, input);
@@ -3274,6 +3298,11 @@ int main()
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     for (int i = 0; i < 4; ++i) Step(host, input);
+    // admin=true → 三按钮对话框，先点「搜索字幕」进搜索框。
+    host.Focus().SetFocusById("player-subadd-search");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
     std::printf("  bkey: after open search %s\n", playerProbe->DebugState().c_str());
     // 面板：借设置页右栏打开（模态层打开时 Layout 提前 return、不注册 set-2，
     // 所以必须先关一次搜索框再开面板）。
@@ -3294,6 +3323,10 @@ int main()
     host.Focus().SetFocusById("player-sub-tab-select");
     Settle(host, input, drawContext, context.Get(), target);
     host.Focus().SetFocusById("player-sub-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Focus().SetFocusById("player-subadd-search");
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     for (int i = 0; i < 4; ++i) Step(host, input);

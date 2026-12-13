@@ -3,6 +3,15 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-13（字幕）新增 `IVodApi::ListServerPathAsync`（additive，纯虚）**
+  - `ListServerPathAsync(path, cb)`：`POST /v/api/v1/server/path {path}`（官方 `VB.a`），
+    回包是该目录的条目集合 `ServerDirEntry{path, filename, isDir}`。
+    供播放页「添加 NAS 字幕文件」的文件浏览器使用（官方 `NasSubtitleFileRootView`）；
+    `path` 空 = 服务器根，条目的 `path` 是绝对路径、可直接传给 `MarkNasSubtitleAsync`。
+  - 实现方影响：`ui/services/VodApi.*` 已实现；两个 fake（`ScreensSelfCheck.cpp` 的 `FakeVod`、
+    `FrameworkSelfCheck.cpp` 的 `StubVodApi`）补空实现（`ScreensSelfCheck` 的桩带两级目录
+    供 UI 测试进入目录/回填）。
+
 - **2026-12-08（播放信息）新增 `IVodApi::TranscodeStatisAsync`；`MediaStreams`/`StreamOption` 补面板字段（additive）**
   - `IVodApi::TranscodeStatisAsync(playLink, cb)`（纯虚）：`POST /v/api/v1/media/p` +
     `req="media.transcodeStatis"`，body 只有 `playLink`（`play/play` 的 `play_link` 原样、

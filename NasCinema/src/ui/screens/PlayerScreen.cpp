@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -1463,6 +1464,22 @@ public:
       LayoutSubtitleAdjust();
       return;
     }
+    // 其余字幕模态层（长按删除 / 添加字幕三按钮 / NAS 文件浏览器）。
+    if (m_subDeleteOpen)
+    {
+      LayoutSubDeleteDialog();
+      return;
+    }
+    if (m_subAddActionOpen)
+    {
+      LayoutAddSubtitleAction();
+      return;
+    }
+    if (m_nasBrowseOpen)
+    {
+      LayoutNasBrowse();
+      return;
+    }
 
     // 播放信息区：官方 `player_info_view` 可聚焦（`PlayerInfoView.setFocusable(true)`），
     // HUD 可见时的默认落点；A 在其上 = 暂停/继续。矩形取「标题+集标题」那块（底 844，
@@ -1592,9 +1609,9 @@ public:
         break;
       case TabPage::Settings: Host().Focus().SetFocusById("player-set-" + std::to_string(m_settingsTile)); break;
       case TabPage::Subtitle:
-        // 官方 `C2774y60.V()`：进字幕页时焦点送进当前子页的第一项。
+        // 官方 `C2774y60.V()`：进字幕页时焦点送进当前子页的第一项（骨架首行是「添加字幕」）。
         // 调整页在「不支持调整」时不注册焦点，此时停在 tab 条（不给死开关）。
-        if (!m_subtitleAdjustPage) Host().Focus().SetFocusById(SubtitleItemId(-1));
+        if (!m_subtitleAdjustPage) Host().Focus().SetFocusById("player-sub-add");
         else if (SubtitleAdjustable()) Host().Focus().SetFocusById("player-sub-adjust-0");
         break;
       case TabPage::Audio:
@@ -2147,63 +2164,84 @@ public:
   {
     const float tileX = kSubtitlePadX;
     const float contentY0 = kSubtitleTileTop;
-    // 两个入口（400×80，间距 8）。官方是「焦点即切右栏」（`setOnFocusListener`，没有点击语义），
-    // 所以切换挂在焦点回调上，A 键不做事；右栏内容由下一帧的 Layout 按新子页重排。
-    m_subtitleTileRects[0] =
-        AddDrawerItem("player-sub-tab-select", tileX, contentY0, kSubtitleTileW, kSubtitleTileH,
-                      []() {},
-                      [this](bool focused) {
-                        if (focused) m_subtitleAdjustPage = false;
-                      },
-                      [this](Key key) {
-                        if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
-                          return false;
-                        // 官方 `lt_select` 的 RIGHT：焦点进列表并定位到当前选中项。
-                        const int index = m_subtitleSelected >= 0 ? m_subtitleSelected : -1;
-                        Host().Focus().SetFocusById(SubtitleItemId(index));
-                        return true;
-                      });
-    m_subtitleTileRects[1] =
-        AddDrawerItem("player-sub-tab-adjust", tileX, contentY0 + kSubtitleTileH + kSubtitleTileGap,
-                      kSubtitleTileW, kSubtitleTileH, []() {},
-                      [this](bool focused) {
-                        if (focused) m_subtitleAdjustPage = true;
-                      },
-                      [this](Key key) {
-                        if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
-                          return false;
-                        // 官方 `lt_adjust` 的 RIGHT：不支持时吞掉（`enableView` 可见就不让焦点进右栏），
-                        // 否则直接进「调整位置」。
-                        if (SubtitleAdjustable()) Host().Focus().SetFocusById("player-sub-adjust-0");
-                        return true;
-                      });
 
     const float listX = kSubtitlePadX + kSubtitleTileW + kSubtitleListGapX;
     const float listW = kDesignWidth - listX - kSubtitlePadX;
+
+    // 左列两个入口（400×80，间距 8）。两种子页都存在，注册在分支之前。
+    // 它们是独立列表、不随右栏滚动（官方 `fragment_subtitle.xml` 的 lt_* 不在 lv_select 里），
+    // 所以按屏幕坐标直接注册（`AddDrawerItem` 会套用右栏的滚动偏移）。
+    // 「焦点即切右栏」（官方 `setOnFocusListener`，没有点击语义），A 键不做事。
+    const float fixedY = kDrawerBottom - m_drawerH + contentY0;
+    auto addFixedTile = [&](std::string id, float y, std::function<void(bool)> onFocus,
+                            std::function<bool(Key)> onDirection) {
+      const Rect r{tileX, y, kSubtitleTileW, kSubtitleTileH};
+      m_drawerItemRects.push_back(r);
+      m_drawerItemIds.push_back(id);
+      m_drawerItemContent.emplace_back(id, contentY0);
+      Host().Focus().Add(id, r, true, []() {}, std::move(onFocus), -1.0f, {}, false, 1.0f,
+                         ZoomTiming::Leanback, std::move(onDirection));
+      return r;
+    };
+    m_subtitleTileRects[0] =
+        addFixedTile("player-sub-tab-select", fixedY,
+                     [this](bool focused) {
+                       if (focused) m_subtitleAdjustPage = false;
+                     },
+                     [this](Key key) {
+                       if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
+                         return false;
+                       const int index = m_subtitleSelected >= 0 ? m_subtitleSelected : -1;
+                       Host().Focus().SetFocusById(SubtitleItemId(index));
+                       return true;
+                     });
+    m_subtitleTileRects[1] =
+        addFixedTile("player-sub-tab-adjust", fixedY + kSubtitleTileH + kSubtitleTileGap,
+                     [this](bool focused) {
+                       if (focused) m_subtitleAdjustPage = true;
+                     },
+                     [this](Key key) {
+                       if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
+                         return false;
+                       if (SubtitleAdjustable()) Host().Focus().SetFocusById("player-sub-adjust-0");
+                       return true;
+                     });
+
     if (!m_subtitleAdjustPage)
     {
-      // 选择字幕：关闭项 + 每条真实轨（顺序照服务端，关闭固定在最前 —— 官方把
-      // 关闭项插在「添加字幕」后、内置轨前；我们没有「添加字幕」行，关闭就放首位）。
-      // 最后一行是「添加字幕」（官方 `add=true` 的空条目，点进在线搜索）。
-      const int rows = static_cast<int>(m_subtitleTracks.size()) + 2;
+      // 选择字幕列表骨架（官方 `C0839bi.l()` + `Q()`）：
+      //   [0] 添加字幕 → [1] 关闭 → 内置轨 → 「长按编辑外挂字幕」提示 → 外挂轨。
+      // 提示行是 inert（不可聚焦，只画标签），只在有外挂轨时出现。
+      const bool hasExternal = std::any_of(
+          m_subtitleTracks.begin(), m_subtitleTracks.end(),
+          [](SubtitleTrack const& t) { return t.isExternal; });
+      // 行序：0=添加、1=关闭、2..=轨；轨迹下标 = 行 - 2；提示行插在第一个外挂轨前。
+      const int rows = static_cast<int>(m_subtitleTracks.size()) + 2 + (hasExternal ? 1 : 0);
       const float contentH =
           static_cast<float>(rows) * (kDrawerItemH + kDrawerItemGap) - kDrawerItemGap;
       m_drawerScroll.SetExtents(kDrawerH - kDrawerListPadY * 2.0f, contentH);
-      for (int i = 0; i < rows; ++i)
+
+      // 右列表按内容坐标（随滚动）。
+      float rowY = kDrawerListPadY;
+      auto nextRow = [&]() {
+        const float y = rowY;
+        rowY += kDrawerItemH + kDrawerItemGap;
+        return y;
+      };
+      AddDrawerItem("player-sub-add", listX, nextRow(), listW, kDrawerItemH,
+                    [this]() { OnAddSubtitleClicked(); });
+      AddDrawerItem(SubtitleItemId(-1), listX, nextRow(), listW, kDrawerItemH,
+                    [this]() { SelectSubtitle(-1); });
+      bool hintAdded = false;
+      for (int i = 0; i < static_cast<int>(m_subtitleTracks.size()); ++i)
       {
-        // 下标映射：i=0 → 关闭项(-1)，i=1..N → 轨 0..N-1，i=N+1 → 「添加字幕」。
-        const int index = i - 1;
-        const bool isAddRow = (i == rows - 1);
-        const float rowY =
-            kDrawerListPadY + static_cast<float>(i) * (kDrawerItemH + kDrawerItemGap);
-        if (isAddRow)
+        if (m_subtitleTracks[static_cast<size_t>(i)].isExternal && !hintAdded)
         {
-          AddDrawerItem("player-sub-add", listX, rowY, listW, kDrawerItemH,
-                        [this]() { OpenSubtitleSearch(); });
-          continue;
+          AddDrawerItemInert("player-sub-hint-edit", listX, nextRow(), listW, kDrawerItemH);
+          hintAdded = true;
         }
-        AddDrawerItem(SubtitleItemId(index), listX, rowY, listW, kDrawerItemH,
-                      [this, index]() { SelectSubtitle(index); });
+        AddDrawerItem(SubtitleItemId(i), listX, nextRow(), listW, kDrawerItemH,
+                      [this, i]() { SelectSubtitle(i); });
       }
       return;
     }
@@ -2256,16 +2294,18 @@ public:
 
   // 当前字幕能否调位置/大小/偏移（官方 `C2774y60.f0()`）：
   //   · 没选字幕（关闭）→ 不能；
-  //   · 内置图像字幕（PGS）→ 不能。官方在「直连原画」时仍允许调 PGS，但我们没有
-  //     图像字幕渲染链路（只走 libass，见 `VideoPlayerSubtitle` 的 codec 分派），
-  //     调了也看不见，所以按「不支持」处理 —— 不给死开关。
+  //   · 内置图像字幕（PGS）→ 直连原画会话可以（渲染器已有图像路径，见
+  //     `CSubtitleRenderer::RenderImageOverlay`）；转码会话不允许（官方同：HLS 里没有
+  //     字幕流，PGS 只可能出现在直连）。
   bool SubtitleAdjustable() const
   {
     if (m_subtitleSelected < 0 ||
         m_subtitleSelected >= static_cast<int>(m_subtitleTracks.size()))
       return false;
     const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(m_subtitleSelected)];
-    return !(track.isPgs && !track.isExternal);
+    if (track.isPgs && !track.isExternal)
+      return !m_transcodeSession;
+    return true;
   }
 
   // 偏移只对外挂（非图像）字幕开放：官方 `C2774y60` 里内置轨与 PGS 都只弹
@@ -2485,6 +2525,432 @@ public:
     // 条目本身在 LayoutSubtitleSearch 里每帧注册（模态层必须每帧重建）。
     RunSubtitleSearch();
   }
+
+  // 「添加字幕」入口（官方 `OK.java` 的 add 分支）：非管理员直接进搜索；
+  // 管理员弹 `AddSubtitleActionDialog` 三按钮（搜索 / 添加 NAS 文件 / 取消）。
+  // admin 标记要异步取（/user/info），首次点进来时拉一次并缓存。
+  void OnAddSubtitleClicked()
+  {
+    if (m_isAdmin >= 0)
+    {
+      if (m_isAdmin == 1)
+        OpenAddSubtitleAction();
+      else
+        OpenSubtitleSearch();
+      return;
+    }
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    Host().Context().vod.GetUserInfoAsync(
+        [this, queue, token, epoch, guid](ApiResult result, UserInfo info) {
+          queue->Post(0, [this, token, epoch, guid, result, info]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            // 取不到就按非管理员处理（进搜索），不阻塞入口。
+            m_isAdmin = (result.transportOk && result.code == 0 && info.admin) ? 1 : 0;
+            if (m_isAdmin == 1)
+              OpenAddSubtitleAction();
+            else
+              OpenSubtitleSearch();
+          });
+        });
+  }
+
+  void OpenAddSubtitleAction()
+  {
+    m_subAddActionOpen = true;
+    m_subAddActionPanel = Rect{(kDesignWidth - 504.0f) * 0.5f, (1080.0f - 360.0f) * 0.5f,
+                               504.0f, 360.0f};
+    Host().Focus().PushModal("player-subaddaction");
+    Host().Focus().SetFocusById("player-subadd-search");
+  }
+
+  void CloseAddSubtitleAction()
+  {
+    if (!m_subAddActionOpen) return;
+    m_subAddActionOpen = false;
+    Host().Focus().PopModal();
+  }
+
+  // 每帧注册三按钮（官方 `dialog_add_subtitle_action.xml`：504 宽、标题 32sp、
+  // 按钮 440 宽 66 高，搜索/添加间距 16、取消间距 32）。
+  void LayoutAddSubtitleAction()
+  {
+    const Rect& p = m_subAddActionPanel;
+    const float btnX = p.x + 32.0f;
+    const float btnW = 440.0f;
+    const float top = p.y + 48.0f + 48.0f + 43.0f;
+    Host().Focus().AddModal("player-subadd-search", Rect{btnX, top, btnW, 66.0f}, true,
+                            [this]() {
+                              CloseAddSubtitleAction();
+                              OpenSubtitleSearch();
+                            },
+                            {}, -1.0f);
+    Host().Focus().AddModal("player-subadd-nas", Rect{btnX, top + 66.0f + 16.0f, btnW, 66.0f},
+                            true,
+                            [this]() {
+                              CloseAddSubtitleAction();
+                              OpenNasBrowse();
+                            },
+                            {}, -1.0f);
+    Host().Focus().AddModal("player-subadd-cancel", Rect{btnX, top + 66.0f * 2.0f + 16.0f + 32.0f,
+                                                         btnW, 66.0f},
+                            true, [this]() { CloseAddSubtitleAction(); }, {}, -1.0f);
+  }
+
+  void RenderAddSubtitleAction(IDrawContext& dc)
+  {
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, Color::FromBytes(0, 0, 0, 0x99));
+    dc.FillRoundedRect(m_subAddActionPanel, 24.0f, style::popBg);
+    TextStyle title = Text(32.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
+    dc.DrawText(L"添加字幕",
+                Rect{m_subAddActionPanel.x, m_subAddActionPanel.y + 48.0f, m_subAddActionPanel.w,
+                     48.0f},
+                title);
+    // 与 LayoutAddSubtitleAction 同一份几何（搜索 66 高、间距 16；取消前再空 32）。
+    const float btnX = m_subAddActionPanel.x + 32.0f;
+    const float btnW = 440.0f;
+    const float top = m_subAddActionPanel.y + 48.0f + 48.0f + 43.0f;
+    struct Row
+    {
+      char const* id;
+      wchar_t const* label;
+      Rect rect;
+    };
+    const Row rows[] = {
+        {"player-subadd-search", L"搜索字幕", Rect{btnX, top, btnW, 66.0f}},
+        {"player-subadd-nas", L"添加 NAS 字幕文件", Rect{btnX, top + 66.0f + 16.0f, btnW, 66.0f}},
+        {"player-subadd-cancel", L"取消",
+         Rect{btnX, top + 66.0f * 2.0f + 16.0f + 32.0f, btnW, 66.0f}},
+    };
+    for (auto const& row : rows)
+    {
+      const bool focused = Host().Focus().IsFocused(row.id);
+      dc.FillRoundedRect(row.rect, 33.0f, focused ? style::bgTabFocus : style::fillFill2);
+      TextStyle t = Text(28.0f, focused ? style::textTitleFix : style::textTitle, 400.0f,
+                         HAlign::Center, VAlign::Middle);
+      dc.DrawText(row.label, row.rect, t);
+    }
+  }
+
+  // ---- NAS 字幕文件浏览器（官方 `NasSubtitleFileRootView`，`server/path` 逐层列目录）----
+  // 起点是当前媒体文件所在目录（`stream/list` 的 `path`）；取不到就从根开始。
+  void OpenNasBrowse()
+  {
+    m_nasBrowseOpen = true;
+    m_nasEntries.clear();
+    m_nasRects.clear();
+    m_nasPanel = Rect{(kDesignWidth - 900.0f) * 0.5f, (1080.0f - 800.0f) * 0.5f, 900.0f, 800.0f};
+    m_nasPath.clear();
+    const std::string& filePath = m_streams.filePath;
+    if (!filePath.empty())
+    {
+      const size_t pos = filePath.find_last_of("/\\");
+      if (pos != std::string::npos)
+        m_nasPath = filePath.substr(0, pos);
+    }
+    Host().Focus().PushModal("player-nasbrowse");
+    LoadNasDir(m_nasPath);
+  }
+
+  void CloseNasBrowse()
+  {
+    if (!m_nasBrowseOpen) return;
+    m_nasBrowseOpen = false;
+    m_nasEntries.clear();
+    m_nasRects.clear();
+    Host().Focus().PopModal();
+  }
+
+  void LoadNasDir(std::string const& path)
+  {
+    m_nasLoading = true;
+    m_nasEntries.clear();
+    m_nasRects.clear();
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    Host().Context().vod.ListServerPathAsync(
+        path, [this, queue, token, epoch, guid, path](ApiResult result,
+                                                      std::vector<IVodApi::ServerDirEntry> entries) {
+          queue->Post(0, [this, token, epoch, guid, path, result,
+                          entries = std::move(entries)]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            m_nasLoading = false;
+            if (!result.transportOk || result.code != 0)
+            {
+              Host().ShowToast(L"目录加载失败");
+              FnTv::Log("UI 播放：NAS 目录加载失败 %s（code=%d）", path.c_str(), result.code);
+              return;
+            }
+            m_nasPath = path;
+            m_nasEntries = std::move(entries);
+            // 官方按文件名排序、目录在前。
+            std::stable_sort(m_nasEntries.begin(), m_nasEntries.end(),
+                             [](IVodApi::ServerDirEntry const& a, IVodApi::ServerDirEntry const& b) {
+                               if (a.isDir != b.isDir) return a.isDir;
+                               return a.filename < b.filename;
+                             });
+            FnTv::Log("UI 播放：NAS 目录 %s → %zu 项", path.c_str(), m_nasEntries.size());
+            if (!m_nasEntries.empty())
+              Host().Focus().SetFocusById("player-nas-item-0");
+            else
+              Host().Focus().SetFocusById("player-nas-up");
+          });
+        });
+  }
+
+  void ActivateNasEntry(size_t index)
+  {
+    if (index >= m_nasEntries.size()) return;
+    const IVodApi::ServerDirEntry entry = m_nasEntries[index];
+    if (entry.isDir)
+    {
+      LoadNasDir(entry.path);
+      return;
+    }
+    if (m_nasMarkPath == entry.path) return;
+    m_nasMarkPath = entry.path;
+    const std::string mediaGuid = m_record.mediaGuid;
+    if (mediaGuid.empty())
+    {
+      Host().ShowToast(L"还没有拿到 media_guid，无法添加");
+      m_nasMarkPath.clear();
+      return;
+    }
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    Host().ShowToast(L"正在添加字幕…");
+    Host().Context().vod.MarkNasSubtitleAsync(
+        mediaGuid, entry.path,
+        [this, queue, token, epoch, guid](ApiResult result, SubtitleTrack track) {
+          queue->Post(0, [this, token, epoch, guid, result, track = std::move(track)]() {
+            m_nasMarkPath.clear();
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!result.transportOk || result.code != 0 || track.guid.empty())
+            {
+              Host().ShowToast(L"添加字幕失败");
+              FnTv::Log("UI 播放：NAS 字幕标记失败（code=%d）", result.code);
+              return;
+            }
+            m_subtitleTracks.push_back(track);
+            m_subtitleSelected = static_cast<int>(m_subtitleTracks.size()) - 1;
+            m_record.subtitleGuid = track.guid;
+            CloseNasBrowse();
+            Host().ShowToast(L"字幕已添加");
+            FnTv::Log("UI 播放：NAS 字幕已添加 %s", track.guid.c_str());
+          });
+        });
+  }
+
+  void LayoutNasBrowse()
+  {
+    Host().Focus().AddModal("player-nas-up",
+                            Rect{m_nasPanel.x + 40.0f, m_nasPanel.y + 40.0f, 200.0f, 60.0f},
+                            true,
+                            [this]() {
+                              if (m_nasPath.empty())
+                              {
+                                CloseNasBrowse();
+                                return;
+                              }
+                              const size_t pos = m_nasPath.find_last_of("/\\");
+                              std::string parent =
+                                  pos == std::string::npos ? std::string() : m_nasPath.substr(0, pos);
+                              LoadNasDir(parent);
+                            },
+                            {}, 12.0f);
+    Host().Focus().AddModal("player-nas-close",
+                            Rect{m_nasPanel.Right() - 240.0f, m_nasPanel.y + 40.0f, 200.0f, 60.0f},
+                            true, [this]() { CloseNasBrowse(); }, {}, 12.0f);
+    const float listTop = m_nasPanel.y + 40.0f + 60.0f + 24.0f;
+    const float rowH = 76.0f;
+    for (size_t i = 0; i < m_nasEntries.size(); ++i)
+    {
+      const Rect r{m_nasPanel.x + 40.0f, listTop + static_cast<float>(i) * rowH,
+                   m_nasPanel.w - 80.0f, rowH - 8.0f};
+      if (i < m_nasRects.size()) m_nasRects[i] = r;
+      else m_nasRects.push_back(r);
+      const size_t index = i;
+      Host().Focus().AddModal("player-nas-item-" + std::to_string(i), r, true,
+                              [this, index]() { ActivateNasEntry(index); }, {}, 12.0f);
+    }
+  }
+
+  void RenderNasBrowse(IDrawContext& dc)
+  {
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, Color::FromBytes(0, 0, 0, 0x99));
+    dc.FillRoundedRect(m_nasPanel, 32.0f, style::popBg);
+    TextStyle title = Text(28.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
+    dc.DrawText(m_nasPath.empty() ? L"NAS 文件" : Wide(m_nasPath),
+                Rect{m_nasPanel.x + 40.0f, m_nasPanel.y + 40.0f, 500.0f, 60.0f}, title);
+    auto drawButton = [&](const char* id, Rect r, const wchar_t* label) {
+      const bool focused = Host().Focus().IsFocused(id);
+      dc.FillRoundedRect(r, 12.0f, focused ? style::bgTabFocus : style::fillFill2);
+      TextStyle t = Text(24.0f, focused ? style::textTitleFix : style::textTitle, 400.0f,
+                         HAlign::Center, VAlign::Middle);
+      dc.DrawText(label, r, t);
+    };
+    drawButton("player-nas-up",
+               Rect{m_nasPanel.x + 40.0f, m_nasPanel.y + 40.0f, 200.0f, 60.0f},
+               m_nasPath.empty() ? L"关闭" : L"上一级");
+    drawButton("player-nas-close",
+               Rect{m_nasPanel.Right() - 240.0f, m_nasPanel.y + 40.0f, 200.0f, 60.0f}, L"关闭");
+    if (m_nasLoading)
+    {
+      TextStyle hint = Text(26.0f, style::textTips, 400.0f, HAlign::Center, VAlign::Middle);
+      dc.DrawText(L"加载中…", Rect{m_nasPanel.x, m_nasPanel.y + 400.0f, m_nasPanel.w, 60.0f}, hint);
+      return;
+    }
+    if (m_nasEntries.empty())
+    {
+      TextStyle hint = Text(26.0f, style::textTips, 400.0f, HAlign::Center, VAlign::Middle);
+      dc.DrawText(L"这个目录下没有可用的字幕文件",
+                  Rect{m_nasPanel.x, m_nasPanel.y + 400.0f, m_nasPanel.w, 60.0f}, hint);
+      return;
+    }
+    for (size_t i = 0; i < m_nasEntries.size() && i < m_nasRects.size(); ++i)
+    {
+      const Rect& r = m_nasRects[i];
+      const bool focused = Host().Focus().IsFocused("player-nas-item-" + std::to_string(i));
+      dc.FillRoundedRect(r, 12.0f, focused ? style::bgTabFocus : style::fillFill2);
+      const Color ink = focused ? style::textTitleFix : style::textTitle;
+      const IVodApi::ServerDirEntry& e = m_nasEntries[i];
+      IconStyle icon;
+      icon.size = 32.0f;
+      icon.color = ink;
+      dc.DrawIcon(e.isDir ? kIconFolder : kIconDownload,
+                  Rect{r.x + 24.0f, r.y + (r.h - 32.0f) * 0.5f, 32.0f, 32.0f}, icon);
+      TextStyle name = Text(26.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
+      dc.DrawText(Wide(e.filename), Rect{r.x + 80.0f, r.y, r.w - 100.0f, r.h}, name);
+    }
+  }
+
+  // ---- 长按删除外挂字幕（官方 `SubtitleDeleteDialog`，仅 `isExternal && !isPgs` 可删）----
+  void OpenSubDeleteDialog(int index)
+  {
+    if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return;
+    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(index)];
+    if (!track.isExternal || track.isPgs) return;
+    m_subDeleteOpen = true;
+    m_subDeleteIndex = index;
+    m_subDeletePanel = Rect{(kDesignWidth - 534.0f) * 0.5f, (1080.0f - 389.0f) * 0.5f, 534.0f,
+                            389.0f};
+    Host().Focus().PushModal("player-subdelete");
+    Host().Focus().SetFocusById("player-subdelete-confirm");
+  }
+
+  void CloseSubDeleteDialog()
+  {
+    if (!m_subDeleteOpen) return;
+    m_subDeleteOpen = false;
+    m_subDeleteIndex = -1;
+    Host().Focus().PopModal();
+  }
+
+  void ConfirmSubDelete()
+  {
+    if (m_subDeleteIndex < 0 || m_subDeleteIndex >= static_cast<int>(m_subtitleTracks.size()))
+    {
+      CloseSubDeleteDialog();
+      return;
+    }
+    const int index = m_subDeleteIndex;
+    const SubtitleTrack track = m_subtitleTracks[static_cast<size_t>(index)];
+    CloseSubDeleteDialog();
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    Host().Context().vod.DeleteSubtitleAsync(
+        track.guid, track.languageName,
+        [this, queue, token, epoch, guid, index, track](ApiResult result) {
+          queue->Post(0, [this, token, epoch, guid, index, track, result]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!result.transportOk || result.code != 0)
+            {
+              Host().ShowToast(L"删除字幕失败");
+              FnTv::Log("UI 播放：删除字幕失败（code=%d）", result.code);
+              return;
+            }
+            if (index >= 0 && index < static_cast<int>(m_subtitleTracks.size()) &&
+                m_subtitleTracks[static_cast<size_t>(index)].guid == track.guid)
+            {
+              m_subtitleTracks.erase(m_subtitleTracks.begin() + index);
+              // 当前选中的轨被删：回到「关闭」，并清进度上报的 guid。
+              if (m_subtitleSelected == index)
+              {
+                m_subtitleSelected = -1;
+                m_record.subtitleGuid = kCloseSubtitleGuid;
+                Host().Context().playback.SetSubtitleVisible(false);
+              }
+              else if (m_subtitleSelected > index)
+              {
+                --m_subtitleSelected;
+              }
+            }
+            Host().ShowToast(L"字幕已删除");
+            FnTv::Log("UI 播放：字幕已删除 %s", track.guid.c_str());
+          });
+        });
+  }
+
+  // 每帧注册（官方 `dialog_subtitle_delete.xml`：标题 24sp + 文件名 28sp 粗体最多 2 行 +
+  // 分隔线 + 删除/取消两个 68dp 胶囊）。
+  void LayoutSubDeleteDialog()
+  {
+    const Rect& p = m_subDeletePanel;
+    m_subDeleteConfirmRect = Rect{p.x + 32.0f, p.y + p.h - 32.0f - 68.0f * 2.0f - 6.0f,
+                                  p.w - 64.0f, 68.0f};
+    m_subDeleteCancelRect = Rect{p.x + 32.0f, p.y + p.h - 32.0f - 68.0f, p.w - 64.0f, 68.0f};
+    Host().Focus().AddModal("player-subdelete-confirm", m_subDeleteConfirmRect, true,
+                            [this]() { ConfirmSubDelete(); }, {}, 34.0f);
+    Host().Focus().AddModal("player-subdelete-cancel", m_subDeleteCancelRect, true,
+                            [this]() { CloseSubDeleteDialog(); }, {}, 34.0f);
+  }
+
+  void RenderSubDeleteDialog(IDrawContext& dc)
+  {
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, Color::FromBytes(0, 0, 0, 0x99));
+    dc.FillRoundedRect(m_subDeletePanel, 24.0f, style::popBg);
+    TextStyle title = Text(24.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+    dc.DrawText(L"删除字幕", Rect{m_subDeletePanel.x, m_subDeletePanel.y + 32.0f,
+                                  m_subDeletePanel.w, 36.0f},
+                title);
+    std::wstring name;
+    if (m_subDeleteIndex >= 0 &&
+        m_subDeleteIndex < static_cast<int>(m_subtitleTracks.size()))
+    {
+      const SubtitleTrack& t = m_subtitleTracks[static_cast<size_t>(m_subDeleteIndex)];
+      name = SubtitleRowTitle(t);
+      if (!t.title.empty()) name = Wide(t.title);
+    }
+    TextStyle sub = Text(28.0f, style::textDesc, style::weightBold, HAlign::Center, VAlign::Middle);
+    dc.DrawText(name,
+                Rect{m_subDeletePanel.x + 32.0f, m_subDeletePanel.y + 32.0f + 36.0f + 24.0f,
+                     m_subDeletePanel.w - 64.0f, 40.0f},
+                sub);
+    dc.FillRect(Rect{m_subDeletePanel.x + 32.0f, m_subDeletePanel.y + 389.0f - 32.0f - 68.0f * 2.0f - 6.0f - 29.0f,
+                     m_subDeletePanel.w - 64.0f, 1.0f},
+                style::fillFill3);
+    auto drawCapsule = [&](const char* id, Rect r, const wchar_t* label, bool danger) {
+      const bool focused = Host().Focus().IsFocused(id);
+      dc.FillRoundedRect(
+          r, 34.0f,
+          focused ? (danger ? Color::FromBytes(0xBF, 0x00, 0x23) : style::bgTabFocus)
+                  : style::fillFill2);
+      TextStyle t = Text(26.0f, focused && !danger ? style::textTitleFix : style::textTitle, 400.0f,
+                         HAlign::Center, VAlign::Middle);
+      dc.DrawText(label, r, t);
+    };
+    drawCapsule("player-subdelete-confirm", m_subDeleteConfirmRect, L"删除", true);
+    drawCapsule("player-subdelete-cancel", m_subDeleteCancelRect, L"取消", false);
+  }
+
 
   void CloseSubtitleSearch()
   {
@@ -3102,6 +3568,22 @@ public:
       RenderSubtitleAdjust(dc);
       return;
     }
+    // 其余字幕模态层（长按删除 / 添加字幕三按钮 / NAS 文件浏览器）。
+    if (m_subDeleteOpen)
+    {
+      RenderSubDeleteDialog(dc);
+      return;
+    }
+    if (m_subAddActionOpen)
+    {
+      RenderAddSubtitleAction(dc);
+      return;
+    }
+    if (m_nasBrowseOpen)
+    {
+      RenderNasBrowse(dc);
+      return;
+    }
 
     if (m_state == PlaybackState::Opening && m_durationMs == 0)
     {
@@ -3690,8 +4172,7 @@ public:
     const float listX = kSubtitlePadX + kSubtitleTileW + kSubtitleListGapX;
     const float listW = kDesignWidth - listX - kSubtitlePadX;
 
-    // 左列两个入口：坐标取 Layout 算好的屏幕矩形（`AddDrawerItem` 已把内容坐标换算成
-    // 「抽屉顶 + 滚动偏移」之后的屏幕坐标）。在这里按内容坐标重算，就会画到屏幕顶上去。
+    // 左列两个入口：坐标取 Layout 算好的屏幕矩形（左列按屏幕坐标注册、不随右栏滚动）。
     DrawSubtitleTile(dc, m_subtitleTileRects[0], L"选择字幕", !m_subtitleAdjustPage);
     DrawSubtitleTile(dc, m_subtitleTileRects[1], L"调整字幕", m_subtitleAdjustPage);
 
@@ -3712,10 +4193,19 @@ public:
         if (i >= m_drawerItemIds.size()) break;
         const std::string& id = m_drawerItemIds[i];
         const bool isAddRow = (id == "player-sub-add");
-        if (!isAddRow && id.rfind("player-subrow-", 0) != 0) continue;
-        const int index = isAddRow ? 0 : std::stoi(id.substr(14));
+        const bool isHintRow = (id == "player-sub-hint-edit");
+        if (!isAddRow && !isHintRow && id.rfind("player-subrow-", 0) != 0) continue;
         const Rect& r = m_drawerItemRects[i];
         const bool focused = Host().Focus().IsFocused(id);
+        if (isHintRow)
+        {
+          // 「长按编辑外挂字幕」提示：行本身无底色、不可聚焦，只画右侧提示标签
+          // （官方 `item_routine_resolution.xml` 的 `title_tips`，24sp、`text_tips` 色）。
+          TextStyle hint = Text(24.0f, style::textTips, 400.0f, HAlign::Right, VAlign::Middle);
+          dc.DrawText(L"长按编辑外挂字幕", Rect{r.x, r.y, r.w - 24.0f, r.h}, hint);
+          continue;
+        }
+        const int index = isAddRow ? 0 : std::stoi(id.substr(14));
         dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
         const Color ink = focused ? style::textTitleFix : style::textTitle;
         if (isAddRow)
@@ -4295,6 +4785,40 @@ public:
     (void)ctx;
     // 播完页 / 错误页是整页覆盖：方向键归焦点系统（三个按钮间的几何导航）。
     if (m_endPanel || !m_error.empty()) return false;
+    // ---- 长按列表行删除外挂字幕（官方 `AS.java` 的长按 → `SubtitleDeleteDialog`）----
+    // 焦点在 `player-subrow-N` 且该轨可删（isExternal && !isPgs）时，A/Enter 按住 ≥800ms
+    // 当长按；短按照常放行给焦点系统的激活。计时模式同账号页（AccountScreen::OnInput）。
+    if (!m_subDeleteOpen && (ev.key == Key::A || ev.key == Key::Enter))
+    {
+      const std::string& focused = Host().Focus().FocusedId();
+      if (focused.rfind("player-subrow-", 0) == 0)
+      {
+        const int index = std::atoi(focused.c_str() + 14);
+        if (index >= 0 && index < static_cast<int>(m_subtitleTracks.size()))
+        {
+          const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(index)];
+          if (track.isExternal && !track.isPgs)
+          {
+            if (ev.kind == InputKind::KeyDown)
+            {
+              m_subPressStart = std::chrono::steady_clock::now();
+              m_subPressing = true;
+              return false;
+            }
+            if (ev.kind == InputKind::KeyUp && m_subPressing)
+            {
+              m_subPressing = false;
+              const auto held = std::chrono::steady_clock::now() - m_subPressStart;
+              if (std::chrono::duration_cast<std::chrono::milliseconds>(held).count() >= 800)
+              {
+                OpenSubDeleteDialog(index);
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
     // ---- 快进/快退（官方 `TrimPlayerView.dispatchKeyEvent` + `x(keyCode, up)`）----
     // 入口只有两个：HUD 隐藏时的左右键（`cond_11` 的 ps0 分支）、HUD 可见且 seekbar
     // 聚焦时的左右键（seekBar 自己的 OnKeyListener）。其它情况左右键归焦点系统。
@@ -4476,6 +5000,32 @@ public:
       CloseSubtitleAdjust();
       return true;
     }
+    // 其余字幕模态层。
+    if (m_subDeleteOpen)
+    {
+      CloseSubDeleteDialog();
+      return true;
+    }
+    if (m_subAddActionOpen)
+    {
+      CloseAddSubtitleAction();
+      return true;
+    }
+    if (m_nasBrowseOpen)
+    {
+      // B 在 NAS 浏览器里：先回上一级，到根目录才关闭（官方 `NasSubtitleFileRootView`
+      // 的 OnBackKeyListener 同语义）。
+      if (!m_nasPath.empty())
+      {
+        const size_t pos = m_nasPath.find_last_of("/\\");
+        LoadNasDir(pos == std::string::npos ? std::string() : m_nasPath.substr(0, pos));
+      }
+      else
+      {
+        CloseNasBrowse();
+      }
+      return true;
+    }
     if (m_infoPanel)
     {
       // 「播放信息」浮层：A/B 都只关浮层（官方 `lt_video_info` 是 popup）。
@@ -4568,6 +5118,10 @@ public:
            " subos=" + std::to_string(m_subtitleOffsetMs) +
            " subsearch=" + (m_subSearchOpen ? "1" : "0") +
            " subdlg=" + std::to_string(m_subAdjustDialog) +
+           " subadd=" + (m_subAddActionOpen ? "1" : "0") +
+           " subdel=" + (m_subDeleteOpen ? "1" : "0") +
+           " subnas=" + (m_nasBrowseOpen ? "1" : "0") +
+           " subadmin=" + std::to_string(m_isAdmin) +
            // 播放信息面板：开关、是否有播放层快照、转码统计是否已请求/已回包、
            // 本帧是否真的画了面板（HUD 收起后状态与绘制曾经不一致）
            " info=" + (m_infoPanel ? "1" : "0") +
@@ -5123,6 +5677,28 @@ private:
   Rect m_subAdjustPanel{};
   std::vector<Rect> m_subAdjustRows;  // 大小/重置的行矩形
   Rect m_subSearchLangRect{};
+  // 长按删除外挂字幕（官方 `dialog_subtitle_delete.xml`，长按列表行触发）。
+  bool m_subDeleteOpen = false;
+  int m_subDeleteIndex = -1;
+  Rect m_subDeletePanel{};
+  Rect m_subDeleteConfirmRect{};
+  Rect m_subDeleteCancelRect{};
+  std::chrono::steady_clock::time_point m_subPressStart{};
+  bool m_subPressing = false;
+  // 「添加字幕」管理员分支（官方 `AddSubtitleActionDialog`）：非管理员直接进搜索，
+  // 管理员先弹三按钮（搜索 / 添加 NAS 文件 / 取消）。
+  bool m_subAddActionOpen = false;
+  Rect m_subAddActionPanel{};
+  // -1 = 还不知道；进入播放页后首次点「添加字幕」时拉一次 /user/info。
+  int m_isAdmin = -1;
+  // NAS 字幕文件浏览器（官方 `NasSubtitleFileRootView`，走 `server/path`）。
+  bool m_nasBrowseOpen = false;
+  bool m_nasLoading = false;
+  std::string m_nasPath;  // 当前目录（空 = 根）
+  std::string m_nasMarkPath;  // 正在标记的文件（防连点）
+  std::vector<IVodApi::ServerDirEntry> m_nasEntries;
+  std::vector<Rect> m_nasRects;
+  Rect m_nasPanel{};
   std::string m_url;                                     // 当前起播地址（重播/重试用）
   std::vector<std::pair<std::string, std::string>> m_headers;
   std::string m_seasonGuid;                              // 季 guid（只来自 play/info 的 parent_guid）

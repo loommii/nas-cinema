@@ -104,6 +104,7 @@ public:
   void DeleteSubtitleAsync(std::string const& subtitleGuid, std::string const& label,
                            ResultCallback cb) override;
   void FetchSubtitleFileAsync(std::string const& subtitleGuid, SubtitleFileCallback cb) override;
+  void ListServerPathAsync(std::string const& path, ServerPathCallback cb) override;
   void ResetSubtitleAsync(std::string const& playLink, int64_t startTimestampMs,
                           int subtitleIndex, SubtitleResetCallback cb) override;
 

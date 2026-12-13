@@ -4,6 +4,7 @@
 // 偏离说明见头文件顶部。
 #include "kodi/player/subtitles/DVDSubtitleTagSami.h"
 
+#include "kodi/player/subtitles/DVDSubtitleStream.h"
 #include "kodi/platform/StringUtils.h"
 
 #include <algorithm>
@@ -279,4 +280,55 @@ void CDVDSubtitleTagSami::CloseTag(std::string& text)
     text += "{\\c}";
   }
   m_flag[FLAG_LANGUAGE] = false;
+}
+
+void CDVDSubtitleTagSami::LoadHead(CDVDSubtitleStream* samiStream)
+{
+  bool inSTYLE = false;
+  std::regex reg;
+  try
+  {
+    // Kodi 原文：RegComp("\\.([a-z]+)[ \t]*\\{[ \t]*name:([^;]*?);[ \t]*lang:([^;]*?);[ "
+    //                    "\t]*SAMIType:([^;]*?);[ \t]*\\}")
+    reg = std::regex(
+        "\\.([a-z]+)[ \t]*\\{[ \t]*name:([^;]*?);[ \t]*lang:([^;]*?);[ "
+        "\t]*SAMIType:([^;]*?);[ \t]*\\}");
+  }
+  catch (const std::regex_error&)
+  {
+    return;
+  }
+
+  std::string line;
+  while (samiStream->ReadLine(line))
+  {
+    StringUtils::Trim(line);
+
+    if (StringUtils::EqualsNoCase(line, "<BODY>"))
+      break;
+    if (inSTYLE)
+    {
+      if (StringUtils::EqualsNoCase(line, "</STYLE>"))
+        break;
+
+      std::smatch m;
+      if (std::regex_search(line, m, reg))
+      {
+        SLangclass lc;
+        lc.ID = m[1].str();
+        lc.Name = m[2].str();
+        lc.Lang = m[3].str();
+        lc.SAMIType = m[4].str();
+        StringUtils::Trim(lc.Name);
+        StringUtils::Trim(lc.Lang);
+        StringUtils::Trim(lc.SAMIType);
+        m_Langclass.push_back(lc);
+      }
+    }
+    else
+    {
+      if (StringUtils::EqualsNoCase(line, "<STYLE TYPE=\"text/css\">"))
+        inSTYLE = true;
+    }
+  }
 }
