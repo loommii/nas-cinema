@@ -834,6 +834,42 @@ struct PopProbeState
 };
 PopProbeState g_popProbe;
 
+// ResetRoot 用例（账号页「添加用户/切换服务器」→ 登录成功后重建栈到首页）：
+// 断言清栈时每屏都收到 OnLeave、旧屏不当场析构、栈深度收敛为 1、新根屏 OnEnter 已跑。
+// 「当不当场析构」用 inReset 窗口判定：ResetRoot 调用期间析构 ≈ 当场析构。
+struct ResetProbeState
+{
+  int leaves = 0;
+  bool inReset = false;
+  bool destroyedDuringReset = false;
+  bool screenDestroyed = false;
+};
+ResetProbeState g_resetProbe;
+
+class DemoResetScreen final : public TreeScreen
+{
+public:
+  ~DemoResetScreen() override
+  {
+    g_resetProbe.screenDestroyed = true;
+    if (g_resetProbe.inReset) g_resetProbe.destroyedDuringReset = true;
+  }
+  std::string_view Id() const override { return "demo-reset"; }
+  char const* DebugName() const override { return "重建栈屏"; }
+
+  void OnEnter(ScreenContext&, ScreenParams const&) override
+  {
+    m_root = std::make_unique<Panel>();
+    m_root->SetId("root");
+    m_root->hasBackground = true;
+    m_root->background = style::bgContent2;
+    auto label = std::make_unique<TextBlock>(L"reset-root");
+    label->width = 1200.0f;
+    m_root->AddChild(std::move(label));
+  }
+  void OnLeave(ScreenContext&) override { ++g_resetProbe.leaves; }
+};
+
 class DemoPopScreen final : public TreeScreen
 {
 public:
@@ -988,6 +1024,7 @@ int main()
   registry.Register("demo-detail", []() { return std::make_unique<DemoDetailScreen>(); }, false);
   registry.Register("demo-about", []() { return std::make_unique<DemoAboutScreen>(); }, false);
   registry.Register("demo-pop", []() { return std::make_unique<DemoPopScreen>(); }, false);
+  registry.Register("demo-reset", []() { return std::make_unique<DemoResetScreen>(); }, false);
 
   if (!host.InitForTest(factory, services, *bridge, input, textInput))
   {
@@ -1183,6 +1220,34 @@ int main()
     Check(std::strcmp(host.CurrentScreenName(), "demo-list") == 0, "自毁屏退出后回到列表");
     // 上面那次 Frame 的末尾已跑过 DrainRetired：延迟一帧，不是泄漏。
     Check(g_popProbe.screenDestroyed, "帧末排空：屏对象已释放（延迟析构不漏）");
+  }
+
+  // ResetRoot：清空整栈后重建（账号页登录成功后的「finish()+startActivity」等价物）。
+  {
+    host.Nav().Push("demo-detail", ScreenParams{});
+    host.Nav().Push("demo-reset", ScreenParams{});
+    host.Input();
+    host.Frame(1.0 / 60.0);
+    const size_t depthBefore = host.Nav().Depth();
+    Check(depthBefore == 3, "ResetRoot 用例：栈深度 3（列表/详情/重建屏）");
+    g_resetProbe = ResetProbeState{};
+
+    const bool ok = [&]() {
+      g_resetProbe.inReset = true;
+      const bool result = host.Nav().ResetRoot("demo-list", ScreenParams{});
+      g_resetProbe.inReset = false;
+      return result;
+    }();
+    Check(ok, "ResetRoot 返回 true");
+    Check(host.Nav().Depth() == 1, "ResetRoot 后栈深度收敛为 1");
+    Check(std::strcmp(host.CurrentScreenName(), "demo-list") == 0, "ResetRoot 新根屏已就位");
+    Check(g_resetProbe.leaves == 1, "ResetRoot：旧顶屏收到 OnLeave");
+    Check(!g_resetProbe.destroyedDuringReset,
+          "ResetRoot 不当场析构旧屏（延迟到帧末，理由同 Pop）");
+    host.Input();
+    host.Frame(1.0 / 60.0); // 帧末 DrainRetired
+    Check(g_resetProbe.screenDestroyed,
+          "ResetRoot 帧末排空：旧屏已释放（延迟析构不漏）");
   }
 
   // 文本输入：编辑会话、字符/退格、提交、取消（不回滚）、遮挡区回调。

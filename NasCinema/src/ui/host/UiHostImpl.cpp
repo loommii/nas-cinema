@@ -276,7 +276,9 @@ bool UiHostImpl::InitInternal(DX::DeviceResources* resources, IDrawContextFactor
       FnTv::Log("UI：token 失效（code=-2），清会话并回登录页");
       if (m_watched) m_watched->Clear();
       if (m_session) m_session->ClearToken();
-      if (m_nav) m_nav->Replace("login", ScreenParams{});
+      // 重建整个栈：Replace 会把已无 token 的旧首页垫在登录页下面，
+      // 用户按 B 退回后所有请求空 token 失败、又不会再触发 -2 清理，只能杀进程。
+      if (m_nav) m_nav->ResetRoot("login", ScreenParams{});
     });
   });
 

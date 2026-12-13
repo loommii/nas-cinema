@@ -46,6 +46,9 @@ public:
   bool PushRoot(std::unique_ptr<Screen> screen, ScreenParams params = {});
   bool Pop(); // false = 栈底（调用方退出应用）
   bool Replace(std::string_view id, ScreenParams params = {});
+  // 清空整栈后以 id 重建根屏（等价官方登录成功后 finish()+startActivity 重建界面栈）。
+  // 账号页「添加用户 / 切换服务器」用它把栈收敛成单屏，避免旧屏压在新首页底下。
+  bool ResetRoot(std::string_view id, ScreenParams params = {});
 
   Screen* Top();
   Screen const* Top() const;

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // 账号管理（C# AccountPage）：标题 48sp @96,96；切换服务器胶囊；服务器名/IP；账号卡 320×440。
-// 差异：C# 的长按 OK 退出在纯 CoreWindow 宿主里拿不到 A 长按，改成可聚焦的「退出登录」按钮
-// 并移除账号确认框；账号切换缺 token（契约 IAccountBook 只列用户名）。
+// 多账号语义对齐官方 AccountManagerActivity：
+//   · 添加用户 = 带当前服务器打开登录页，登录成功由登录页重建栈进首页；
+//   · 切换账号 = 簿记里有 token 直接换会话，没有则打开登录页重新登；
+//   · 退出登录 = 登出接口 + 从本地簿记删除该账号，还有其它账号就留在本页。
+// 差异：C# 的长按 OK 退出在纯 CoreWindow 宿主里拿不到 A 长按，改成可聚焦的「退出登录」按钮。
 #include "ui/framework/Focus.h"
 #include "ui/framework/FocusZoom.h"
 #include "ui/framework/Navigation.h"
@@ -49,7 +52,9 @@ public:
     m_token = std::make_shared<AsyncToken>();
     ++m_epoch;
     m_accounts = ctx.accounts.List(ctx.session.Host());
-    m_current = ctx.session.User();
+    // 没有 token 时会话里的 user 只是「上次是谁」（ClearToken 保留 host/user，N2），
+    // 不是当前账号：退出登录后若把它当 current，会把它塞回列表并标成「当前账号」。
+    m_current = ctx.session.HasToken() ? ctx.session.User() : std::string();
     // 用 dev-session 免登录进来的账号不在 AccountStore 里，但它是当前账号，卡片必须显示。
     if (!m_current.empty() &&
         std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
@@ -60,19 +65,51 @@ public:
     m_dialogOpen = false;
     m_error.clear();
     m_status.clear();
+    RefreshServerConfig();
+    RefreshUserInfo();
+    FnTv::Log("UI 账号：进入（%zu 个账号，当前 %s）", m_accounts.size(), m_current.c_str());
+  }
 
+  // 从登录子屏返回（Pop 会调 OnResume）：账号列表可能多了新账号 / 少了退出掉的，
+  // 当前账号也可能变了（切服务器场景由登录页重建栈，不会回到这里；添加用户会）。
+  void OnResume(ScreenContext& ctx) override
+  {
+    m_accounts = ctx.accounts.List(ctx.session.Host());
+    m_current = ctx.session.HasToken() ? ctx.session.User() : std::string();
+    if (!m_current.empty() &&
+        std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
+      m_accounts.insert(m_accounts.begin(), m_current);
+    m_autoFocus = true;
+    FnTv::Log("UI 账号：返回刷新 current=%s accounts=%zu", m_current.c_str(), m_accounts.size());
+    RefreshServerConfig();
+    RefreshUserInfo();
+  }
+
+  void RefreshServerConfig()
+  {
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string host = ctx.session.Host();
-    ctx.vod.GetServerConfigAsync(host, [this, queue, token, epoch](ApiResult result,
-                                                                  std::string name) {
+    const std::string host = Host().Context().session.Host();
+    if (host.empty()) return;
+    Host().Context().vod.GetServerConfigAsync(host, [this, queue, token, epoch](
+                                                        ApiResult result, std::string name) {
       queue->Post(0, [this, token, epoch, result, name = std::move(name)]() {
         if (!token->alive || epoch != m_epoch) return;
         if (result.transportOk && result.code == 0) m_serverName = name;
       });
     });
-    ctx.vod.GetUserInfoAsync([this, queue, token, epoch](ApiResult result, UserInfo info) {
+  }
+
+  void RefreshUserInfo()
+  {
+    // 没有 token 时 /user/info 必然 401：退出登录后重进本页不必再打一次。
+    if (!Host().Context().session.HasToken()) return;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    Host().Context().vod.GetUserInfoAsync([this, queue, token, epoch](ApiResult result,
+                                                                     UserInfo info) {
       queue->Post(0, [this, token, epoch, result, info]() {
         if (!token->alive || epoch != m_epoch) return;
         if (result.transportOk && result.code == 0)
@@ -82,7 +119,6 @@ public:
         }
       });
     });
-    FnTv::Log("UI 账号：进入（%zu 个账号，当前 %s）", m_accounts.size(), m_current.c_str());
   }
 
   void OnLeave(ScreenContext& ctx) override
@@ -94,6 +130,17 @@ public:
 
   void Frame(ScreenContext&, double dtSeconds) override
   {
+    // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）：
+    // 打开该服务器的登录页，登录成功后由登录页重建栈进新服务器首页。
+    if (Pending().valid)
+    {
+      PendingServer pending = TakePendingServer();
+      FnTv::Log("UI 账号：切换服务器 → %s，打开登录页", pending.host.c_str());
+      ScreenParams params;
+      params.extra.emplace_back("host", pending.host);
+      Host().Nav().Push("login", std::move(params));
+      return;
+    }
     if (!m_status.empty())
     {
       m_statusSeconds += dtSeconds;
@@ -228,8 +275,11 @@ public:
         const auto held = std::chrono::steady_clock::now() - m_pressStart;
         if (std::chrono::duration_cast<std::chrono::milliseconds>(held).count() >= 800)
         {
-          FnTv::Log("UI 账号：长按 OK → 打开账号对话框");
-          OpenDialog(DialogKind::Remove, m_current);
+          // 目标必须是聚焦卡片对应的账号：固定用 m_current 会在别的卡上长按却删掉当前账号。
+          const std::string prefix = "account-card-";
+          const std::string& focusedId = Host().Focus().FocusedId();
+          if (focusedId.rfind(prefix, 0) == 0)
+            OpenDialog(DialogKind::Remove, focusedId.substr(prefix.size()));
           return true;
         }
       }
@@ -273,9 +323,12 @@ private:
 
   void AddAccount()
   {
-    // 官方「添加用户」卡走 `ScanDeviceActivity`（同服务器再登一个账号，不换服务器）；
-    // 我们的登录页承担同一职责，但会替换当前会话，所以先给明确提示而不是静默失败。
-    ShowStatus(L"添加账号：请退出后在登录页登录第二个账号");
+    // 官方「添加用户」卡：带当前服务器打开登录页（`C2064pr.G`），扫码/密码都行；
+    // 登录成功后由登录页重建栈直接进新首页，本页随之销毁（等价官方 finish()+MainActivity）。
+    FnTv::Log("UI 账号：添加用户 → 打开登录页（服务器 %s）", Host().Context().session.Host().c_str());
+    ScreenParams params;
+    params.extra.emplace_back("host", Host().Context().session.Host());
+    Host().Nav().Push("login", std::move(params));
   }
 
   // 官方：卡片或卡片内按钮激活 → LogoutDialog（当前账号）/ 切换确认（其它账号）。
@@ -316,23 +369,32 @@ private:
     }
   }
 
-  // 官方「切换到该账号」：簿记里有该账号 token 就直接换会话，否则引导重新登录
-  // （`W1.f` 里 token 为空走 `G()` = 扫码/登录页）。
+  // 官方「切换到该账号」：簿记里有该账号 token 就直接换会话，否则回登录页重新登
+  //（`W1.f` 里 token 为空走 `G()` = 登录页）。
   void SwitchAccount(std::string const& user)
   {
     const std::string host = Host().Context().session.Host();
     const std::string token = Host().Context().accounts.TokenFor(host, user);
     if (token.empty())
     {
-      ShowStatus(L"该账号需要重新登录（本机没有它的登录凭据）");
-      FnTv::Log("UI 账号：切换 %s 失败（簿记无 token）", user.c_str());
+      // 直接进登录页，不再弹状态条：它会被随后的 Push 立刻盖掉，用户什么也看不到；
+      // 日志足够定位。
+      FnTv::Log("UI 账号：切换 %s 失败（簿记无 token），打开登录页重新登录", user.c_str());
+      AddAccount();
       return;
     }
     Host().Context().session.Set(host, user, token);
+    // 已看覆盖层属于「本次会话」：不清的话上一个账号的标记会带进新账号。
+    Host().Context().watched.Clear();
     FnTv::Log("UI 账号：已切换到 %s", user.c_str());
-    Host().Nav().Replace("home", ScreenParams{});
+    // 重建栈而不是 Replace：账号页压在首页上，只替换栈顶会留下旧首页（官方同样重建 MainActivity）。
+    Host().Nav().ResetRoot("home", ScreenParams{});
   }
 
+  // 官方 Z1（LogoutDialog 确认，当前账号）：登出接口 + 从本地簿记删除该账号；
+  // 还有其它账号就留在本页并刷新列表，没有了才回登录流程（官方此时 finish() → G()）。
+  // 清 token 与删簿记由 VodApi::LogoutAsync 在回包里成对完成 —— 不依赖本回调，
+  // 用户确认后立刻按 B 离开账号页也会正确删掉（否则会留下「token 已清、簿记还是死 token」）。
   void Logout()
   {
     auto token = m_token;
@@ -346,9 +408,27 @@ private:
         if (!result.transportOk || result.code != 0)
           FnTv::Log("UI 账号：退出登录接口失败（transport=%d code=%d），仍清本地会话",
                     result.transportOk ? 1 : 0, result.code);
-        Host().Context().session.ClearToken();
-        FnTv::Log("UI 账号：已退出登录，回登录页");
-        Host().Nav().Replace("login", ScreenParams{});
+        const std::string host = Host().Context().session.Host();
+        // 已看覆盖层属于「本次会话」：退出登录按契约清空，防止带进下一个登录的账号。
+        Host().Context().watched.Clear();
+        m_current.clear();
+
+        m_accounts = Host().Context().accounts.List(host);
+        if (m_accounts.empty())
+        {
+          FnTv::Log("UI 账号：已退出登录，无其它账号，回登录页");
+          // 不能只 Replace 栈顶：旧首页会垫在登录页下面，且它没有 token（空 token 的 -2
+          // 不会触发「token 失效」清理，会永久停在「读取媒体库失败」）。
+          Host().Nav().ResetRoot("login", ScreenParams{});
+          return;
+        }
+        FnTv::Log("UI 账号：已退出登录，剩余 %zu 个账号，留在账号页", m_accounts.size());
+        Host().ShowToast(L"已退出当前账号");
+        // 栈里压着的旧首页已经没有 token（空 token 的 -2 不会触发「token 失效」清理，
+        // 会永久停在「读取媒体库失败」）。把栈收敛成「登录页垫底 + 新的账号页」：
+        // B 退回登录可直接重新登录，切账号仍走 ResetRoot(home)。
+        Host().Nav().ResetRoot("login", ScreenParams{});
+        Host().Nav().Push("account", ScreenParams{});
       });
     });
   }

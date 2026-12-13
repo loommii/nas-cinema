@@ -775,6 +775,8 @@ void TestVodApi()
   Check(storage.values[ui::services::kKeyHost] == "http://192.168.1.10:45346",
         "底层存储沿用 C# 的带 scheme 形态");
   Check(storage.values[ui::services::kKeyToken] == "tok1", "token 已保存");
+  CheckEq(storage.values[ui::services::kKeyKnownAccounts],
+          "http://192.168.1.10:45346|alice|tok1|1", "密码登录写账号簿记（规范名 + admin）");
 
   // 每请求重签 + 请求头：用记录下来的 nonce/timestamp 重算签名。
   api->GetUserInfoAsync([](ui::ApiResult, ui::UserInfo) {});
@@ -2083,6 +2085,122 @@ void TestAccountBookToken()
         "旧 Add(host,user) 不会写无 token 的账号");
 }
 
+// ---------------- 4c) 登录收尾：规范用户名 + 账号簿记 ----------------
+
+void TestLoginFinish()
+{
+  Section("登录收尾（/user/info 规范用户名 + 账号簿记）");
+  const std::string host = "192.168.1.10:45346";
+
+  // A) 扫码轮询 Success + user/info 成功 → 会话与簿记都是服务端用户名。
+  {
+    MemoryStorage storage;
+    TestServices services(storage);
+    auto session = ui::CreateSession(services);
+    ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+    auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+    int userInfoCalls = 0;
+    services.http.handler = [&](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/logincode/") != std::string::npos)
+        return JsonResponse(0, "{\"status\":\"Success\",\"token\":\"tok-qr\"}");
+      if (request.url.find("/v/api/v1/user/info") != std::string::npos)
+      {
+        ++userInfoCalls;
+        return JsonResponse(0, "{\"username\":\"linjj\",\"is_admin\":1}");
+      }
+      return JsonResponse(0, "null");
+    };
+
+    int confirmed = 0;
+    api->PollQrLoginAsync(host, "ticket-1", [&](ui::QrLoginStatus status) {
+      if (status == ui::QrLoginStatus::Confirmed) ++confirmed;
+    });
+    Check(confirmed == 1, "扫码 Success 回 Confirmed");
+    Check(userInfoCalls == 1, "扫码 Success 后补取一次 user/info");
+    Check(session->User() == "linjj", "会话用户名取服务端规范名", session->User());
+    std::string storedUser;
+    storage.GetString(ui::services::kKeyUser, storedUser);
+    CheckEq(storedUser, "linjj", "fn_user 落盘为规范名");
+    CheckEq(storage.values[ui::services::kKeyKnownAccounts],
+            "http://192.168.1.10:45346|linjj|tok-qr|1", "扫码登录写账号簿记（含 admin）");
+  }
+
+  // B) 扫码轮询 Success + user/info 业务错误 → 仍 Confirmed，保留占位名，不写簿记。
+  {
+    MemoryStorage storage;
+    TestServices services(storage);
+    auto session = ui::CreateSession(services);
+    ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+    auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/logincode/") != std::string::npos)
+        return JsonResponse(0, "{\"status\":\"Success\",\"token\":\"tok-qr\"}");
+      if (request.url.find("/v/api/v1/user/info") != std::string::npos)
+        return JsonResponse(-1, "null", "Internal Error");
+      return JsonResponse(0, "null");
+    };
+
+    int confirmed = 0;
+    api->PollQrLoginAsync(host, "ticket-1", [&](ui::QrLoginStatus status) {
+      if (status == ui::QrLoginStatus::Confirmed) ++confirmed;
+    });
+    Check(confirmed == 1, "user/info 失败仍回 Confirmed（降级不阻断）");
+    Check(session->User() == "(扫码)", "user/info 失败保留占位名", session->User());
+    Check(session->HasToken(), "user/info 失败登录态仍在");
+    Check(storage.values.find(ui::services::kKeyKnownAccounts) == storage.values.end(),
+          "user/info 失败不写账号簿记（占位名不进库）");
+  }
+
+  // C) 兼容入口 LoginByQrAsync 走同一收尾。
+  {
+    MemoryStorage storage;
+    TestServices services(storage);
+    auto session = ui::CreateSession(services);
+    ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+    auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/logincode/") != std::string::npos)
+        return JsonResponse(0, "{\"status\":\"Success\",\"token\":\"tok-qr\"}");
+      if (request.url.find("/v/api/v1/user/info") != std::string::npos)
+        return JsonResponse(0, "{\"username\":\"linjj\",\"is_admin\":0}");
+      return JsonResponse(0, "null");
+    };
+
+    bool ok = false;
+    api->LoginByQrAsync(host, "payload-1", [&](ui::ApiResult result) {
+      ok = result.transportOk && result.code == 0;
+    });
+    Check(ok, "LoginByQrAsync 成功");
+    Check(session->User() == "linjj", "LoginByQrAsync 也取服务端规范名", session->User());
+    CheckEq(storage.values[ui::services::kKeyKnownAccounts],
+            "http://192.168.1.10:45346|linjj|tok-qr|0", "LoginByQrAsync 写账号簿记");
+  }
+
+  // D) 退出登录：清 token 与删簿记成对完成（不依赖 UI 回调是否被丢弃）。
+  {
+    MemoryStorage storage;
+    TestServices services(storage);
+    auto session = ui::CreateSession(services);
+    auto accounts = ui::CreateAccountBook(services);
+    ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+    auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+    services.http.handler = [](ui::HttpRequest const&) -> ui::HttpResponse {
+      return JsonResponse(0, "null");
+    };
+    session->Set(host, "alice", "tok-alice");
+    accounts->Add(host, "alice", "tok-alice");
+    accounts->Add(host, "bob", "tok-bob");
+
+    bool done = false;
+    api->LogoutAsync([&](ui::ApiResult) { done = true; });
+    Check(done, "LogoutAsync 回包");
+    Check(!session->HasToken(), "退出登录清掉 token");
+    CheckEq(storage.values[ui::services::kKeyKnownAccounts],
+            "http://192.168.1.10:45346|bob|tok-bob|0",
+            "退出登录从簿记删除该账号（其它账号保留）");
+  }
+}
+
 // ---------------- 包内静态资源（t94） ----------------
 
 void TestAssetLoader()
@@ -2239,6 +2357,7 @@ int main(int argc, char** argv)
   TestModels();
   TestStores();
   TestAccountBookToken();
+  TestLoginFinish();
   TestPosterLoader();
   TestAssetLoader();
   TestImages(lossyPath, losslessPath);

@@ -115,6 +115,11 @@ public:
   void TranscodeStatisAsync(std::string const& playLink, TranscodeStatisCallback cb) override;
 
 private:
+  // 登录成功后的统一收尾（官方 LoginViewModel.g 的等价物）：先落 token（补名失败也不能
+  // 丢登录态），再取 `/user/info` 拿服务端规范用户名；成功则重写会话并写账号簿记，
+  // 失败只降级（保留会话名、不写簿记），不阻断登录。
+  void FinishLoginAsync(std::string baseUrl, std::string token, std::string sessionUser,
+                        std::function<void()> done);
   // 统一的「发一个 JSON 请求 → 解析 → 鉴权失效判定 → 回调」管道。
   void EnsureGenreTableAsync();
   void MapGenreNames(std::vector<std::string>& genres) const;
