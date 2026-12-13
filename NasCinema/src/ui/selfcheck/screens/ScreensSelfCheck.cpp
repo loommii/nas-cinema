@@ -935,15 +935,19 @@ public:
     ticket.expiresInSec = 120;
     if (cb) cb(ApiResult{true, 0, {}, false}, ticket);
   }
-  void PollQrLoginAsync(std::string const&, std::string const&, QrStatusCallback cb) override
+  void PollQrLoginAsync(std::string const&, std::string const& ticket, QrStatusCallback cb) override
   {
+    // 按 ticket 计数：全局计数在「添加用户」等第二轮扫码用例里早已越过 3，
+    // 用例会跳过 Pending/Scanned 直接 Confirmed，测试顺序一变就挂。
+    const int polls = ++m_pollsByTicket[ticket];
     ++m_polls;
     if (!cb) return;
-    if (m_polls <= 1) cb(QrLoginStatus::Pending);
-    else if (m_polls == 2) cb(QrLoginStatus::Scanned);
+    if (polls <= 1) cb(QrLoginStatus::Pending);
+    else if (polls == 2) cb(QrLoginStatus::Scanned);
     else
     {
-      m_session.Set("stub-host:5667", "(扫码)", "stub-token");
+      // 模拟 #36 的登录收尾：真实用户名（服务端 /user/info）而不是占位符。
+      m_session.Set("stub-host:5667", "tester", "stub-token");
       cb(QrLoginStatus::Confirmed);
     }
   }
@@ -1591,6 +1595,8 @@ public:
 private:
   ISession& m_session;
   int m_polls = 0;
+  // 扫码轮询按 ticket 计数（见 PollQrLoginAsync）；m_polls 保留给「本进程总轮询数」类断言。
+  std::map<std::string, int> m_pollsByTicket;
   int m_cancels = 0;
 };
 
@@ -5165,7 +5171,27 @@ int main()
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"25-account-remove.png");
     PushKey(input, Key::B);
     Step(host, input);
-    LeaveScreen();
+
+    // #39 添加用户：卡片打开登录子屏（扫码 tab、绑定当前服务器）。
+    host.Focus().SetFocusById("account-add");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 2; ++i) Step(host, input);
+    Check(std::string(host.CurrentScreenName()) == "login", "添加用户 → 打开登录子屏");
+    auto* subLoginProbe = Probe(host);
+    Check(subLoginProbe && subLoginProbe->DebugState().find("host=stub-host:5667") !=
+                                 std::string::npos,
+          "登录子屏绑定当前服务器");
+    // 子屏扫码确认：登录成功重建栈进首页（账号页/旧首页全部出栈）。
+    for (int poll = 0; poll < 4; ++poll)
+    {
+      Step(host, input, 1.6);
+      Step(host, input);
+    }
+    std::printf("  after add-account login: screen=%s depth=%zu\n",
+                host.CurrentScreenName(), host.Nav().Depth());
+    Check(std::string(host.CurrentScreenName()) == "home", "添加用户登录成功 → 重建栈进首页");
+    Check(host.Nav().Depth() == 1, "添加用户登录成功：栈深度收敛为 1（不残留账号页）");
   }
 
   // 更多 / 关于：3 张卡一行（设置/版本更新/关于 NAS 影院）。

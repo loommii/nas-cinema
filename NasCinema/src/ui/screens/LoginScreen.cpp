@@ -125,7 +125,7 @@ public:
         ctx.vod.CancelQrLoginAsync(m_host, m_ticket);
         StartQr(ctx);
       }
-      else if (m_pollTimer >= 1.5 && !m_pollInFlight)
+      else if (m_pollTimer >= 1.0 && !m_pollInFlight)
       {
         m_pollTimer = 0.0;
         PollQr(ctx);
@@ -357,7 +357,11 @@ private:
         case QrLoginStatus::Confirmed:
           m_status = L"登录成功";
           FnTv::Log("UI 登录：扫码确认，进入首页");
-          Host().Nav().Replace("home", ScreenParams{});
+          // 新登录周期开始：上一个会话的已看覆盖层必须清掉（契约 IWatchedState）。
+          Host().Context().watched.Clear();
+          // 重建整个栈而不是只替换栈顶：本屏可能是账号页打开的登录子屏（添加用户/切换服务器），
+          // 只替换会留下「旧首页 + 账号页」压在新首页底下。语义对齐官方 finish()+startActivity。
+          Host().Nav().ResetRoot("home", ScreenParams{});
           break;
         case QrLoginStatus::Expired:
           FnTv::Log("UI 登录：二维码过期，重新生成");
@@ -455,7 +459,9 @@ private:
             {
               m_loginStatus = L"登录成功";
               FnTv::Log("UI 登录：账号密码登录成功，进入首页");
-              Host().Nav().Replace("home", ScreenParams{});
+              // 新登录周期开始：上一个会话的已看覆盖层必须清掉（契约 IWatchedState）。
+              Host().Context().watched.Clear();
+              Host().Nav().ResetRoot("home", ScreenParams{});
               return;
             }
             if (!result.transportOk)

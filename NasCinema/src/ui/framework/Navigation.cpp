@@ -114,6 +114,37 @@ bool Navigation::Replace(std::string_view id, ScreenParams params)
   return Push(id, std::move(params), true);
 }
 
+bool Navigation::ResetRoot(std::string_view id, ScreenParams params)
+{
+  std::unique_ptr<Screen> screen = m_registry.Create(id);
+  if (!screen) return false;
+  if (m_beforeChange) m_beforeChange();
+  m_focus.Clear();
+  // 旧屏全部走 OnLeave 再进延迟析构：本函数可能被栈顶屏的激活回调调用，
+  // 当场析构会连同调用栈上的屏一起释放（同 Pop 的延迟析构理由，见文件头）。
+  while (!m_stack.empty())
+  {
+    Entry leaving = std::move(m_stack.back());
+    m_stack.pop_back();
+    leaving.screen->OnLeave(m_host.Context());
+    m_retired.push_back(std::move(leaving.screen));
+  }
+  m_stack.clear();
+  Entry entry;
+  entry.id = std::string(id);
+  entry.screen = std::move(screen);
+  entry.params = std::move(params);
+  m_stack.push_back(std::move(entry));
+  Entry& current = m_stack.back();
+  current.screen->Attach(m_host);
+  current.screen->OnEnter(m_host.Context(), current.params);
+  const std::string_view initial = current.screen->InitialFocusId();
+  if (!initial.empty()) m_focus.SetFocusById(initial);
+  m_transition = false;
+  m_transitionT = 1.0f;
+  return true;
+}
+
 Screen* Navigation::Top()
 {
   return m_stack.empty() ? nullptr : m_stack.back().screen.get();

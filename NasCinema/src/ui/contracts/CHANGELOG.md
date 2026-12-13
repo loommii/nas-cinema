@@ -570,3 +570,16 @@
     同 URL 不同尺寸是不同缓存项与去重项，语义对齐官方 Glide 的 `EngineKey`。
   - 实现方影响：无（`PosterLoaderImpl` 已按此实现）。新增自测用例覆盖「卡住首个解码时
     不同尺寸各自起解码」，防止只改缓存键、忘记 inflight 的半修复。
+- **2026-12-13 登录收尾对齐官方（行为补全，签名不变）**
+  - 官方三条登录路径（密码 / 扫码轮询 / 扫码一次性 payload）共用同一收尾：先落 token，
+    再 `GET /v/api/v1/user/info` 取服务端规范用户名，然后写账号簿记。
+  - `LoginAsync` / `PollQrLoginAsync`（`Success`）/ `LoginByQrAsync` 现按此顺序执行：
+    用户名以服务端为准；`/user/info` 失败（断网等）时**不阻断登录**，保留占位名、不写簿记。
+  - 账号簿记（`known_accounts`）在登录成功时写入 `host|user|token|admin`，此前生产代码
+    没有任何写入点（「切换到该账号」因此永远缺 token）。
+  - 登录收尾里的 `/user/info` 按「抑制 token 失效」发送：刚签发的 token 撞上 -2 时不得
+    触发回登录屏、把刚建立的登录态清掉。
+  - `QrLoginStatus::Confirmed` 注释写明用户名可能退回占位符；文档里的轮询间隔 1.5 s 改为 1.0 s
+    （对齐官方 `Handler.postDelayed(1000)`）。
+  - 实现方影响：`ui/services/VodApi.*`；两个 fake（`ScreensSelfCheck.cpp` 的 `FakeVod`、
+    `FrameworkSelfCheck.cpp` 的 `StubVodApi`）无需改动（fake 自己管会话，不模拟收尾）。

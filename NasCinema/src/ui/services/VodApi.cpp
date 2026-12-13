@@ -10,6 +10,8 @@
 #include "ui/services/Stores.h"
 #include "ui/services/TextUtil.h"
 
+#include "Log.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -500,6 +502,42 @@ void VodApiImpl::SendBinary(std::string method, std::string path,
 
 // ---------------- 登录 ----------------
 
+void VodApiImpl::FinishLoginAsync(std::string baseUrl, std::string token,
+                                  std::string sessionUser, std::function<void()> done)
+{
+  // 先落 token：/user/info 失败（断网、服务端异常）时仍要能进首页，只是名字退回占位符。
+  // suppressAuthFailed：刚签发的 token 若撞上 -2，不能把刚建立的登录态清掉。
+  m_session.Set(baseUrl, sessionUser, token);
+  m_authGate.Reset();
+
+  auto self = this;
+  SendWith(baseUrl, "GET", "/v/api/v1/user/info", std::string(), true,
+           [self, baseUrl, token, done = std::move(done) ](ApiResult response) mutable {
+             // 这是一个额外的网络往返（最长 15 s）：期间用户可能在另一台服务器/另一个账号
+             // 完成了新的登录或退出。迟到响应只允许补名，不允许把新会话覆盖回旧登录。
+             const bool stillCurrent = (self->CurrentToken() == token);
+             if (response.Ok() && response.Data() && stillCurrent)
+             {
+               const std::string username = json::Str(response.Data(), "username");
+               if (!username.empty())
+               {
+                 // 服务端 username 是规范名（大小写/别名以它为准），重写会话并写账号簿记。
+                 // 扫码路径没有账号簿记写入点，这里补上，否则「切到该账号」永远缺 token。
+                 self->m_session.Set(baseUrl, username, token);
+                 AccountStore(self->m_services.Storage())
+                     .Add(baseUrl, username, token,
+                          json::Num(response.Data(), "is_admin") != 0.0);
+               }
+             }
+             else if (!stillCurrent)
+             {
+               FnTv::Log("登录收尾：/user/info 迟到（会话已被新的登录/退出改写），丢弃");
+             }
+             done();
+           },
+           true);
+}
+
 void VodApiImpl::LoginAsync(std::string const& host, std::string const& user,
                             std::string const& password, ResultCallback cb)
 {
@@ -538,21 +576,23 @@ void VodApiImpl::LoginAsync(std::string const& host, std::string const& user,
                                 return;
                               }
 
-                              self->m_session.Set(baseUrl, user, token);
-                              self->m_authGate.Reset();
-                              // 服务器名（sys/config）只是本地簿记，失败不影响登录。
-                              self->SendWith(
-                                  baseUrl, "GET", "/v/api/v1/sys/config", std::string(), true,
-                                  [self, baseUrl, cb  ](ApiResult config) mutable {
-                                    if (config.Ok() && config.Data())
-                                    {
-                                      std::string name = json::Str(config.Data(), "server_name");
-                                      if (!name.empty())
-                                        ServerStore(self->m_services.Storage())
-                                            .Add(baseUrl, name);
-                                    }
-                                    ApiResult success = MakeSuccess();
-                                    cb(ToUiResult(success));
+                              self->FinishLoginAsync(
+                                  baseUrl, token, user, [self, baseUrl, cb]() mutable {
+                                    // 服务器名（sys/config）只是本地簿记，失败不影响登录。
+                                    self->SendWith(
+                                        baseUrl, "GET", "/v/api/v1/sys/config", std::string(),
+                                        true, [self, baseUrl, cb](ApiResult config) mutable {
+                                          if (config.Ok() && config.Data())
+                                          {
+                                            std::string name =
+                                                json::Str(config.Data(), "server_name");
+                                            if (!name.empty())
+                                              ServerStore(self->m_services.Storage())
+                                                  .Add(baseUrl, name);
+                                          }
+                                          ApiResult success = MakeSuccess();
+                                          cb(ToUiResult(success));
+                                        });
                                   });
                             });
            });
@@ -621,9 +661,9 @@ void VodApiImpl::PollQrLoginAsync(std::string const& host, std::string const& ti
                  cb(ui::QrLoginStatus::Pending); // 已确认但 token 未到，继续轮询
                  return;
                }
-               self->m_session.Set(baseUrl, "(扫码)", token);
-               self->m_authGate.Reset();
-               cb(ui::QrLoginStatus::Confirmed);
+               // 与密码登录共用收尾：服务端规范用户名 + 写账号簿记；补名失败不阻断。
+               self->FinishLoginAsync(baseUrl, token, "(扫码)",
+                                      [cb]() mutable { cb(ui::QrLoginStatus::Confirmed); });
                return;
              }
              if (EqualsIgnoreCase(status, "Expired") || EqualsIgnoreCase(status, "Invalid"))
@@ -671,9 +711,10 @@ void VodApiImpl::LoginByQrAsync(std::string const& host, std::string const& payl
                cb(MakeUiFailure("已确认但服务器未返回 token", -16));
                return;
              }
-             self->m_session.Set(baseUrl, "(扫码)", token);
-             self->m_authGate.Reset();
-             cb(ToUiResult(MakeSuccess()));
+             // 兼容入口与轮询入口共用收尾（规范用户名 + 账号簿记）。
+             self->FinishLoginAsync(baseUrl, token, "(扫码)", [cb]() mutable {
+               cb(ToUiResult(MakeSuccess()));
+             });
            });
 }
 
@@ -692,9 +733,15 @@ void VodApiImpl::GetServerVersionAsync(std::string const& host,
 void VodApiImpl::LogoutAsync(ResultCallback cb)
 {
   auto self = this;
-  Send("POST", "/v/api/v1/user/logout", "{}", [self, cb  ](ApiResult response) mutable {
+  // 簿记删除与清 token 必须成对发生，且不能被 UI 生命周期挡住：用户在登出确认后立刻按 B
+  // 离开账号页时，屏的存活校验会丢弃回包，只留「token 已清、簿记还留着死 token」。
+  // 只删该账号条目（官方 HH.e），其它账号的免登录凭据保留。host/user 在清 token 前取。
+  const std::string host = CurrentBaseUrl();
+  const std::string user = m_session.User();
+  Send("POST", "/v/api/v1/user/logout", "{}", [self, cb, host, user](ApiResult response) mutable {
     // 与 C# AccountPage 一致：无论服务端是否成功，本地都清登录态（只删 token）。
     self->m_session.ClearToken();
+    if (!user.empty()) AccountStore(self->m_services.Storage()).Remove(host, user);
     cb(ToUiResult(response));
   });
 }

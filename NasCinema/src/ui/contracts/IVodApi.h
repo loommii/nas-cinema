@@ -667,7 +667,9 @@ enum class QrLoginStatus
 {
   Pending = 0,   // 等待扫码
   Scanned,       // 已扫码，等待手机端确认
-  Confirmed,     // 已确认且登录成功（此后 ISession 已写入）
+  // 已确认且登录成功：ISession 已写入。用户名已尽量取 `/user/info` 的服务端规范值，
+  // 取不到（断网/服务端异常）时退回占位符 `(扫码)`，不阻断登录。
+  Confirmed,
   Expired,       // 过期（屏应回到「重新生成二维码」）
   Cancelled,     // 本地取消
 };
@@ -763,11 +765,13 @@ public:
   virtual void SetAuthFailedHandler(std::function<void()> handler) = 0;
 
   // 连接/会话
+  // 成功后写入 ISession：token 先落盘，再补取 `/user/info` 的服务端规范用户名并写账号簿记；
+  // 补名失败不阻断（保留调用方给的用户名）。
   virtual void LoginAsync(std::string const& host, std::string const& user,
                           std::string const& password, ResultCallback cb) = 0;   // 成功后写入 ISession
   // 扫码登录第 1 步：向服务端申请一个 QR ticket（屏拿到 qrText 交给 IQrEncoder 画码）
   virtual void BeginQrLoginAsync(std::string const& host, QrTicketCallback cb) = 0;
-  // 扫码登录第 2 步：轮询状态（屏按 1.5 s 间隔轮询，直到 Confirmed/Expired/Cancelled；
+  // 扫码登录第 2 步：轮询状态（屏按 1.0 s 间隔轮询，直到 Confirmed/Expired/Cancelled；
   // 本地超时用 QrTicket::expiresInSec，超时后调 CancelQrLoginAsync 并停止轮询）
   virtual void PollQrLoginAsync(std::string const& host, std::string const& ticketId,
                                 QrStatusCallback cb) = 0;
