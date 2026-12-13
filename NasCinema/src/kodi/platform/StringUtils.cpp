@@ -84,4 +84,17 @@ int Replace(std::string& str, const std::string& oldStr, const std::string& newS
   }
   return count;
 }
+
+void Tokenize(const std::string& input, std::vector<std::string>& tokens,
+              const std::string& delimiters)
+{
+  tokens.clear();
+  std::string::size_type dataPos = input.find_first_not_of(delimiters);
+  while (dataPos != std::string::npos)
+  {
+    const std::string::size_type nextDelimPos = input.find_first_of(delimiters, dataPos);
+    tokens.push_back(input.substr(dataPos, nextDelimPos - dataPos));
+    dataPos = input.find_first_not_of(delimiters, nextDelimPos);
+  }
+}
 } // namespace StringUtils

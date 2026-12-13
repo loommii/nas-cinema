@@ -8,6 +8,8 @@
 #include "kodi/codec/DVDCodecs.h"
 #include "kodi/player/overlay/DVDOverlay.h"
 #include "kodi/player/overlay/DVDOverlayCodec.h"
+#include "kodi/player/overlay/DVDOverlayCodecFFmpeg.h"
+#include "kodi/player/overlay/DVDOverlayCodecSSA.h"
 #include "kodi/player/overlay/DVDOverlayCodecText.h"
 #include "kodi/player/subtitles/DVDFactorySubtitle.h"
 #include "kodi/player/subtitles/DVDSubtitleParser.h"
@@ -18,15 +20,15 @@
 #include <mutex>
 
 // Kodi 的 CDVDFactoryCodec::CreateOverlayCodec（DVDFactoryCodec.cpp:247-288）按 codec 选解码器。
-// 只接文本类（TEXT/SUBRIP/SSA 纯文本，统一走 libass 事件表）；ASS/SSA 原生
-// （DecodeHeader/DecodeDemuxPkt）与图像类（PGS/DVD/DVB）未接。
+// 文本类（TEXT/SUBRIP）走 libass 事件表（CDVDOverlayCodecText）；ASS/SSA 走
+// CDVDOverlayCodecSSA（DecodeHeader/DecodeDemuxPkt，NATIVE 样式）；其余（PGS/DVD/DVB
+// 等图像类）交给 ffmpeg 的 subtitle 解码器（CDVDOverlayCodecFFmpeg）。
 static std::unique_ptr<CDVDOverlayCodec> CreateOverlayCodec(CDVDStreamInfo& hint)
 {
   switch (hint.codec)
   {
     case AV_CODEC_ID_TEXT:
     case AV_CODEC_ID_SUBRIP:
-    case AV_CODEC_ID_SSA:
     {
       auto codec = std::make_unique<CDVDOverlayCodecText>();
       CDVDCodecOptions options;
@@ -34,8 +36,24 @@ static std::unique_ptr<CDVDOverlayCodec> CreateOverlayCodec(CDVDStreamInfo& hint
         return codec;
       return nullptr;
     }
-    default:
+    case AV_CODEC_ID_SSA:
+    case AV_CODEC_ID_ASS:
+    {
+      auto codec = std::make_unique<CDVDOverlayCodecSSA>();
+      CDVDCodecOptions options;
+      if (codec->Open(hint, options))
+        return codec;
       return nullptr;
+    }
+    default:
+    {
+      // 与 Kodi 同：其余一律尝试 ffmpeg 的 subtitle 解码器（PGS / DVD / DVB / TX3G…）。
+      auto codec = std::make_unique<CDVDOverlayCodecFFmpeg>();
+      CDVDCodecOptions options;
+      if (codec->Open(hint, options))
+        return codec;
+      return nullptr;
+    }
   }
 }
 
@@ -136,13 +154,8 @@ bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo hints)
   m_streaminfo = hints;
 
   // 这里只建内嵌流；外挂文件走 OpenFile（见头文件说明）。
-  if (hints.codec == AV_CODEC_ID_DVD_SUBTITLE)
-  {
-    // DVD 导航字幕不接（需要 CDVDDemuxSPU）。
-    CLog::Log(LOGERROR, "{} - DVD 导航字幕不移植（M2）", __FUNCTION__);
-    return false;
-  }
-
+  // DVD 导航字幕（AV_CODEC_ID_DVD_SUBTITLE）由 CDVDOverlayCodecFFmpeg 接管，
+  // 不再像 M2 那样直接拒绝。
   m_pOverlayCodec = CreateOverlayCodec(hints);
   if (m_pOverlayCodec)
   {

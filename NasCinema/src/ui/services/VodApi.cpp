@@ -1665,6 +1665,69 @@ void VodApiImpl::FetchSubtitleFileAsync(std::string const& subtitleGuid, Subtitl
              });
 }
 
+void VodApiImpl::ListServerPathAsync(std::string const& path, ServerPathCallback cb)
+{
+  JsonWriter writer;
+  writer.BeginObject();
+  writer.Key("path").String(path);
+  writer.EndObject();
+
+  SendPost("/v/api/v1/server/path", writer.Build(),
+           [cb = std::move(cb)](ApiResult response) mutable {
+             std::vector<ui::IVodApi::ServerDirEntry> entries;
+             if (response.Ok() && response.Data())
+             {
+               // 回包是 `AuthDirList[]`（官方 `VB.a`）。每个目录条目自己的 `files[]`
+               // 才是内容；根请求的数组元素就是授权目录，其 files[] 即根下列表。
+               auto collect = [&entries](ui::IJsonValue const& list) {
+                 if (!list.IsArray())
+                   return;
+                 for (size_t i = 0; i < list.Size(); ++i)
+                 {
+                   auto const& item = list.At(i);
+                   if (!item.IsObject())
+                     continue;
+                   ui::IVodApi::ServerDirEntry entry;
+                   entry.path = json::Str(&item, "path");
+                   entry.filename = json::Str(&item, "filename");
+                   entry.isDir = json::Flag(&item, "is_dir") || json::Flag(&item, "isRoot") ||
+                                 json::Flag(&item, "isSubRoot");
+                   if (entry.filename.empty() && !entry.path.empty())
+                   {
+                     const size_t pos = entry.path.find_last_of("/\\");
+                     entry.filename = pos == std::string::npos ? entry.path
+                                                               : entry.path.substr(pos + 1);
+                   }
+                   if (!entry.filename.empty())
+                     entries.push_back(std::move(entry));
+                 }
+               };
+
+               if (response.Data()->IsArray())
+               {
+                 // 数组元素可能是「授权目录」（内容在 files[]）或直接是条目。
+                 for (size_t i = 0; i < response.Data()->Size(); ++i)
+                 {
+                   auto const* files = response.Data()->At(i).Find("files");
+                   if (files && files->IsArray())
+                   {
+                     collect(*files);
+                     break;
+                   }
+                 }
+                 if (entries.empty())
+                   collect(*response.Data());
+               }
+               else if (response.Data()->IsObject())
+               {
+                 if (auto const* files = response.Data()->Find("files"))
+                   collect(*files);
+               }
+             }
+             cb(ToUiResult(response), std::move(entries));
+           });
+}
+
 void VodApiImpl::ResetSubtitleAsync(std::string const& playLink, int64_t startTimestampMs,
                                     int subtitleIndex, SubtitleResetCallback cb)
 {

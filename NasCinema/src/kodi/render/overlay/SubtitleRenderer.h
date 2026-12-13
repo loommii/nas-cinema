@@ -30,6 +30,7 @@
 // 不能写成 `struct ASS_Image;`（会与 ass.h 冲突，C2371 重定义）。
 typedef struct ass_image ASS_Image;
 class CDVDOverlayLibass;
+class CDVDOverlayImage;
 
 namespace OVERLAY
 {
@@ -83,6 +84,25 @@ private:
   // 对应 Kodi CRenderer::Convert / ConvertLibass
   void RenderElement(const SElement& e);
   bool ConvertLibass(CDVDOverlayLibass& o, double pts, int index);
+  // 图像类 overlay（PGS/DVD/DVB，对应 Kodi COverlayImageDX）：
+  // 调色板 + 索引位图 → RGBA 纹理 → 一张 quad，几何照 OverlayRenderer.cpp 的 ALIGN_VIDEO。
+  // CDVDOverlayImage 在全局命名空间（DVDOverlayImage.h），这里显式写 :: 避免在 OVERLAY 里被重解析。
+  bool RenderImageOverlay(::CDVDOverlayImage& o, double pts);
+  // 图像 overlay 的纹理缓存（按 overlay 的 textureid；PGS 每条字幕只出一次图）。
+  struct CachedImage
+  {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    int width{0};
+    int height{0};
+    float x{0.0f};      // 最终像素矩形（view 坐标）
+    float y{0.0f};
+    float w{0.0f};
+    float h{0.0f};
+  };
+  std::shared_ptr<CachedImage> BuildImage(::CDVDOverlayImage& o);
+  void DrawImage(const CachedImage& img, float frameWidth, float frameHeight);
+  std::map<unsigned long, std::shared_ptr<CachedImage>> m_imageCache;
 
   // 图集纹理 + 顶点缓冲的缓存（对应 Kodi 的 m_textureCache：ASS 每秒几十次重绘，
   // changes == 0 时直接复用，不重建纹理/顶点）。
@@ -114,6 +134,8 @@ private:
   std::shared_ptr<CachedQuads> BuildQuads(ASS_Image* images, float frameWidth, float frameHeight);
   void DrawQuads(const CachedQuads& cq, float frameWidth, float frameHeight);
   std::map<CacheKey, std::shared_ptr<CachedQuads>> m_textureCache;
+  // overlay 的 textureid 分配（对应 Kodi OverlayRenderer.cpp:578-581 的 m_textureid++）。
+  unsigned long m_textureidCounter{0};
   void ReleaseCache();
 
   CCriticalSection m_section;

@@ -24,6 +24,7 @@
 #include "kodi/player/ProcessInfo.h"
 #include "kodi/player/VideoPlayerSubtitle.h"
 #include "kodi/player/overlay/DVDOverlayContainer.h"
+#include "kodi/player/overlay/DVDOverlaySSA.h"
 #include "kodi/player/overlay/DVDOverlayText.h"
 #include "kodi/player/subtitles/DVDSubtitlesLibass.h"
 #include "kodi/player/subtitles/SubtitlesStyle.h"
@@ -302,6 +303,221 @@ int main()
     subtitle.CloseStream(true);
     delete processInfo;
     std::remove(srtPath);
+  }
+
+  // ---- 内嵌 ASS/SSA（M4：CDVDOverlayCodecSSA → DecodeHeader/DecodeDemuxPkt → NATIVE 渲染）
+  {
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+
+    // 一段最小的 ASS 头 + 一条样式。extradata 在内嵌流里就是这整块头。
+    static const char kAssHeader[] =
+        "[Script Info]\r\n"
+        "ScriptType: v4.00+\r\n"
+        "PlayResX: 1920\r\n"
+        "PlayResY: 1080\r\n"
+        "\r\n"
+        "[V4+ Styles]\r\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\n"
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,"
+        "1,2,1,2,10,10,20,1\r\n"
+        "\r\n"
+        "[Events]\r\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n";
+
+    CDVDStreamInfo hint;
+    hint.codec = AV_CODEC_ID_ASS;
+    hint.type = STREAM_SUBTITLE;
+    hint.uniqueId = 4;
+    hint.demuxerId = 0;
+    hint.source = STREAM_SOURCE_DEMUX;
+    const size_t headerSize = std::strlen(kAssHeader);
+    hint.extradataSize = static_cast<int>(headerSize);
+    hint.extradata = std::shared_ptr<uint8_t[]>(new uint8_t[headerSize]());
+    std::memcpy(hint.extradata.get(), kAssHeader, headerSize);
+
+    Check(subtitle.OpenStream(hint), "OpenStream(ASS)：extradata 建立 track");
+
+    // 两条 Dialogue 包。整行以 "Dialogue:" 开头时走按行切分分支（与 Kodi 同语义）；
+    // 时间以行内 Start/End 为准。
+    const char* dialogues[] = {
+        "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,ASS 第一条",
+        "Dialogue: 0,0:00:03.00,0:00:04.50,Default,,0,0,0,,ASS 第二条",
+    };
+    for (const char* line : dialogues)
+    {
+      DemuxPacket* pkt = MakeTextPacket(line, 0, DVD_NOPTS_VALUE);
+      subtitle.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pkt, false));
+    }
+
+    Check(container.GetSize() >= 1, "内嵌 ASS 产出 overlay（SSA 类型）",
+          "size=" + std::to_string(container.GetSize()));
+
+    VecOverlays* overlays = container.GetOverlays();
+    std::shared_ptr<CDVDOverlaySSA> ssaOverlay;
+    int eventCount = -1;
+    if (overlays && !overlays->empty())
+    {
+      ssaOverlay = std::dynamic_pointer_cast<CDVDOverlaySSA>((*overlays)[0]);
+      if (ssaOverlay && ssaOverlay->GetLibassHandler())
+        eventCount = ssaOverlay->GetLibassHandler()->GetNrOfEvents();
+    }
+    Check(ssaOverlay != nullptr, "overlay 是 CDVDOverlaySSA（NATIVE 路径）");
+    Check(eventCount == 2, "ASS 事件表有 2 条事件", "实际 " + std::to_string(eventCount));
+
+    subtitle.CloseStream(true);
+    delete processInfo;
+  }
+
+  // ---- 外挂 ASS 文件（DVDFactorySubtitle → CDVDSubtitleParserSSA → CreateTrack）
+  {
+    const char* assPath = "subtitle-selfcheck-tmp.ass";
+    {
+      FILE* f = std::fopen(assPath, "wb");
+      std::fputs(
+          "[Script Info]\n"
+          "ScriptType: v4.00+\n"
+          "PlayResX: 1920\n"
+          "PlayResY: 1080\n"
+          "\n"
+          "[V4+ Styles]\n"
+          "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+          "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+          "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+          "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,"
+          "0,1,2,1,2,10,10,20,1\n"
+          "\n"
+          "[Events]\n"
+          "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+          "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,外挂 ASS 第一条\n"
+          "Dialogue: 0,0:00:03.00,0:00:04.50,Default,,0,0,0,,外挂 ASS 第二条\n",
+          f);
+      std::fclose(f);
+    }
+
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+
+    Check(subtitle.OpenFile(assPath), "LoadSubtitleFile：解析 .ass 成功");
+
+    subtitle.Process(1.5 * DVD_TIME_BASE, 0.0);
+    Check(container.GetSize() >= 1, "外挂 ASS 在 1.5s 产出 overlay",
+          "size=" + std::to_string(container.GetSize()));
+
+    subtitle.CloseStream(true);
+    delete processInfo;
+    std::remove(assPath);
+  }
+
+  // ---- 其余文本格式（S2：DVDFactorySubtitle 嗅探 → 各自解析器 → libass 事件表）
+  // 每种格式一份 3 条字幕的临时文件，断言 OpenFile 成功 + 事件数。
+  {
+    struct FormatCase
+    {
+      const char* file;
+      const char* content;
+      const char* what;
+    };
+    // MicroDVD：{起始帧}{结束帧}正文（默认 25fps：25/50/75 帧 = 1/2/3 秒）
+    // MPL2：[起始][结束]正文（0.1s 单位）
+    // VPlayer：时:分:秒:正文（只有起点，靠下一行截断）
+    // SAMI：<SYNC START=毫秒>正文
+    const FormatCase cases[] = {
+        {"subtitle-selfcheck-tmp.microdvd",
+         "{25}{50}第一条\n"
+         "{75}{100}第二条\n"
+         "{125}{150}第三条\n",
+         "MicroDVD"},
+        {"subtitle-selfcheck-tmp.mpl2",
+         "[10][25]第一条\n"
+         "[30][45]第二条\n"
+         "[55][70]第三条\n",
+         "MPL2"},
+        {"subtitle-selfcheck-tmp.vplayer",
+         "0:00:01:第一条\n"
+         "0:00:03:第二条\n"
+         "0:00:05:第三条\n",
+         "VPlayer"},
+        {"subtitle-selfcheck-tmp.smi",
+         "<SAMI>\n"
+         "<HEAD>\n"
+         "<STYLE TYPE=\"text/css\">\n"
+         "</STYLE>\n"
+         "</HEAD>\n"
+         "<BODY>\n"
+         "<SYNC START=1000><P>第一条\n"
+         "<SYNC START=3000><P>第二条\n"
+         "<SYNC START=5000><P>第三条\n"
+         "<SYNC START=7000>&nbsp;\n"
+         "</BODY>\n"
+         "</SAMI>\n",
+         "SAMI"},
+    };
+
+    for (const auto& c : cases)
+    {
+      FILE* f = std::fopen(c.file, "wb");
+      std::fputs(c.content, f);
+      std::fclose(f);
+
+      CDVDOverlayContainer container;
+      CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+      CVideoPlayerSubtitle subtitle(&container, *processInfo);
+
+      Check(subtitle.OpenFile(c.file), (std::string("外挂解析成功：") + c.what).c_str());
+      subtitle.Process(1.5 * DVD_TIME_BASE, 0.0);
+      Check(container.GetSize() >= 1, (std::string("外挂产出 overlay：") + c.what).c_str(),
+            "size=" + std::to_string(container.GetSize()));
+
+      subtitle.CloseStream(true);
+      delete processInfo;
+      std::remove(c.file);
+    }
+
+    // 不支持的格式仍返回 nullptr（WebVTT）且不崩
+    const char* vttPath = "subtitle-selfcheck-tmp.vtt";
+    {
+      FILE* f = std::fopen(vttPath, "wb");
+      std::fputs("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n", f);
+      std::fclose(f);
+    }
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+    Check(!subtitle.OpenFile(vttPath), "WebVTT 仍未支持：返回 false");
+    subtitle.CloseStream(true);
+    delete processInfo;
+    std::remove(vttPath);
+  }
+
+  // ---- 图像类（PGS）解码器接线（S4：CDVDOverlayCodecFFmpeg）----
+  // 无编码器可生成 PGS 样本，这里验证「选了 ffmpeg 解码器 + 脏包不崩」；
+  // 真实 PGS 片源的上屏验收在 PC/Xbox 实机做（没有可脚本化的 PGS 生成工具）。
+  {
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+
+    CDVDStreamInfo hint;
+    hint.codec = AV_CODEC_ID_HDMV_PGS_SUBTITLE;
+    hint.type = STREAM_SUBTITLE;
+    hint.uniqueId = 5;
+    hint.demuxerId = 0;
+    hint.source = STREAM_SOURCE_DEMUX;
+    Check(subtitle.OpenStream(hint), "OpenStream(PGS)：由 ffmpeg subtitle 解码器接管");
+
+    // 脏包：不应崩（返回 OC_ERROR 或 OC_BUFFER 均可）。
+    DemuxPacket* pkt = MakeTextPacket("not-a-pgs-packet", 0, DVD_NOPTS_VALUE);
+    subtitle.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pkt, false));
+    Check(true, "PGS 脏包不崩");
+
+    subtitle.CloseStream(true);
+    delete processInfo;
   }
 
   std::printf("=== %s（%d 个失败）===\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
