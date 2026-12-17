@@ -20,7 +20,14 @@ using namespace std::chrono_literals;
 
 namespace
 {
-constexpr double kMaxCacheSeconds = 3.0; // Kodi MAX_CACHE_LEVEL
+// 对应上游 MAX_CACHE_LEVEL（ActiveAE.cpp:36）。这个数同时决定「起播要攒多少音频」：
+// CVideoPlayerAudio 的起播闸门是 cachetime >= cacheTotal * 0.75，所以 0.4 秒对应
+// 0.3 秒门槛。写成 3.0 会让门槛变成 2.25 秒——从接近片尾的位置续播时永远攒不满，
+// 音频线程不发 PLAYER_STARTED，视频线程就永久停在 SYNC_WAITSYNC 的 showVideo=0 上。
+constexpr double kMaxCacheSeconds = 0.4;
+// 对应上游 MAX_WATER_LEVEL。上游 GetMaxDelay 是 MAX_CACHE_LEVEL + MAX_WATER_LEVEL +
+// sink 缓存；起播闸门只看 cacheTotal，水位不能混进来，否则门槛再被抬高一倍。
+constexpr double kMaxWaterSeconds = 0.2;
 constexpr size_t kMaxOutBuffers = 10;    // 输出 FIFO 上限（10 × 20ms = 200ms）
 } // namespace
 
@@ -233,7 +240,9 @@ unsigned int CActiveAE::AddData(const uint8_t* const* data,
 
   std::unique_lock<CCriticalSection> lock(m_critSection);
 
-  // 内部暂存上限 = 3 秒输入；满了返回 0，让播放线程稍后再来（不阻塞）
+  // 内部暂存上限（对应上游 m_inputBuffers 的 MAX_CACHE_LEVEL 窗口）；满了返回 0，
+  // 让播放线程稍后再来（不阻塞）。它必须与 GetStreamCacheTotal 同源：起播闸门比的是
+  // 「已缓冲 / 总缓存」，池子比总缓存大时闸门永远到不了 100%，起播就永远不发生。
   const unsigned int maxFrames = static_cast<unsigned int>(m_inFormat.m_sampleRate * kMaxCacheSeconds);
   if (m_inFrames >= maxFrames)
     return 0;
@@ -444,7 +453,7 @@ double CActiveAE::GetStreamCacheTotal()
 double CActiveAE::GetStreamMaxDelay()
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
-  return kMaxCacheSeconds + m_sinkCacheTotal;
+  return kMaxCacheSeconds + kMaxWaterSeconds + m_sinkCacheTotal;
 }
 
 CAEStats CActiveAE::GetEngineStats()

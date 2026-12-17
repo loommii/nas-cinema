@@ -28,6 +28,37 @@ enum class PlaybackState
   Error,
 };
 
+// 起播字幕的三种合法状态。不要把“显示与否”和“是否允许内置字幕”压成一个 bool：
+// 外挂和关闭都要求内置字幕完全不参与本次起播，连强制轨也不能因可见标志而漏出。
+enum class SubtitleStartMode
+{
+  Default = 0, // 没有明确选择，采用播放器默认规则
+  Disabled,    // 不启用任何内置字幕（关闭，或选中的是外挂）
+  Embedded,    // 只打开 subtitleStream 指定的那一条，找不到也不退回默认
+};
+
+// 字幕控制面交给播放层的一次完整意图。播放层只在播放线程执行并回报，
+// 不再由 UI 分拆「先 SelectSubtitle(-1) 再 LoadSubtitleFile」这类可被重排的动作。
+enum class SubtitleCommandKind
+{
+  Close = 0,
+  Embedded,
+  External,
+  Auto,
+};
+
+struct SubtitleCommand
+{
+  uint64_t sessionId = 0;
+  uint64_t seq = 0;
+  // 本次播放会话内的单调意图号。新意图会立刻让旧于它的命令失去修改播放层的资格；
+  // 回执带回会话号与意图号，旧屏幕/旧会话的结果不能提交到新会话。
+  uint64_t opId = 0;
+  SubtitleCommandKind kind = SubtitleCommandKind::Close;
+  int streamId = -1;     // Embedded：服务端内嵌轨号
+  std::string path;      // External：已落盘的绝对路径
+};
+
 struct PlaybackInfo
 {
   PlaybackState state = PlaybackState::Idle;
@@ -67,11 +98,47 @@ public:
   virtual ~IPlaybackObserver() = default;
 
   virtual void OnStateChanged(PlaybackState state) = 0;
+  // 播放线程已解封装/打开首组流并完成起播同步。第一次 Playing 早于这个时点，
+  // 此时往字幕线程加载外挂文件会被随后的 OpenDefaultStreams 复位清掉。
+  virtual void OnAVStarted() {}
+  // 带播放会话代号的就绪事件。真实桥实现此回调；兼容实现默认转发旧回调。
+  virtual void OnPlaybackReady(uint64_t sessionId)
+  {
+    (void)sessionId;
+    OnAVStarted();
+  }
   // 位置回调：4–5 Hz（不是 1 Hz —— HUD 进度条要平滑）。UI 仍须按本地时钟插值
   // （每次回调只做校准，dtSeconds 推进显示值），否则进度条会一格一格跳。
   virtual void OnPosition(int64_t positionMs, int64_t durationMs) = 0;
   virtual void OnError(int code, std::string const& message) = 0;
   virtual void OnEnded() = 0;
+  // 旧版无会话号的字幕失败回执，默认实现保留给只关心旧接口的桩。
+  virtual void OnSubtitleError(int index, std::string const& message) { (void)index; (void)message; }
+  // 字幕失败回执。sessionId/opId 标明归属；index 是底层轨道号（内嵌轨为 demux uniqueId、
+  // 外挂轨固定 -2）。同一会话里已过期的失败不改变实际来源，由调用方决定是否忽略。
+  virtual void OnSubtitleErrorWithToken(uint64_t sessionId, uint64_t opId, int index,
+                                        std::string const& message)
+  {
+    (void)sessionId;
+    (void)opId;
+    OnSubtitleError(index, message);
+  }
+  // 字幕真正生效的回执。与 Error 不同，这只在播放层已经打开内嵌流、或已成功解析并
+  // 切换外挂文件之后发出；仅“命令已入队”不算。调用方收到它才提交 applied 与播放记录；
+  // 界面勾选/显隐可按 pending 意图先行显示，失败再回滚到 applied。
+  virtual void OnSubtitleApplied(uint64_t sessionId, uint64_t opId, int index)
+  {
+    (void)sessionId;
+    (void)opId;
+    (void)index;
+  }
+  // 播放层实际来源发生改变、但这次改变还不是某条意图的最终成功（例如重建 HLS 字幕源时
+  // 先撤下旧源）。index 约定同 OnSubtitleApplied：-1 = 无字幕，-2 = 外挂。
+  virtual void OnSubtitleEffectiveChanged(uint64_t sessionId, int index)
+  {
+    (void)sessionId;
+    (void)index;
+  }
 };
 
 // 显示模式与能力（对齐 C# 版 DisplayModeService / PlaybackCapability 的职责）
@@ -113,10 +180,20 @@ public:
 
   virtual void SetObserver(IPlaybackObserver* observer) = 0;
 
+  // 分配并激活一个新的播放会话号（非 0，全进程只增）。一旦返回，旧会话的字幕命令与
+  // 回执立即失效；屏幕必须在 OpenAsync 前调用它并告知自己的 Coordinator。
+  virtual uint64_t BeginPlaybackSession() = 0;
   // 打开播放（异步；内部在工作线程调 CVideoPlayer::OpenFile，结果经 OnStateChanged 回投）
+  // subtitleMode 决定是否允许内置字幕参与起播；Embedded 时 subtitleStream 是唯一目标。
+  // 旧接口用轨号加 subtitleVisible 无法表达外挂必须禁用内置流（强制轨还会绕过显隐），
+  // 所以不再保留那条无类型入口。
   virtual bool OpenAsync(std::string const& url,
                          std::vector<std::pair<std::string, std::string>> const& headers,
-                         int64_t startMs) = 0;
+                         int64_t startMs,
+                         uint64_t playbackSession,
+                         SubtitleStartMode subtitleMode = SubtitleStartMode::Default,
+                         int subtitleStream = -1,
+                         int audioStream = -1) = 0;
   // 关闭（异步；正常 < 100 ms，UI 不得同步等待）
   virtual void CloseAsync() = 0;
 
@@ -161,17 +238,8 @@ public:
   // （实现内部用自己的锁保证这一点）；未开始播放/已关闭时应为 no-op。
   virtual void RenderVideo() = 0;
 
-  // ---- 字幕（t115，additive）----
-  // 三个方法都立即返回（照 Pause/SetSpeed 的模式）。`SelectSubtitle` / `SetSubtitleVisible`
-  // 未开始播放时是 no-op；`SetSubtitleStyle` 会记值缓存，起播后随渲染帧生效。
-  // 2026-12-09 起：样式不再直接下发（见下），所以「先设样式、后起播」也能生效。
-
-  // 选字幕轨（index = 播放层内嵌轨道号；-1 = 关闭字幕）。
-  // 与 SetSubtitleVisible(false) 的区别：这条是「换轨」，那条是「隐藏」。
-  virtual void SelectSubtitle(int index) = 0;
-
-  // 字幕显隐（对应 Kodi 的 PLAYER_SET_SUBTITLESTREAM_VISIBLE）。
-  virtual void SetSubtitleVisible(bool visible) = 0;
+  // ---- 字幕样式 ----
+  // 立即返回；只记值缓存，起播后随渲染帧生效（先设样式、后起播也能生效）。
 
   // 字幕样式（UI 只管取值与展示，不关心播放层怎么落地）：
   //   fontScale —— 字号百分比（90/100/125/150/200，官方 FontScale 枚举）；
@@ -182,10 +250,14 @@ public:
   // 值会被缓存：重开播放（换档 / 换集）后自动重放，UI 不必重新下发；可重复调用、幂等。
   virtual void SetSubtitleStyle(int fontScale, int marginV, int offsetMs) = 0;
 
-  // 加载外挂字幕文件（绝对路径；UI 已落盘到 LocalState/sub-<guid>.<format>）。
-  // 异步：返回 true = 已受理（worker 线程解析），真正的加载结果经日志/状态体现。
-  // 轨道编号约定：内嵌轨 >= 0（demux uniqueId）、关闭 = -1、外挂轨从 -2 起（用于列表展示）。
-  virtual bool LoadSubtitleFile(std::string const& path) = 0;
+  // ---- 字幕命令（控制面统一入口）----
+  // 新意图先调用 SupersedeSubtitle：哪怕实际执行命令（下载/解析/转码 reset）还没准备好，
+  // 旧于 opId 的工作也立即失去落地资格。随后 ApplySubtitle 只提交新意图的真实动作。
+  virtual void SupersedeSubtitle(uint64_t sessionId, uint64_t opId) = 0;
+  // 播放层把一次命令当成一个整体：内嵌失败保持旧轨；外挂先准备解析器，成功才替换
+  // 旧来源；完成经 OnSubtitleApplied / OnSubtitleErrorWithToken 汇报。
+  // 纯虚：所有桥（包括假桥）都必须实现真实的新契约，不能退回旧的单选接口。
+  virtual void ApplySubtitle(SubtitleCommand const& cmd) = 0;
 
   // ---- 音轨（Kodi 的 PLAYER_SET_AUDIOSTREAM）----
   // 选内嵌音轨（index = 播放层内嵌轨道号 / demux uniqueId，与服务端 `stream/list`

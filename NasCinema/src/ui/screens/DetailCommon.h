@@ -147,10 +147,31 @@ inline std::wstring BuildPlayLabelFor(int seasonNumber, int episodeNumber, bool 
   return detail::kUnknownEpisode;
 }
 
+// 首播 / 续播判据（官方 `C2638wb0.e()` 开头的 `z`）：watched_ts 与 duration 都有、
+// duration 非 0、且进度百分比**严格落在 1 与 99 之间**。=1% 或 >=99% 都不算续播
+// （刚开头几个镜头、或者已经看完）。注意不是 `watched_ts > 0`：
+// `ItemDetailModel.isResumePlay()` 那个更宽松的判定官方没有用在按钮文案上。
+inline bool IsResumePlayable(int watchedSec, int durationSec)
+{
+  if (watchedSec <= 0 || durationSec <= 0) return false;
+  const double percent = static_cast<double>(watchedSec) / durationSec * 100.0;
+  return percent > 1.0 && percent < 99.0;
+}
+
 // 兜底入口（电影/季页/数据未齐时）：没有真实集号就给「播放」，不要自造「第 1 集」。
 inline std::wstring BuildPlayLabel(MediaDetail const& detail)
 {
-  if (detail.type != "TV" || detail.episodeNumber <= 0) return detail::kPlay;
+  // 非剧集（Movie / Video / Episode / Directory）：有进度就是「继续播放」。
+  // 官方把这一支放在 TV 之前判，TV 永远走集号文案、不看进度。
+  if (detail.type != "TV")
+  {
+    // 已看优先于旧进度：会话覆盖层与服务端回包可能短暂不同步，确认已看后
+    // 即使还留着 watched_ts 也不能再显示「继续播放」。
+    if (detail.watched) return detail::kPlay;
+    return IsResumePlayable(detail.watchedSec, detail.durationSec) ? detail::kResumePlay
+                                                                  : detail::kPlay;
+  }
+  if (detail.episodeNumber <= 0) return detail::kPlay;
   return BuildPlayLabelFor(detail.seasonNumber, detail.episodeNumber,
                            detail.localNumberOfSeasons != 1);
 }

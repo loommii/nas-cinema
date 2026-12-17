@@ -27,6 +27,7 @@
 #include "ui/selfcheck/TestTextInput.h"
 #include "ui/host/UiHostImpl.h"
 #include "ui/screens/CardPaint.h"
+#include "ui/screens/DetailCommon.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
@@ -89,9 +90,21 @@ struct PlayConfigStub
 PlayConfigStub g_playConfigStub;
 // 让下一次 play/info 不带续播点（startMs=0），验证「片头成为实际起点」的分支。
 bool g_zeroResume = false;
+// 下一次 play/info 的续播点（-1 = 走默认 682 s）；#51 用它从 95% 起播。
+int64_t g_playStartMs = -1;
+// 详情夹具的续播进度（秒）：>0 时 item/{guid} 回包带上 watched_ts，验证主按钮文案。
+int g_detailWatchedSec = 0;
+int g_detailDurationSec = 0;
 // 让 play/info 回包带一个「服务端旧记忆」的字幕 guid，且与请求不同：验证进度上报写的是
 // 请求带上去的值，不是回包值（play/info 不持久化，回包是旧记忆，写回去等于覆盖用户选择）。
 std::string g_playInfoStaleSubtitleGuid;
+// 非空时直接指定 play/info 回包的记住字幕（让只含外挂轨的夹具也有明确选择）。
+std::string g_playInfoSubtitleGuidOverride;
+// 多文件条目：play/info 可选中与预拉不同的媒体文件，字幕列表按 mediaGuid 区分。
+std::string g_playInfoMediaGuidOverride;
+bool g_splitMediaSubtitlesForTest = false;
+// 让 stream/list 全部失败：验证可选字幕元数据拉不到时仍能起播。
+bool g_failStreamsForTest = false;
 // P0-1 竞态用例：非空 = 轨列表请求先挂起，等用例显式放行；放行后按请求逆序回包
 // （先发起的那次最后回），用来复现「未过滤的预拉晚于按文件重拉到达」。
 bool g_streamReorder = false;
@@ -122,6 +135,10 @@ int g_streamCalls = 0;
 std::vector<PlayRecordReport> g_reports;
 // t108：SetWatchedAsync 的 guid 记录（区分「详情页手动标记」与「播放器播完自动标记」）。
 std::vector<std::pair<std::string, bool>> g_watchedCalls;
+// 延迟 SetWatched 回包：模拟用户已退出结束页、item/watched 的成功回包才到。
+bool g_deferSetWatched = false;
+std::vector<std::function<void()>> g_watchedPending;
+bool g_failNextSetWatched = false;
 // t109：分辨率切换（清晰度列表请求次数 / play/play 记录 / 下一次 play/play 失败）。
 int g_qualityCalls = 0;
 bool g_failPlayStream = false;
@@ -158,6 +175,7 @@ struct SubtitleResetCall
   int64_t startMs = 0;
 };
 std::vector<SubtitleResetCall> g_subtitleResets;
+bool g_subtitleResetOk = true;
 // 音频切换：转码会话下点击音轨应走 `ResetAudioAsync`；直连走桥 SelectAudio。
 std::vector<SubtitleResetCall> g_audioResets;
 bool g_audioResetOk = true;
@@ -167,6 +185,16 @@ bool g_audioStreamsForTest = false;
 bool g_subtitleStreamsForTest = false;
 // 只给一条外挂轨（删掉它后列表变空，用来验证空态下「添加字幕」行仍可聚焦）。
 bool g_subtitleExternalOnlyForTest = false;
+// 让桥的字幕加载失败（验证失败回执回滚 + 提示）。
+bool g_subtitleLoadFails = false;
+bool g_subtitleFetchFails = false;
+bool g_subtitleWriteFails = false;
+// 桥的内置轨 SelectSubtitle 失败模式：0 = 不失败，1 = 立即回执，2 = 挂起（稍后手动放行，
+// 模拟 worker 迟到回执）。用于验证内置轨 uniqueId 回执与过期回执的处理。
+int g_subtitleSelectFailMode = 0;
+// Auto 兜底成功时回执的轨号。默认 2 = 列表里内置轨的 index；模拟 HLS 合成流时改 9000+，
+// 验证 UI 不会把 demux 内部号当成服务端轨号写进 applied。
+int g_subtitleAutoAppliedIndex = 2;
 // 播放信息面板：转码统计请求的 playLink 列表 + 是否返回空回包（模拟服务端没给字段）。
 std::vector<std::string> g_transcodeCalls;
 bool g_transcodeStatsEmpty = false;
@@ -198,6 +226,13 @@ void FlushDeferredVod()
 {
   auto pending = std::move(g_deferredVod);
   g_deferredVod.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void FlushDeferredSetWatched()
+{
+  auto pending = std::move(g_watchedPending);
+  g_watchedPending.clear();
   for (auto& deliver : pending) deliver();
 }
 
@@ -492,16 +527,24 @@ public:
     m_values[std::string(key)] = value;
   }
   void Remove(std::string_view key) override { m_values.erase(std::string(key)); }
-  bool ReadFile(std::string_view, std::string&) const override { return false; }
+  bool ReadFile(std::string_view name, std::string& out) const override
+  {
+    auto it = m_files.find(std::string(name));
+    if (it == m_files.end()) return false;
+    out = it->second;
+    return true;
+  }
   bool WriteFile(std::string_view, std::string const&) override { return false; }
   bool WriteFileBinary(std::string_view name, std::vector<uint8_t> const& data) override
   {
+    if (g_subtitleWriteFails) return false;
     m_files[std::string(name)] = std::string(data.begin(), data.end());
     return true;
   }
   // 外挂字幕要把绝对路径交给播放层；桩给一个固定目录，用例据此断言拼接结果。
   std::string LocalFolderPath() const override { return "C:\\stub\\LocalState"; }
   bool HasFile(std::string_view name) const { return m_files.count(std::string(name)) > 0; }
+  void ClearFiles() { m_files.clear(); }
 
 private:
   std::map<std::string, std::string> m_values;
@@ -685,18 +728,34 @@ class FakePlaybackBridge final : public IPlaybackBridge,
 public:
   void SetObserver(IPlaybackObserver* observer) override { m_observer = observer; }
 
-  bool OpenAsync(std::string const& url, std::vector<std::pair<std::string, std::string>> const&,
-                 int64_t startMs) override
+  uint64_t BeginPlaybackSession() override
   {
+    const uint64_t id = ++m_nextSession;
+    m_activeSession = id;
+    m_latestSubtitleOp = 0;
+    return id;
+  }
+  bool OpenAsync(std::string const& url,
+                 std::vector<std::pair<std::string, std::string>> const&,
+                 int64_t startMs, uint64_t playbackSession,
+                 SubtitleStartMode subtitleMode = SubtitleStartMode::Default,
+                 int subtitleStream = -1, int audioStream = -1) override
+  {
+    if (playbackSession == 0 || playbackSession != m_activeSession) return false;
     m_log.push_back("open");
     m_lastUrl = url;
     m_lastStart = startMs;
+    m_lastOpenSubtitle = subtitleStream;
+    m_lastOpenAudio = audioStream;
+    m_lastOpenSubtitleMode = subtitleMode;
+    m_lastOpenSubtitleVisible = subtitleMode != SubtitleStartMode::Disabled;
     m_info.state = PlaybackState::Playing;
     m_info.positionMs = startMs;
     m_info.durationMs = m_openDurationMs;
     m_info.hasVideo = true;
     m_info.hasAudio = true;
     if (m_observer) m_observer->OnStateChanged(m_info.state);
+    if (m_observer) m_observer->OnAVStarted();
     return true;
   }
   void CloseAsync() override
@@ -705,6 +764,7 @@ public:
     m_info.state = PlaybackState::Stopped;
     m_info.positionMs = 0;
     if (m_observer) m_observer->OnStateChanged(m_info.state);
+    m_activeSession = 0;
   }
   void Pause() override
   {
@@ -768,29 +828,107 @@ public:
   }
   bool PauseIsPending() const { return m_pausePending; }
   void SetSpeed(float speed) override { m_log.push_back("speed"); m_info.speed = speed; }
-  // 字幕三方法（c00bb86 加的契约）：夹具只记录调用，不模拟渲染。
-  void SelectSubtitle(int index) override
+  void SupersedeSubtitle(uint64_t sessionId, uint64_t opId) override
+  {
+    if (sessionId != 0 && sessionId == m_activeSession && opId > m_latestSubtitleOp)
+      m_latestSubtitleOp = opId;
+  }
+  void ApplySubtitle(SubtitleCommand const& cmd) override
+  {
+    if (cmd.sessionId != m_activeSession || cmd.opId == 0) return;
+    SupersedeSubtitle(cmd.sessionId, cmd.opId);
+    m_lastSubtitleOp = cmd.opId;
+    if (cmd.kind == SubtitleCommandKind::External)
+    {
+      m_log.push_back("subtitle-file:" + cmd.path);
+      m_lastSubtitleFile = cmd.path;
+      if (g_subtitleLoadFails)
+      {
+        if (m_observer)
+          m_observer->OnSubtitleErrorWithToken(cmd.sessionId, cmd.opId, -2,
+                                               "自测：外挂解析失败");
+      }
+      else if (m_observer)
+      {
+        if (m_subtitleDeferSuccess)
+          m_deferredSubtitleSuccess = [this, sid = cmd.sessionId, op = cmd.opId]() {
+            if (m_observer) m_observer->OnSubtitleApplied(sid, op, -2);
+          };
+        else
+          m_observer->OnSubtitleApplied(cmd.sessionId, cmd.opId, -2);
+      }
+      return;
+    }
+    const int index = cmd.kind == SubtitleCommandKind::Close
+                          ? -1
+                          : (cmd.kind == SubtitleCommandKind::Auto ? -2 : cmd.streamId);
+    DeliverSubtitleSelect(cmd.sessionId, cmd.opId, index);
+  }
+  void DeliverSubtitleSelectForTest(uint64_t sessionId, uint64_t opId, int index)
+  {
+    DeliverSubtitleSelect(sessionId, opId, index);
+  }
+  void DeliverSubtitleAppliedForTest(uint64_t sessionId, uint64_t opId, int index)
+  {
+    if (m_observer) m_observer->OnSubtitleApplied(sessionId, opId, index);
+  }
+  void DeliverSubtitleSelect(uint64_t sessionId, uint64_t opId, int index)
   {
     m_log.push_back("subtitle:" + std::to_string(index));
     m_lastSubtitleIndex = index;
+    if (g_subtitleSelectFailMode == 1 && m_observer)
+    {
+      // 内置轨失败回执带 demux uniqueId（与真实桥一致），检验 UI 不会拿它跟列表下标比。
+      m_observer->OnSubtitleErrorWithToken(sessionId, opId, index, "自测：找不到字幕流");
+    }
+    else if (g_subtitleSelectFailMode == 2)
+    {
+      m_deferredSubtitleError = [this, sessionId, opId, index]() {
+        if (m_observer)
+          m_observer->OnSubtitleErrorWithToken(sessionId, opId, index,
+                                               "自测：迟到的失败回执");
+      };
+    }
+    else if (index == -2 && m_observer)
+    {
+      // Auto 兜底：真实播放层选第一条能打开的字幕流；夹具默认回内嵌号 2。
+      m_observer->OnSubtitleApplied(sessionId, opId, g_subtitleAutoAppliedIndex);
+    }
+    else if (m_observer)
+    {
+      // 与真实播放层一致：开流或显式关闭成功后才回执；UI 据此提交 applied。
+      if (m_subtitleDeferSuccess && index >= 0)
+        m_deferredSubtitleSuccess = [this, sessionId, opId, index]() {
+          if (m_observer) m_observer->OnSubtitleApplied(sessionId, opId, index);
+        };
+      else
+        m_observer->OnSubtitleApplied(sessionId, opId, index);
+    }
   }
-  void SetSubtitleVisible(bool visible) override
+  void SetDeferSubtitleSuccess(bool defer) { m_subtitleDeferSuccess = defer; }
+  void FireDeferredSubtitleSuccess()
   {
-    m_log.push_back(visible ? "subtitle-on" : "subtitle-off");
-    m_subtitleVisible = visible;
+    auto fn = std::move(m_deferredSubtitleSuccess);
+    m_deferredSubtitleSuccess = nullptr;
+    if (fn) fn();
   }
+  bool HasDeferredSubtitleSuccess() const { return static_cast<bool>(m_deferredSubtitleSuccess); }
+  uint64_t ActiveSubtitleSession() const { return m_activeSession; }
+  uint64_t LastSubtitleOp() const { return m_lastSubtitleOp; }
+  uint64_t LastSubtitleFence() const { return m_latestSubtitleOp; }
+  void FireDeferredSubtitleError()
+  {
+    auto fn = std::move(m_deferredSubtitleError);
+    m_deferredSubtitleError = nullptr;
+    if (fn) fn();
+  }
+  bool HasDeferredSubtitleError() const { return static_cast<bool>(m_deferredSubtitleError); }
   void SetSubtitleStyle(int fontScale, int marginV, int offsetMs) override
   {
     m_log.push_back("subtitle-style");
     m_subtitleFontScale = fontScale;
     m_subtitleMarginV = marginV;
     m_subtitleOffsetMs = offsetMs;
-  }
-  bool LoadSubtitleFile(std::string const& path) override
-  {
-    m_log.push_back("subtitle-file:" + path);
-    m_lastSubtitleFile = path;
-    return true;
   }
   void SelectAudio(int index) override
   {
@@ -875,6 +1013,10 @@ public:
   int Renders() const { return m_renders; }
   int NoopRenders() const { return m_noopRenders; }
   int64_t LastStart() const { return m_lastStart; }
+  int LastOpenSubtitle() const { return m_lastOpenSubtitle; }
+  bool LastOpenSubtitleVisible() const { return m_lastOpenSubtitleVisible; }
+  SubtitleStartMode LastOpenSubtitleMode() const { return m_lastOpenSubtitleMode; }
+  int LastOpenAudio() const { return m_lastOpenAudio; }
   std::string const& LastUrl() const { return m_lastUrl; }
   std::string const& LastSubtitleFile() const { return m_lastSubtitleFile; }
   int LastAudioIndex() const { return m_lastAudioIndex; }
@@ -890,6 +1032,13 @@ private:
   }
 
   IPlaybackObserver* m_observer = nullptr;
+  uint64_t m_nextSession = 0;
+  uint64_t m_activeSession = 0;
+  uint64_t m_latestSubtitleOp = 0;
+  uint64_t m_lastSubtitleOp = 0;
+  bool m_subtitleDeferSuccess = false;
+  std::function<void()> m_deferredSubtitleSuccess;
+  std::function<void()> m_deferredSubtitleError;
   PlaybackInfo m_info;
   PlaybackMediaInfo m_media{3.0, true, "d3d11va", "yuv420p10le", 3840, 2160, 23.976f, 20000000,
                             "ff-aac", "stereo", 48000};
@@ -904,6 +1053,10 @@ private:
   mutable int m_pauseLatency = 0;  // >0 = 下一次 Pause 延迟这么多帧才回写（见 SetPauseLatency）
   mutable bool m_pausePending = false;
   int64_t m_lastStart = 0;
+  int m_lastOpenSubtitle = -1;  // OpenAsync 带的起播字幕轨（-1 = 未指定）
+  bool m_lastOpenSubtitleVisible = true;
+  SubtitleStartMode m_lastOpenSubtitleMode = SubtitleStartMode::Default;
+  int m_lastOpenAudio = -1;
   std::string m_lastUrl;
   int64_t m_openDurationMs = 2'700'000;
   // 字幕夹具状态（SelectSubtitle / SetSubtitleVisible / SetSubtitleStyle 的记录位）
@@ -1059,6 +1212,8 @@ public:
     detail.genres = {"动作", "冒险"};
     detail.posterUrl = "stub://poster/" + guid;
     detail.backdropUrl = "stub://poster/test-backdrop";
+    detail.watchedSec = g_detailWatchedSec;
+    detail.durationSec = g_detailDurationSec;
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(detail));
   }
   void GetSeasonsAsync(std::string const& guid, CardsCallback cb) override
@@ -1154,14 +1309,17 @@ public:
     }
     PlayUrl url;
     url.url = "http://stub-host:5667/media/range/" + guid;
-    url.startMs = g_zeroResume ? 0 : 682000;
+    url.startMs = g_playStartMs >= 0 ? g_playStartMs : (g_zeroResume ? 0 : 682000);
     // t108：进度上报的会话字段（与真实 play/info 回包同源）。
-    url.mediaGuid = "media-" + guid;
+    url.mediaGuid =
+        g_playInfoMediaGuidOverride.empty() ? "media-" + guid : g_playInfoMediaGuidOverride;
     url.videoGuid = "video-1";
     url.audioGuid = "audio-1";
     // 模拟服务端「旧记忆」：详情页那次请求（不带 subtitle）回 sub-builtin，让详情页
     // 记住的轨能解析出来；起播那次请求带了 subtitle，回包给 `_no_display_` 制造差异。
-    url.subtitleGuid = g_playInfoStaleSubtitleGuid.empty() ? "sub-builtin" : "_no_display_";
+    url.subtitleGuid = !g_playInfoSubtitleGuidOverride.empty()
+                           ? g_playInfoSubtitleGuidOverride
+                           : (g_playInfoStaleSubtitleGuid.empty() ? "sub-builtin" : "_no_display_");
     url.directLinkAudioIndex = 0;
     url.durationSec = 8700;
     url.type = "Movie";
@@ -1201,7 +1359,21 @@ public:
     result.transportOk = true;
     result.code = 0;
     result.dataTrue = true;
-    if (cb) cb(result);
+    if (g_failNextSetWatched)
+    {
+      g_failNextSetWatched = false;
+      result.code = 5001;
+      result.dataTrue = false;
+    }
+    auto deliver = [cb = std::move(cb), result]() {
+      if (cb) cb(result);
+    };
+    if (g_deferSetWatched)
+    {
+      g_watchedPending.push_back(std::move(deliver));
+      return;
+    }
+    deliver();
   }
   void SetFavoriteAsync(std::string const&, bool, ResultCallback cb) override
   {
@@ -1313,6 +1485,11 @@ public:
                                     StreamsCallback cb) override
   {
     ++g_streamCalls;
+    if (g_failStreamsForTest)
+    {
+      if (cb) cb(ApiResult{false, -1, {}, false}, MediaStreams{});
+      return;
+    }
     // 返回最小可用的流信息：播放页据此推导上报档位（height 2160 → "2160"）。
     MediaStreams streams;
     streams.videoGuid = "video-1";
@@ -1320,9 +1497,14 @@ public:
     streams.resolutionType = "4k";
     streams.videoHeight = 2160;
     streams.videoBps = 15000000;
+    // 真实服务端 `stream/list` 的视频流自带 duration（详情接口 item/{guid} 那个是 0），
+    // 详情页靠它补总时长算续播。
+    streams.videoDurationSec = 6000;
     // 与真实服务端一致：`mediaGuid` 为空时解析成「首个视频流所属的媒体文件」，
     // 而不是原样回空 —— 否则详情页拿 play/info 的 media_guid 一比就误判成「换了文件」。
-    streams.mediaGuid = mediaGuid.empty() ? "media-test-movie" : mediaGuid;
+    streams.mediaGuid = mediaGuid.empty()
+                            ? (g_splitMediaSubtitlesForTest ? "media-file-0" : "media-test-movie")
+                            : mediaGuid;
     // 字幕轨：一条内置 + 一条外挂，用来验证列表排序与选中态。
     // 桩只造一组轨，不看 mediaGuid；过滤规则由服务层自测覆盖。
     if (g_subtitleStreamsForTest)
@@ -1333,14 +1515,17 @@ public:
         builtIn.label = "中文";
         builtIn.detail = "subrip";
         builtIn.title = "简体";
-        builtIn.guid = "sub-builtin";
-        builtIn.index = 2;  // 内嵌轨道号（切轨用）
+        // 多文件场景只返回当前媒体文件自己的轨：旧文件的轨即使残留也不能拿来规划。
+        builtIn.guid = g_splitMediaSubtitlesForTest ? "sub-" + streams.mediaGuid : "sub-builtin";
+        builtIn.index = streams.mediaGuid == "media-file-1" ? 6 : 2;  // 内嵌轨道号（切轨用）
         streams.subtitleOptions.push_back(builtIn);
       }
       StreamOption external;
       external.label = "英文";
       external.detail = "ass";  // 纯格式名，外挂标记走 isExternal
       external.isExternal = true;
+      // 服务端原始 index 即使非负，外挂也不能被当作内嵌轨传下去。
+      external.index = 7;
       external.guid = "sub-external";
       streams.subtitleOptions.push_back(external);
     }
@@ -1543,6 +1728,11 @@ public:
   void FetchSubtitleFileAsync(std::string const& subtitleGuid, SubtitleFileCallback cb) override
   {
     g_subtitleFetches.push_back(subtitleGuid);
+    if (g_subtitleFetchFails)
+    {
+      if (cb) cb(ApiResult{true, -1, {}, false}, {});
+      return;
+    }
     // 返回一段最小可用的 SRT 字节（UI 要把它落盘再交给播放层）。
     const std::string srt =
         "1\n00:00:01,000 --> 00:00:03,000\n你好\n\n"
@@ -1569,9 +1759,9 @@ public:
   {
     g_subtitleResets.push_back({playLink, subtitleIndex, startTimestampMs});
     SubtitleResetResult reset;
-    reset.ok = true;
-    reset.updateM3u8 = true;
-    if (cb) cb(ApiResult{true, 0, {}, false}, reset);
+    reset.ok = g_subtitleResetOk;
+    reset.updateM3u8 = g_subtitleResetOk;
+    if (cb) cb(ApiResult{true, g_subtitleResetOk ? 0 : -1, {}, false}, reset);
   }
   void ResetAudioAsync(std::string const& playLink, int64_t startTimestampMs, int audioIndex,
                        AudioResetCallback cb) override
@@ -1729,6 +1919,7 @@ public:
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
   std::string AppVersion() override { return "1.1.1.0"; }
+  void ClearFilesForTest() { m_storage.ClearFiles(); }
 
 private:
   StubHttp m_http;
@@ -1888,6 +2079,33 @@ int main()
     Check(watched.Revision() == rev1 + 1, "WatchedState：改值推进 revision");
     watched.Clear();
     Check(watched.Resolve("watch-test", true), "WatchedState：Clear 后回落到服务端值");
+    // 进度覆盖层（评审 #8）：会话内进度优先于服务端回包；Clear 一并清掉。
+    watched.SetProgress("progress-test", 1234);
+    Check(watched.Progress("progress-test") == 1234, "WatchedState：进度覆盖可读");
+    Check(watched.Progress("no-such") == -1, "WatchedState：无覆盖返回 -1");
+    watched.SetProgress("progress-test", 0);
+    Check(watched.Progress("progress-test") == 0, "WatchedState：0 是明确的「无可续播进度」墓碑");
+    watched.SetProgress("progress-test", -1);
+    Check(watched.Progress("progress-test") == 0, "WatchedState：负数不能把墓碑退成无覆盖");
+    watched.Clear();
+    Check(watched.Progress("progress-test") == -1, "WatchedState：Clear 清进度覆盖");
+
+    MediaDetail label;
+    label.type = "Movie";
+    label.durationSec = 6000;
+    label.watchedSec = 1800;
+    label.watched = false;
+    Check(screens::BuildPlayLabel(label) == ui::screens::detail::kResumePlay,
+          "主按钮文案：未看且有 30% 进度 → 继续播放");
+    label.watched = true;
+    Check(screens::BuildPlayLabel(label) == ui::screens::detail::kPlay,
+          "主按钮文案：已看优先于残留进度 → 播放");
+    label.type = "TV";
+    label.episodeNumber = 3;
+    label.seasonNumber = 1;
+    label.localNumberOfSeasons = 1;
+    Check(screens::BuildPlayLabel(label) == ui::screens::BuildPlayLabelFor(1, 3, false),
+          "主按钮文案：TV 仍只走集号文案，不受已看与进度影响");
 
     auto badges = screens::ReadCardBadgeStyle(host.Context());
     Check(badges.score && badges.watched && badges.resolution, "卡片开关：默认全开");
@@ -3066,14 +3284,14 @@ int main()
     Check(!bridge.Log().empty() && bridge.Log().back().rfind("subtitle:", 0) == 0,
           "字幕页：选内置轨 → 桥 SelectSubtitle");
 
-    // 选关闭（下标 -1 → player-subrow--1）→ SetSubtitleVisible(false)
+    // 选关闭（下标 -1）→ 播放层关闭内置流，而不只是把显隐置假。
     bridge.ResetLog();
     host.Focus().SetFocusById("player-subrow--1");
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     Step(host, input);
-    Check(!bridge.Log().empty() && bridge.Log().back() == "subtitle-off",
-          "字幕页：选关闭 → SetSubtitleVisible(false)");
+    Check(!bridge.Log().empty() && bridge.Log().back() == "subtitle:-1",
+          "字幕页：选关闭 → 播放层关闭内置字幕流");
     // issue #30：关闭字幕也要进记录（哨兵 `_no_display_`），恢复时保持关闭。
     {
       std::string pending;
@@ -3121,6 +3339,227 @@ int main()
           "外挂字幕：绝对路径交给 LoadSubtitleFile");
     Check(playerProbe->DebugState().find("subsel=1") != std::string::npos,
           "外挂字幕：选中态已更新");
+
+    // ---- issue #23：外挂加载失败回执 → 回滚选中态、不改进度上报、弹提示 ----
+    {
+      const std::string before = playerProbe->DebugState();
+      auto selOf = [](std::string const& st) {
+        auto p = st.find("subsel=");
+        if (p == std::string::npos) return std::string();
+        p += 7;
+        return st.substr(p, st.find(' ', p) - p);
+      };
+      const std::string selBefore = selOf(before);
+      // 先选回内置轨（让选中态与上报 guid 有明确基准）。
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      const std::string selBuiltin = selOf(playerProbe->DebugState());
+
+      g_subtitleLoadFails = true;
+      host.Focus().SetFocusById("player-subrow-1");  // 外挂轨
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 5; ++i) Step(host, input);
+      g_subtitleLoadFails = false;
+
+      Check(host.ToastVisible() && host.CurrentToast() == L"所选字幕解码失败，请切换其他字幕",
+            "字幕失败回执：弹出「所选字幕解码失败」");
+      Check(selOf(playerProbe->DebugState()) == selBuiltin,
+            "字幕失败回执：选中态回滚到应用前的那条轨");
+      Check(playerProbe->DebugState().find("subvis=1") != std::string::npos,
+            "字幕失败回执：旧内置轨恢复显示");
+
+      // ---- 内置轨失败回执：回执的 index 是 demux uniqueId（桩为 2），列表下标是 0；
+      // 旧实现拿两者比较 → 2 != 0 → 回滚被静默跳过（审查 major #1）。
+      // 先切到外挂轨（成功），再从它切内置轨并注入失败，才能看出回滚到外挂轨。
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "1", "内置轨失败前置：先切到外挂轨");
+      g_subtitleSelectFailMode = 1;
+      host.Focus().SetFocusById("player-subrow-0");  // 内置轨（列表下标 0，uniqueId 2）
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      g_subtitleSelectFailMode = 0;
+      Check(host.ToastVisible() && host.CurrentToast() == L"所选字幕解码失败，请切换其他字幕",
+            "内置轨失败回执：弹出「所选字幕解码失败」");
+      Check(selOf(playerProbe->DebugState()) == "1",
+            "内置轨失败回执：按列表下标回滚到外挂轨（不是被 uniqueId 比较丢弃）");
+
+      // ---- 迟到回执：发起的失败还没回来，用户已改选别的轨 → 回执必须丢弃，不覆盖新选择。
+      g_subtitleSelectFailMode = 2;
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Step(host, input);
+      Check(bridge.HasDeferredSubtitleError(), "迟到回执：内置轨请求已挂起（尚未回执）");
+      // 改选外挂轨：新选择作废在途的旧回执。
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      bridge.FireDeferredSubtitleError();  // 旧请求的失败现在才回来
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      g_subtitleSelectFailMode = 0;
+      Check(selOf(playerProbe->DebugState()) == "1",
+            "迟到回执：不覆盖用户已改选的新轨");
+
+      // 复位：回到内置轨（下一节「调整页」从内置轨起步）。
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "0", "复位：选回内置轨");
+    }
+
+    // ---- 方案 B：最新意图的栅栏 + 旧操作真实生效后的 applied 同步 ----
+    {
+      auto selOf = [](std::string const& st) {
+        auto p = st.find("subsel=");
+        if (p == std::string::npos) return std::string();
+        p += 7;
+        return st.substr(p, st.find(' ', p) - p);
+      };
+      const uint64_t session = bridge.ActiveSubtitleSession();
+      bridge.ResetLog();
+      bridge.SetDeferSubtitleSuccess(true);
+      host.Focus().SetFocusById("player-subrow-1"); // 外挂：成功回执先挂起
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(bridge.HasDeferredSubtitleSuccess(), "最新意图：旧外挂的成功回执尚未回来");
+      const uint64_t oldOp = bridge.LastSubtitleOp();
+      Check(bridge.LastSubtitleFence() == oldOp, "最新意图：Apply 时栅栏推进到该操作");
+      bridge.SetDeferSubtitleSuccess(false);
+
+      // 旧操作还没回执时又选内置轨，新意图立即把栅栏推进到更大的 opId。
+      g_subtitleSelectFailMode = 2; // 新内置轨的失败也挂起
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 2; ++i) Step(host, input);
+      Check(bridge.HasDeferredSubtitleError(), "最新意图：新内置轨已排队等待回执");
+      Check(bridge.LastSubtitleFence() > oldOp, "最新意图：SetDesired 立即推进栅栏");
+
+      // 旧外挂已经在播放层真正生效（只是成功回执迟到）：applied 必须同步为外挂；
+      // 然后新内置轨失败，回退点应是外挂，而不是 UI 之前的旧快照。
+      bridge.FireDeferredSubtitleSuccess();
+      g_subtitleSelectFailMode = 0;
+      bridge.FireDeferredSubtitleError();
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "1",
+            "旧操作真实生效：新意图失败后回退到实际外挂轨");
+      Check(playerProbe->DebugState().find("applied=external:sub-external") != std::string::npos,
+            "旧操作真实生效：applied 已由迟到成功回执同步");
+
+      // 旧会话的回执不能提交到当前会话（即使编号碰巧/伪造为当前 op）。
+      bridge.DeliverSubtitleAppliedForTest(session + 1000, bridge.LastSubtitleOp(), 2);
+      Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "1",
+            "旧会话回执：新屏/新会话不接受其它会话的 Applied");
+
+      // 复位到内置轨，后续用例保持原状态。
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "0", "最新意图：测试后复位内置轨");
+
+      // 反序：旧外挂成功回执挂起 → 新内置轨失败先回 → 旧成功才到。
+      // applied 与 desired 都要跟到旧外挂，否则重开会复活先前内置轨。
+      bridge.SetDeferSubtitleSuccess(true);
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(bridge.HasDeferredSubtitleSuccess(), "反序：旧外挂成功回执已挂起");
+      bridge.SetDeferSubtitleSuccess(false);
+      g_subtitleSelectFailMode = 1; // 新内置轨立即失败
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      g_subtitleSelectFailMode = 0;
+      bridge.FireDeferredSubtitleSuccess(); // 此时 pending 已被新失败清空
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      const std::string reverseState = playerProbe->DebugState();
+      Check(reverseState.find("applied=external:sub-external") != std::string::npos &&
+                reverseState.find("desired=external:sub-external") != std::string::npos,
+            "反序：后到的旧成功同步 applied 与 desired");
+      Check(selOf(reverseState) == "1", "反序：界面显示实际生效的旧外挂，不留内置勾");
+
+      // 收尾回到内置轨（后续失败回滚用例从内置轨起步）。
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "0", "反序：测试后复位内置轨");
+    }
+
+    // ---- 评审 #1/#2：失败回滚必须把旧轨重新应用回播放层，外挂所有失败出口都回滚 ----
+    // StubStorage 会保留已写盘的外挂：回滚到刚成功显示过的外挂时，应重载本地缓存文件。
+    {
+      auto selOf = [](std::string const& st) {
+        auto p = st.find("subsel=");
+        if (p == std::string::npos) return std::string();
+        p += 7;
+        return st.substr(p, st.find(' ', p) - p);
+      };
+      // 内置轨 0 正常 → 选外挂轨 1（解析失败）→ 应回滚到 0 且再选一次内置流。
+      bridge.ResetLog();
+      g_subtitleLoadFails = true;
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 5; ++i) Step(host, input);
+      g_subtitleLoadFails = false;
+      bool reapplied = false;
+      for (auto const& e : bridge.Log())
+        if (e == "subtitle:2") reapplied = true;
+      Check(selOf(playerProbe->DebugState()) == "0", "失败回滚：选中态回到内置轨 0");
+      Check(!reapplied, "失败回滚：UI 不再重放旧轨，播放层安装失败时保留旧来源");
+      Check(host.CurrentToast() == L"字幕加载失败" ||
+                host.CurrentToast() == L"所选字幕解码失败，请切换其他字幕",
+            "失败回滚：保留失败提示");
+      Check(playerProbe->DebugState().find("subvis=1") != std::string::npos,
+            "失败回滚：旧内置轨恢复显示");
+
+      // 外挂下载失败（网络/接口错误）→ 回滚选中态到内置轨 0。
+      services.ClearFilesForTest();  // 清掉本地缓存，强制走下载失败出口
+      bridge.ResetLog();
+      g_subtitleFetchFails = true;
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      g_subtitleFetchFails = false;
+      Check(host.ToastVisible() && host.CurrentToast() == L"字幕下载失败，请重试",
+            "外挂下载失败：弹「字幕下载失败」");
+      Check(selOf(playerProbe->DebugState()) == "0", "外挂下载失败：回滚选中态到内置轨 0");
+
+      // 外挂写盘失败 → 回滚选中态到内置轨 0。
+      services.ClearFilesForTest();
+      bridge.ResetLog();
+      g_subtitleWriteFails = true;
+      host.Focus().SetFocusById("player-subrow-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      g_subtitleWriteFails = false;
+      Check(host.ToastVisible() && host.CurrentToast() == L"字幕写入失败",
+            "外挂写盘失败：弹「字幕写入失败」");
+      Check(selOf(playerProbe->DebugState()) == "0", "外挂写盘失败：回滚选中态到内置轨 0");
+      // 回到内置轨，后面的调整页与重开用例需要明确起点。
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(selOf(playerProbe->DebugState()) == "0", "字幕失败用例复位到内置轨");
+    }
 
     // 调整页：选中一条可调整的轨（选关闭后 `SubtitleAdjustable()` 为 false，官方同样不给死开关）。
     // 右栏由**焦点**切换（官方 `setOnFocusListener`，没有点击语义），所以不再需要按 A。
@@ -3361,6 +3800,7 @@ int main()
   // 长按判定走 `steady_clock`，用例里真的睡 900 ms，不然按住时长不够。
   {
     g_subtitleExternalOnlyForTest = true;
+    g_playInfoSubtitleGuidOverride = "sub-external";
     // 退到详情页再重进播放页，让轨列表按新夹具重拉（轨在 OnEnter 里取一次）。
     // 退出语义是「HUD 可见先收 HUD；已收起则 2 秒内按两次」——按状态决定次数，
     // 不靠固定次数硬试（多按一次会把详情页也弹掉）。
@@ -3375,6 +3815,16 @@ int main()
     std::printf("  long-press setup screen=%s\n", host.CurrentScreenName());
     Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "长按删除：先退回详情页");
     ResetVodCalls();
+    // 夹具已删掉内置轨；在详情页明确选中唯一的外挂轨，让它成为本次起播的偏好。
+    host.Focus().SetFocusById("detail-subtitle");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    // 退回的是已有详情实例，其面板仍保留两条旧轨：0 关闭、1 内置、2 外挂。
+    host.Focus().SetFocusById("detail-pick-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
     host.Focus().SetFocusById("detail-play");
     Settle(host, input, drawContext, context.Get(), target);
     PushKey(input, Key::Enter);
@@ -3489,7 +3939,9 @@ int main()
     RenderPng(host, drawContext, device.Get(), context.Get(), target,
               L"46c-player-subtitle-empty.png");
     g_subtitleExternalOnlyForTest = false;
+    g_playInfoSubtitleGuidOverride.clear();
   }
+
 
   // 音频页（官方 `fragment_audio.xml` + `C1488j8`）：
   //   · 1150 宽居中列表，无关闭项；行文本 = 语言名（默认轨加「(默认)」）；
@@ -3584,8 +4036,10 @@ int main()
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::Enter);
     for (int i = 0; i < 4; ++i) Step(host, input);
-    Check(!bridge.Log().empty() && bridge.Log().back() == "open",
-          "转码前置：切 1080 档已重开（转码会话成立）");
+    bool reopenedForReset = false;
+    for (auto const& e : bridge.Log())
+      if (e == "open") reopenedForReset = true;
+    Check(reopenedForReset, "转码前置：切 1080 档已重开（转码会话成立）");
     // 回音频页：tab 条上 LEFT 到音频（分辨率 → （字幕）→ 音频），或直接 SetFocusById。
     host.Focus().SetFocusById("player-tab-2");
     Settle(host, input, drawContext, context.Get(), target);
@@ -3599,8 +4053,10 @@ int main()
     for (int i = 0; i < 4; ++i) Step(host, input);
     Check(!g_audioResets.empty() && g_audioResets.back().index == 3,
           "转码会话：切轨走 ResetAudioAsync（audioIndex=3）");
-    Check(!bridge.Log().empty() && bridge.Log().back() == "open",
-          "转码会话：切轨后同 URL 重开（官方 setVideoPath 同语义）");
+    reopenedForReset = false;
+    for (auto const& e : bridge.Log())
+      if (e == "open") reopenedForReset = true;
+    Check(reopenedForReset, "转码会话：切轨后同 URL 重开（官方 setVideoPath 同语义）");
     // resetAudio 失败：回退选中态、不重开。
     g_audioResetOk = false;
     bridge.ResetLog();
@@ -3617,6 +4073,116 @@ int main()
           "转码会话：resetAudio 失败回退选中态");
     g_audioResetOk = true;
     g_audioStreamsForTest = false;
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+  }
+
+  // 转码会话切内置字幕：先走 ResetSubtitleAsync 让服务端按所选语言重出 `.vtt`，成功后
+  // 只重开播放层的 HLS 字幕旁路流（桥 SelectSubtitle），不整体重开主播放流。
+  // 转码 HLS 的 `.vtt` 内容跟随会话的 `subtitle_index`；不带 reset 时服务端一直返回旧语言。
+  // 长按删除用例把字幕列表删空了、且换了播放页实例：这里恢复夹具、重进播放页重新拉轨，
+  // 再切到 1080 转码档把会话置成转码。
+  {
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    auto* pre = Probe(host);
+    if (pre && pre->DebugState().find("hud=1") != std::string::npos)
+      TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    if (std::strcmp(host.CurrentScreenName(), "player") == 0)
+      TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "转码切字幕：先退回详情页");
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    auto* playerProbe2 = Probe(host);
+    playerProbe = playerProbe2;  // 旧实例已随出栈销毁，后续用例继续用新实例
+    Check(playerProbe2 && playerProbe2->DebugState().find("subtracks=2") != std::string::npos,
+          "转码切字幕：重进播放页字幕轨已恢复（2 条）");
+    // 切 1080 转码档，建立转码会话。
+    if (playerProbe2->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    if (playerProbe2->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-res-row-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    // 转字幕页：先切外挂轨再切回内置，确保内置轨这次真的走 ApplySubtitleTrack。
+    host.Focus().SetFocusById("player-tab-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-subrow-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    bridge.ResetLog();
+    g_subtitleResets.clear();
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    bool hasSelectSubtitle = false;
+    bool transcodeReopened = false;
+    for (auto const& entry : bridge.Log())
+    {
+      if (entry == "subtitle:2") hasSelectSubtitle = true;
+      if (entry == "open") transcodeReopened = true;
+    }
+    Check(!g_subtitleResets.empty() && g_subtitleResets.back().index == 2,
+          "转码会话：切内置字幕走 ResetSubtitleAsync（subtitleIndex=2）");
+    Check(hasSelectSubtitle, "转码会话：resetSubtitle 成功后重开旁路字幕流 SelectSubtitle(2)");
+    Check(!transcodeReopened, "转码会话：切内置字幕不重开主播放流");
+
+    // resetSubtitle 失败：回退选中态、不重开旁路流、不重开主播放流。
+    host.Focus().SetFocusById("player-subrow-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    g_subtitleResetOk = false;
+    bridge.ResetLog();
+    g_subtitleResets.clear();
+    host.Focus().SetFocusById("player-subrow-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    bool selectAfterFailedReset = false;
+    bool reopenedAfterFailedReset = false;
+    for (auto const& entry : bridge.Log())
+    {
+      if (entry.rfind("subtitle:", 0) == 0 && entry != "subtitle:2") selectAfterFailedReset = true;
+      if (entry == "subtitle:2") selectAfterFailedReset = true;
+      if (entry == "open") reopenedAfterFailedReset = true;
+    }
+    g_subtitleResetOk = true;
+    Check(!g_subtitleResets.empty() && g_subtitleResets.back().index == 2,
+          "转码会话：resetSubtitle 失败用例确实发出了请求");
+    Check(!selectAfterFailedReset, "转码会话：resetSubtitle 失败不重开旁路字幕流");
+    Check(!reopenedAfterFailedReset, "转码会话：resetSubtitle 失败不重开主播放流");
+    Check(playerProbe->DebugState().find("subsel=1") != std::string::npos,
+          "转码会话：resetSubtitle 失败回退选中态（回到外挂轨）");
+    // 本用例重进了播放页（新实例会重拉一次档位），把计数清回「本屏一次」，
+    // 后面的分辨率页断言仍按「切档不重拉」判定。
+    g_qualityCalls = 1;
     TapKey(host, input, Key::B);
     Settle(host, input, drawContext, context.Get(), target);
   }
@@ -3789,6 +4355,53 @@ int main()
       Check(after.find("queact=" + std::to_string(activeBefore)) != std::string::npos,
             "resetQuality 失败：当前档位不变");
       // 关抽屉，避免影响后续用例。
+      TapKey(host, input, Key::DPadUp);
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadUp);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+
+    // ---- 评审 #3：关闭字幕后切档重开，OpenAsync 必须带 subtitleVisible=false ----
+    {
+      // 打开字幕抽屉并选「关闭」。当前会话是转码档（上一步切到 1080/720 后仍成立）。
+      if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+        TapKey(host, input, Key::Menu);
+      host.Focus().SetFocusById("player-seekbar");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+      host.Focus().SetFocusById("player-tab-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-subrow--1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(playerProbe->DebugState().find("subsel=-1") != std::string::npos,
+            "关闭重开前置：已选关闭字幕（subsel=-1）");
+      // 切档（同一转码会话 → resetQuality → Close+Open 重开）。
+      host.Focus().SetFocusById("player-tab-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-res-row-2");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(!bridge.LastOpenSubtitleVisible(),
+            "关闭重开：OpenAsync 带 subtitleVisible=false（默认内嵌字幕不重新出现）");
+      Check(bridge.LastOpenSubtitle() < 0,
+            "关闭重开：OpenAsync 不带起播字幕号（-1）");
+      // 复位：打开抽屉回字幕页选回内置轨 0，避免影响后续用例。
+      host.Focus().SetFocusById("player-tab-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-subrow-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
       TapKey(host, input, Key::DPadUp);
       Settle(host, input, drawContext, context.Get(), target);
       TapKey(host, input, Key::DPadUp);
@@ -3988,6 +4601,13 @@ int main()
   Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
         "HUD 收起后第一次 B 只提示、不关流（官方「再按一次」语义）");
   RenderPng(host, drawContext, device.Get(), context.Get(), target, L"31-player-exit-hint.png");
+  // 返回详情时官方会重拉 item/{guid}（T9.y 的 e0）再重算按钮文案：
+  // 这里让回包带上 10% 的进度，验证「播一半返回 → 主按钮变继续播放」。
+  // 注意 `g_detailDurationSec` 保持 0 —— 真实服务端的详情接口 `duration` 就是 0，
+  // 总时长只来自 stream/list 的视频流（`videoDurationSec`）。
+  g_detailWatchedSec = 600;
+  g_detailDurationSec = 0;
+  ResetVodCalls();
   PushKey(input, Key::B);
   Step(host, input);
   std::printf("  bridge log:");
@@ -4010,6 +4630,26 @@ int main()
   }
   Settle(host, input, drawContext, context.Get(), target);
   Check(host.Focus().FocusedId() == "detail-play", "返回详情焦点记忆 = detail-play");
+  // 官方 `C2638wb0.e()` 的 `z` 是「进度百分比严格落在 1%~99%」：
+  // 刚开头(=1%)与已看完(>=99%)都不算续播，纯 `watched_ts > 0` 会误报。
+  Check(!ui::screens::IsResumePlayable(0, 6000) &&
+            !ui::screens::IsResumePlayable(60, 6000) &&
+            ui::screens::IsResumePlayable(600, 6000) &&
+            ui::screens::IsResumePlayable(5939, 6000) &&
+            !ui::screens::IsResumePlayable(5940, 6000) &&
+            !ui::screens::IsResumePlayable(600, 0),
+        "续播判据：1%~99% 之间才算续播（官方 C2638wb0.e 的 z）");
+  {
+    // 只更新进度：轨列表、演职员、滚动位置都不重跑（`RefreshResumeProgress`）。
+    Check(g_detailCalls == 1, "返回详情重拉一次 item/{guid}（官方 T9.y → e0）");
+    Check(g_streamCalls == 0 && g_actorCalls == 0,
+          "返回详情重拉不重复请求轨列表与演职员");
+    auto* resumeProbe = Probe(host);
+    Check(resumeProbe && resumeProbe->DebugState().find("playLabel=继续播放") != std::string::npos,
+          "返回详情：有进度时主按钮文案 = 继续播放（时长来自 stream/list 视频流）");
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+  }
   std::printf("  renderVideo noop=%d（起播前）\n", noopBefore);
   Check(noopBefore >= 1, "未起播时 RenderVideo 是 no-op");
 
@@ -4048,6 +4688,57 @@ int main()
     bridge.SetDurationMs(3600000);
   }
 
+  // 重开后的字幕：确定计划已经随 OpenAsync 生效，不再补切轨或补显隐。
+  {
+    // 前面的删除夹具曾把外挂写成详情页偏好；本用例先明确选回内置轨。
+    host.Focus().SetFocusById("detail-subtitle");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    host.Focus().SetFocusById("detail-pick-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* replayProbe = Probe(host);
+    Check(replayProbe && replayProbe->DebugState().find("subsel=0") != std::string::npos,
+          "重开重放前置：起播选中内置字幕轨（subsel=0）");
+    bridge.ResetLog();
+    bridge.FinishPlayback();
+    Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-end-replay");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);  // Replay：Close + Open（带 CurrentSubtitleStreamIndex）
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    int reopenSeekSubtitleCalls = 0;
+    bool reopenSeekVisibleOn = false;
+    for (auto const& entry : bridge.Log())
+    {
+      if (entry.rfind("subtitle:", 0) == 0) ++reopenSeekSubtitleCalls;
+      if (entry == "subtitle-on") reopenSeekVisibleOn = true;
+    }
+    Check(bridge.LastOpenSubtitleMode() == SubtitleStartMode::Disabled &&
+              bridge.LastOpenSubtitle() < 0,
+          "重开重放：托管打开不在 OpenAsync 预选字幕");
+    Check(!reopenSeekVisibleOn, "重开重放：不再补 SetSubtitleVisible(true)");
+    bool replayBuiltin = false;
+    for (auto const& entry : bridge.Log())
+      if (entry == "subtitle:2") replayBuiltin = true;
+    Check(reopenSeekSubtitleCalls == 1 && replayBuiltin,
+          "重开重放：就绪后按当前期望重放内置轨 2（一条命令，不关旧流）");
+    // 重开后的 HUD 是收起的（结束页 → Replay 不恢复），B 一次是「退出确认」提示、
+    // 2 秒内第二次才真正退出。
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "重开重放用例：退出回详情");
+  }
+
   PushKey(input, Key::B);
   Step(host, input);
   Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "B：详情 → 首页");
@@ -4067,6 +4758,118 @@ int main()
     host.Nav().FinishTransition();
     RenderOnly(host, drawContext, context.Get(), target);
   };
+  auto ResetToHome = [&]() {
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+  };
+
+  // ---- issue #52 复审：起播字幕计划必须等目标媒体自己的列表；字幕失败不拦视频 ----
+  {
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+
+    // 1) 多文件条目：预拉先回了文件 0 的列表，play/info 随后选中文件 1。
+    //    记住的字幕只存在于文件 1；必须等文件 1 自己的重拉结果，不能拿文件 0 列表规划。
+    g_splitMediaSubtitlesForTest = true;
+    g_playInfoMediaGuidOverride = "media-file-1";
+    g_playInfoSubtitleGuidOverride = "sub-media-file-1";
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    auto* splitProbe = Probe(host);
+    std::printf("  subtitle split-media: %s\n",
+                splitProbe ? splitProbe->DebugState().c_str() : "(null)");
+    Check(splitProbe && splitProbe->DebugState().find("err=0") != std::string::npos,
+          "起播计划：多文件条目不因旧文件字幕列表拒绝播放");
+    int splitOpens = 0;
+    for (auto const& e : bridge.Log())
+      if (e == "open") ++splitOpens;
+    Check(splitOpens == 1, "起播计划：旧文件列表达标后也只打开一次播放器");
+    bool appliedTargetFile = false;
+    for (auto const& e : bridge.Log())
+      if (e == "subtitle:6") appliedTargetFile = true;
+    Check(bridge.LastOpenSubtitleMode() == SubtitleStartMode::Disabled &&
+              bridge.LastOpenSubtitle() < 0 && appliedTargetFile,
+          "起播计划：托管打开后按目标文件 1 的字幕轨应用内嵌号 6，不是旧文件 0 的 2");
+    Check(splitProbe && splitProbe->DebugState().find("subsel=0") != std::string::npos &&
+              splitProbe->DebugState().find("subvis=1") != std::string::npos,
+          "起播计划：目标字幕轨落地并显示");
+    ResetToHome();
+    g_splitMediaSubtitlesForTest = false;
+    g_playInfoMediaGuidOverride.clear();
+    g_playInfoSubtitleGuidOverride.clear();
+
+    // 2) 记住的字幕 guid 已不在列表：回退默认轨照常播放，清掉坏偏好，不落错误页。
+    g_playInfoSubtitleGuidOverride = "sub-removed";
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    auto* goneProbe = Probe(host);
+    std::printf("  subtitle remembered-missing: %s\n",
+                goneProbe ? goneProbe->DebugState().c_str() : "(null)");
+    Check(goneProbe && goneProbe->DebugState().find("err=0") != std::string::npos,
+          "起播计划：记住的字幕轨不存在时仍正常打开视频");
+    bool appliedDefault = false;
+    for (auto const& e : bridge.Log())
+      if (e == "subtitle:2") appliedDefault = true;
+    Check(bridge.LastOpenSubtitleMode() == SubtitleStartMode::Disabled &&
+              appliedDefault,
+          "起播计划：记住的轨不存在时回退到默认内嵌轨 2");
+    Check(goneProbe && goneProbe->DebugState().find("subsel=0") != std::string::npos,
+          "起播计划：回退后 UI 选中默认轨");
+    std::string gonePending;
+    services.Storage().GetString("pending_play", gonePending);
+    Check(PendingPlayLine(gonePending, 9) == "sub-builtin",
+          "起播计划：坏 guid 被本次实际选择覆盖，不再写回服务端");
+    ResetToHome();
+    g_playInfoSubtitleGuidOverride.clear();
+
+    // 3) stream/list 失败：字幕信息是可选元数据，按 Default 起播而不是拒绝视频。
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    g_failStreamsForTest = true;
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    g_failStreamsForTest = false;
+    auto* noStreamsProbe = Probe(host);
+    std::printf("  subtitle streams-failed: %s\n",
+                noStreamsProbe ? noStreamsProbe->DebugState().c_str() : "(null)");
+    Check(noStreamsProbe && noStreamsProbe->DebugState().find("err=0") != std::string::npos,
+          "起播计划：字幕列表请求失败不阻断主视频播放");
+    bool appliedAuto = false;
+    for (auto const& e : bridge.Log())
+      if (e == "subtitle:-2") appliedAuto = true;
+    Check(bridge.LastOpenSubtitleMode() == SubtitleStartMode::Disabled &&
+              bridge.LastOpenSubtitle() < 0 && appliedAuto,
+          "起播计划：字幕列表不可用时由 Auto 命令兜底，不恢复播放层自选默认");
+    Check(noStreamsProbe &&
+              noStreamsProbe->DebugState().find("applied=auto:/-1") != std::string::npos &&
+              noStreamsProbe->DebugState().find("desired=auto:/-1") != std::string::npos,
+          "起播计划：字幕列表不可用时 applied/desired 保持 Auto（没有列表轨可落）");
+    ResetToHome();
+    g_playInfoSubtitleGuidOverride.clear();
+
+    // 4) 转码 HLS 的 Auto 兜底回执是合成流 uniqueId（9000+），列表里没有同号轨：
+    //    不能把这个内部号当成服务端轨号写进 applied，否则重开会拿 9000 重放。
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    g_failStreamsForTest = true;
+    g_subtitleAutoAppliedIndex = 9000;
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    g_failStreamsForTest = false;
+    g_subtitleAutoAppliedIndex = 2;
+    auto* hlsAutoProbe = Probe(host);
+    std::printf("  subtitle hls-auto: %s\n",
+                hlsAutoProbe ? hlsAutoProbe->DebugState().c_str() : "(null)");
+    Check(hlsAutoProbe && hlsAutoProbe->DebugState().find("err=0") != std::string::npos,
+          "起播计划：HLS Auto 兜底不阻断主视频播放");
+    Check(hlsAutoProbe &&
+              hlsAutoProbe->DebugState().find("applied=auto:/-1") != std::string::npos &&
+              hlsAutoProbe->DebugState().find("desired=auto:/-1") != std::string::npos,
+          "起播计划：Auto 命中 HLS 合成流时 applied/desired 保持 Auto，不写 9000 轨号");
+    ResetToHome();
+    g_playInfoSubtitleGuidOverride.clear();
+  }
 
   // ---- 行装载：返回首页时把「还在飞的一轮」接上 ----
   // Push 子屏不会给首页调 OnLeave，所以库行请求在推屏期间都还活着；但 OnResume 会换 token
@@ -4101,6 +4904,199 @@ int main()
     Settle(host, input, drawContext, context.Get(), target);
     PushKey(input, Key::Enter);
     for (int i = 0; i < 6; ++i) Step(host, input);
+  }
+
+  // ---------------- #51：播完 / 手动标记已看后清理进度覆盖 ----------------
+  {
+    auto& watched = host.Context().watched;
+    auto labelIs = [&](char const* expected) {
+      auto* probe = Probe(host);
+      return probe &&
+             probe->DebugState().find(std::string(" playLabel=") + expected) != std::string::npos;
+    };
+
+    // 95% 续播，首次上报写入 95%，在下一次 15 s 心跳前自然播完。
+    const std::string finishGuid = "test-resume-finish";
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    bridge.SetDurationMs(6000 * 1000);
+    g_playStartMs = 5700 * 1000;
+    ScreenParams finishParams;
+    finishParams.guid = finishGuid;
+    finishParams.title = "95% 续播到播完";
+    EnterScreen("detail", std::move(finishParams));
+    Check(labelIs("播放"), "#51：95% 续播用例起播前详情主按钮为「播放」");
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "#51：95% 续播用例已进入播放页");
+    Check(watched.Progress(finishGuid) == 5700,
+          "#51：95% 起播的进度已写入会话覆盖");
+    g_watchedCalls.clear();
+    bridge.FinishPlayback();
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls.back().first == finishGuid &&
+              g_watchedCalls.back().second,
+          "#51：自然播完标记已看一次");
+    Check(watched.Resolve(finishGuid, false) && watched.Progress(finishGuid) == 0,
+          "#51：自然播完成功后已看覆盖生效、进度墓碑覆盖为 0");
+    auto* finishEnd = Probe(host);
+    Check(finishEnd && finishEnd->DebugState().find("end=1") != std::string::npos,
+          "#51：自然播完用例显示结束页");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "#51：自然播完退出回到详情");
+    Check(labelIs("播放"), "#51：95% 续播播完返回详情后主按钮为「播放」");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+
+    // 播到中途返回详情（有会话进度覆盖，服务端详情也还是未看），再手动标记已看。
+    const std::string markGuid = "test-mark-watched";
+    watched.SetProgress(markGuid, 1800);
+    g_detailWatchedSec = 1800;
+    g_detailDurationSec = 0;
+    g_playStartMs = -1;
+    bridge.SetDurationMs(3600 * 1000);
+    ScreenParams markParams;
+    markParams.guid = markGuid;
+    markParams.title = "播到中途后标记已看";
+    EnterScreen("detail", std::move(markParams));
+    Check(labelIs("继续播放"), "#51：中途返回详情有进度时主按钮为「继续播放」");
+    g_watchedCalls.clear();
+    host.Focus().SetFocusById("detail-watched");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls.back().first == markGuid &&
+              g_watchedCalls.back().second,
+          "#51：详情页手动标记已看一次");
+    Check(watched.Resolve(markGuid, false) && watched.Progress(markGuid) == 0,
+          "#51：手动标记已看成功后写入已看覆盖、清理进度覆盖");
+    auto* markProbe = Probe(host);
+    if (markProbe) std::printf("  #51 manual watched: %s\n", markProbe->DebugState().c_str());
+    Check(labelIs("播放"), "#51：手动标记已看后主按钮立即为「播放」");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+
+    // 手动标记已看失败：回滚已看，原进度覆盖必须保留，用户仍可继续播放。
+    const std::string markFailGuid = "test-mark-watched-fail";
+    watched.SetProgress(markFailGuid, 1800);
+    g_detailWatchedSec = 1800;
+    g_detailDurationSec = 0;
+    ScreenParams markFailParams;
+    markFailParams.guid = markFailGuid;
+    markFailParams.title = "标记已看失败保留进度";
+    EnterScreen("detail", std::move(markFailParams));
+    Check(labelIs("继续播放"), "#51：标记失败用例起播前主按钮为「继续播放」");
+    g_watchedCalls.clear();
+    g_failNextSetWatched = true;
+    host.Focus().SetFocusById("detail-watched");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls.back().first == markFailGuid &&
+              g_watchedCalls.back().second,
+          "#51：标记失败用例发出一次已看写入且未确认");
+    Check(!watched.Resolve(markFailGuid, false) && watched.Progress(markFailGuid) == 1800,
+          "#51：标记失败不写已看覆盖、不清原进度覆盖");
+    Check(labelIs("继续播放"), "#51：标记失败后主按钮回滚为「继续播放」");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+
+    // 结束页立刻退出，item/watched 的成功回包晚到：状态仍要更新，正在显示的详情也要跟随。
+    const std::string lateGuid = "test-late-watched";
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    bridge.SetDurationMs(6000 * 1000);
+    g_playStartMs = 5700 * 1000;
+    ScreenParams lateParams;
+    lateParams.guid = lateGuid;
+    lateParams.title = "回包晚于退出";
+    EnterScreen("detail", std::move(lateParams));
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "#51：迟到回包用例已进入播放页");
+    Check(watched.Progress(lateGuid) == 5700,
+          "#51：迟到回包用例的 95% 进度已写入覆盖");
+    g_watchedCalls.clear();
+    g_deferSetWatched = true;
+    bridge.FinishPlayback();
+    for (int i = 0; i < 2; ++i) Step(host, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls.back().first == lateGuid,
+          "#51：播完已发出 item/watched 且回包仍挂起");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "#51：回包挂起时已从结束页退出到详情");
+    Check(!watched.Resolve(lateGuid, false) && watched.Progress(lateGuid) == 5700,
+          "#51：回包未到前仍保留旧状态");
+    g_deferSetWatched = false;
+    FlushDeferredSetWatched();
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(watched.Resolve(lateGuid, false) && watched.Progress(lateGuid) == 0,
+          "#51：退出后迟到的已看回包仍更新会话覆盖");
+    Check(labelIs("播放"), "#51：迟到的已看回包到达后详情主按钮变回「播放」");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+
+    // 手工标已看后重新播放：旧「已看」覆盖不能压住新进度，否则播到一半返回详情
+    // 仍显示「播放」，点击后却按服务端记录续播。
+    const std::string replayGuid = "test-playback-resets-watched";
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    g_playStartMs = 0;
+    bridge.SetDurationMs(6000 * 1000);
+    ScreenParams replayParams;
+    replayParams.guid = replayGuid;
+    replayParams.title = "已看后重新播放";
+    EnterScreen("detail", std::move(replayParams));
+    host.Focus().SetFocusById("detail-watched");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(watched.Resolve(replayGuid, false) && labelIs("播放"),
+          "播放重置已看前置：手动标记已看生效，主按钮为「播放」");
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "播放重置已看：已看影片仍能进入播放页");
+    bridge.AdvanceTo(3000 * 1000);
+    Step(host, input);
+    host.Nav().Pop();
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(!watched.Resolve(replayGuid, true) && watched.Progress(replayGuid) == 3000,
+          "播放重置已看：退出播放后旧已看覆盖清除并保留新进度");
+    Check(labelIs("继续播放"), "播放重置已看：播到一半返回详情主按钮为「继续播放」");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+
+    bridge.SetDurationMs(3600 * 1000);
+    g_playStartMs = -1;
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    g_deferSetWatched = false;
+    g_watchedPending.clear();
+    g_failNextSetWatched = false;
   }
 
   // ---- 海报异步续体：OnResume 换代后，旧一轮在飞的海报回调必须被挡掉 ----

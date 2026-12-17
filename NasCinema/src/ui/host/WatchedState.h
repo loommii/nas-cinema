@@ -35,15 +35,31 @@ public:
 
   void Clear() override
   {
-    if (m_values.empty()) return;
+    if (m_values.empty() && m_progress.empty()) return;
     m_values.clear();
+    m_progress.clear();
     ++m_revision;
   }
 
   std::uint64_t Revision() const override { return m_revision; }
 
+  void SetProgress(std::string_view guid, int watchedSec) override
+  {
+    if (guid.empty() || watchedSec < 0) return;
+    // 0 也是有效覆盖（已看后的墓碑），不能当成没写；详情页按 `>= 0` 优先采用。
+    m_progress[std::string(guid)] = watchedSec;
+  }
+
+  int Progress(std::string_view guid) const override
+  {
+    if (guid.empty()) return -1;
+    auto found = m_progress.find(std::string(guid));
+    return found == m_progress.end() ? -1 : found->second;
+  }
+
 private:
   std::map<std::string, bool, std::less<>> m_values;
+  std::map<std::string, int, std::less<>> m_progress;
   std::uint64_t m_revision = 0;
 };
 

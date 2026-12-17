@@ -21,8 +21,10 @@
 
 #include "kodi/player/VideoPlayerAudio.h"
 #include "kodi/player/VideoPlayerSubtitle.h"
+#include "kodi/player/subtitles/hls/HlsSubtitleSource.h"
 #include "kodi/player/FrameDuration.h"
 #include "kodi/platform/KodiLog.h"
+#include "kodi/input/Url.h"
 #include "kodi/platform/MathUtils.h"
 #include "kodi/platform/ServiceBroker.h"
 #include "kodi/platform/StringUtils.h"
@@ -49,12 +51,33 @@ using namespace std::chrono_literals;
 
 namespace
 {
-// 日志里去掉 query（签名参数），只保留资源路径
-std::string RedactUrl(const std::string& url)
+using KodiInput::RedactUrl;
+
+// 内嵌字幕切换由播放线程完成，成功或失败都要把调用方 token 原样带回；
+// 只带流号的 CDVDMsgInt 无法让迟到回执与最新一次 UI 选择对上。
+class CSubtitleSelectMsg final : public CDVDMsg
 {
-  const size_t q = url.find('?');
-  return q == std::string::npos ? url : url.substr(0, q) + "?<redacted>";
-}
+public:
+  CSubtitleSelectMsg(int streamId, int token)
+    : CDVDMsg(PLAYER_SET_SUBTITLESTREAM), m_streamId(streamId), m_token(token)
+  {
+  }
+
+  int m_streamId;
+  int m_token;
+};
+
+// 统一字幕命令：只由播放线程消费。外挂解析器已由桥 worker 准备，消息里只带结果。
+class CSubtitleCommandMsg final : public CDVDMsg
+{
+public:
+  explicit CSubtitleCommandMsg(PlayerSubtitleCommand command)
+    : CDVDMsg(PLAYER_SET_SUBTITLESTREAM), m_command(std::move(command))
+  {
+  }
+
+  PlayerSubtitleCommand m_command;
+};
 } // namespace
 
 CVideoPlayer::CVideoPlayer(IPlayerCallback& callback, PlayerFactories factories)
@@ -166,21 +189,27 @@ bool CVideoPlayer::OpenFile(const std::string& url, const CPlayerOptions& option
   m_processInfo->SetNewTempo(1.0f);
 
   m_processInfo->SetPlayTimes(0, 0, 0, 0);
-  // 字幕显隐也是「每次会话从头来」：`CVideoSettings` 是进程级的，上一部片
-  // 关过字幕（`_no_display_`）不能影响下一部。回到 Kodi 的默认 `m_SubtitleOn = true`，
-  // 真正的选择由 UI 起播后按 `play/info` 回包覆盖（`ApplyServerSubtitleSelection`）。
+  // 字幕策略属于本次会话，不能被上一部片留在进程级设置里的显隐/轨号覆盖。
+  // UI 在调用前已确定来源；播放层仍按 Kodi 的播放线程异步开流。
   {
+    const PlayerSubtitleStart subtitleStart = m_playerOptions.subtitleStart;
+    m_subtitleStart.store(subtitleStart);
     CVideoSettings settings = m_processInfo->GetVideoSettings();
-    settings.m_SubtitleOn = true;
-    settings.m_SubtitleStream = -1;
+    settings.m_SubtitleOn = subtitleStart != PlayerSubtitleStart::Disabled;
+    settings.m_SubtitleStream =
+        subtitleStart == PlayerSubtitleStart::Embedded ? m_playerOptions.subtitleStream : -1;
+    m_pendingSubtitleToken.store(0);
     // 音轨同理：上一部片选的轨的 uniqueId 在新文件里指向别的流（甚至越界），
-    // 必须回到 Kodi 默认的「-1 = 用默认轨」。
-    settings.m_AudioStream = -1;
+    // 必须回到 Kodi 默认的「-1 = 用默认轨」；本次起播带了目标轨就用它。
+    settings.m_AudioStream = m_playerOptions.audioStream;
     m_processInfo->SetVideoSettings(settings);
   }
   m_bAbortRequest = false;
   m_error = false;
   m_bCloseRequest = false;
+  m_effectiveSubtitleIndex.store(-1);
+  m_hasPendingHlsSubtitle = false;
+  m_pendingSubtitleCommands.clear();
   if (m_renderManager)
     m_renderManager->PreInit();
 
@@ -388,44 +417,95 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
   // 运行中切换走 `HandleMessages` 的 PLAYER_SET_AUDIOSTREAM / PLAYER_SET_SUBTITLESTREAM
   // 分支（关流 → 开流 → trickplay seek 回位，Kodi VideoPlayer.cpp:2787-2895）。
 
-  // 字幕：优先 `m_SubtitleStream` 指定的轨（UI 起播选轨的结果，也可能是「demuxer 还没
-  // 就绪时就记下」的那条），找不到再退回第一条能开的。Kodi 的完整偏好排序见
-  // VideoPlayer.cpp:925-947 的 PredicateSubtitlePriority，偏好来自 GUI 设置，等 UI 阶段再接。
-  // 这一步不能省：不在这里选流，字幕线程永远拿不到包。
+  // 字幕来源由本次会话的策略决定。Disabled 必须连流都不开：仅设置 m_SubtitleOn=false
+  // 挡不住 Kodi 的强制字幕（渲染器对 bForced 不过滤显隐）。
+  // 外挂是独立来源：流变化重建内置字幕流不能关掉它的渲染，也不能把 Disabled 当成
+  // 「用户关闭」。外挂安装时已停止内置来源，这里只保持显隐即可。
+  if (m_effectiveSubtitleIndex.load() == -2)
+  {
+    if (m_VideoPlayerVideo)
+      m_VideoPlayerVideo->EnableSubtitle(true);
+    return;
+  }
   valid = false;
   {
-    const int wantedSubtitle = m_processInfo->GetVideoSettings().m_SubtitleStream;
+    const PlayerSubtitleStart subtitleStart = m_subtitleStart.load();
+    int wantedSubtitle = m_processInfo->GetVideoSettings().m_SubtitleStream;
     const auto subtitleStreams = m_pDemuxer->GetStreams();
-    for (int pass = 0; pass < 2 && !valid; ++pass)
+    if (subtitleStart == PlayerSubtitleStart::Disabled)
     {
+      CloseStream(m_CurrentSubtitle, false);
+    }
+    else if (subtitleStart == PlayerSubtitleStart::Embedded)
+    {
+      bool realTargetPresent = false;
       for (CDemuxStream* stream : subtitleStreams)
       {
-        if (!stream || stream->type != STREAM_SUBTITLE || stream->disabled)
+        if (!stream || stream->type != STREAM_SUBTITLE || stream->uniqueId != wantedSubtitle)
           continue;
-        if (pass == 0 && (wantedSubtitle < 0 || stream->uniqueId != wantedSubtitle))
-          continue;
-
+        realTargetPresent = true;
         if (OpenStream(m_CurrentSubtitle, stream->demuxerId, stream->uniqueId, stream->source,
                        reset))
         {
           valid = true;
-          // 这行是「列表勾着中文、画面却是英文」类问题的判据：它说明真正开的是哪条流。
-          CLog::LogF(LOGINFO, "起播字幕流 {} 已开（{}）", stream->uniqueId,
-                     (pass == 0 && wantedSubtitle >= 0) ? "按起播选轨" : "默认第一条");
+          CLog::LogF(LOGINFO, "起播字幕流 {} 已开（按确定计划）", stream->uniqueId);
+        }
+        break;
+      }
+      // 转码 HLS 的资源标识是合成旁路流；映射的是同一选择，不是目标缺失时退回第一条。
+      if (!valid && !realTargetPresent && wantedSubtitle >= 0)
+      {
+        for (CDemuxStream* stream : subtitleStreams)
+        {
+          if (!stream || stream->type != STREAM_SUBTITLE || stream->disabled ||
+              HlsSubtitlePlaylistForStream(stream->uniqueId).empty())
+            continue;
+          if (OpenStream(m_CurrentSubtitle, stream->demuxerId, stream->uniqueId, stream->source,
+                         reset))
+          {
+            valid = true;
+            CLog::LogF(LOGINFO, "起播字幕按 HLS 旁路映射打开（目标 {}）", wantedSubtitle);
+          }
           break;
         }
       }
+      const int pendingToken = m_pendingSubtitleToken.exchange(0);
+      const uint64_t pendingSession = CurrentSubtitleSession();
+      if (valid && pendingToken != 0)
+        m_callback.OnSubtitleApplied(pendingSession, static_cast<uint64_t>(pendingToken),
+                                     wantedSubtitle);
+      else if (!valid && pendingToken != 0)
+        m_callback.OnSubtitleError(pendingSession, static_cast<uint64_t>(pendingToken),
+                                   wantedSubtitle, "起播时目标字幕流不存在或无法打开");
+      if (!valid)
+      {
+        CLog::LogF(LOGWARNING, "起播字幕目标 {} 不可用，本次不开字幕", wantedSubtitle);
+        CloseStream(m_CurrentSubtitle, false);
+      }
+    }
+    else
+    {
+      // 没有明确选择，才采用默认规则。
+      for (CDemuxStream* stream : subtitleStreams)
+      {
+        if (!stream || stream->type != STREAM_SUBTITLE || stream->disabled)
+          continue;
+        if (OpenStream(m_CurrentSubtitle, stream->demuxerId, stream->uniqueId, stream->source,
+                       reset))
+        {
+          valid = true;
+          CLog::LogF(LOGINFO, "起播字幕流 {} 已开（默认规则）", stream->uniqueId);
+          break;
+        }
+      }
+      if (!valid)
+        CloseStream(m_CurrentSubtitle, false);
     }
   }
-  if (!valid)
-    CloseStream(m_CurrentSubtitle, false); // false = 清 overlay 容器（Kodi 的语义）
-
-  // 与 Kodi VideoPlayer.cpp:953-962 一致：开完流把「本帧是否画」同步成设置里的值。
-  // `CVideoSettings` 是进程级单例（`CProcessInfo`），上一次会话的「关闭字幕」
-  // 会留着 `m_SubtitleOn=false`；不同步的话新会话的流线程（构造时默认 true）
-  // 与用户意图相反 —— 表现为字幕莫名不显示，或关了又自己出来。
   if (m_VideoPlayerVideo)
-    m_VideoPlayerVideo->EnableSubtitle(m_processInfo->GetVideoSettings().m_SubtitleOn);
+    m_VideoPlayerVideo->EnableSubtitle(
+        valid && m_subtitleStart.load() != PlayerSubtitleStart::Disabled &&
+        m_processInfo->GetVideoSettings().m_SubtitleOn);
 }
 
 bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
@@ -553,6 +633,7 @@ void CVideoPlayer::Prepare()
   CreatePlayers();
 
   OpenDefaultStreams();
+  ProcessPendingSubtitleCommands();
 
   // 「从上次停的位置继续播」：只有 starttime/startpercent，没有 EDL（剪裁项）。
   int starttime = 0;
@@ -639,6 +720,7 @@ void CVideoPlayer::Process()
 
       OpenDefaultStreams();
       UpdatePlayState(0);
+      ProcessPendingSubtitleCommands();
     }
 
     // 处理由播放速度引发的 seek
@@ -646,6 +728,10 @@ void CVideoPlayer::Process()
 
     // 更新播放状态
     UpdatePlayState(200);
+    // 最新意图若还没到条件就只保留这一条；旧于栅栏的暂存命令在这里被丢弃。
+    ProcessPendingSubtitleCommands();
+    // HLS 源只有读到新清单才算生效；旧意图的结果直接撤销，不能回执成新操作成功。
+    PollPendingHlsSubtitle();
 
     // 让字幕线程按当前时钟推进（Kodi VideoPlayer.cpp:1424 的同一位置）。
     // 第二个参数是 m_State.time_offset（EDL/章节时间偏移），没有 EDL，恒 0。
@@ -869,6 +955,12 @@ void CVideoPlayer::ProcessSubData(CDemuxStream* pStream, DemuxPacket* pPacket)
 
   if (!drop)
     m_CurrentSubtitle.packets++;
+  if (!m_subtitlePacketLogged)
+  {
+    m_subtitlePacketLogged = true;
+    CLog::LogF(LOGINFO, "字幕首包进入播放线程：stream={} drop={} packets={}",
+               m_CurrentSubtitle.id, drop ? 1 : 0, m_CurrentSubtitle.packets);
+  }
 }
 
 bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
@@ -1396,6 +1488,33 @@ void CVideoPlayer::OnExit()
   m_pDemuxer.reset();
   m_pInputStream.reset();
 
+  // 结束前给当前仍未完成的意图一个终态。被新意图取代的命令不需要回执（屏幕已不再等它），
+  // 但当前命令若随队列被清掉会让 Coordinator 永远停在 Applying。
+  auto failCurrent = [this](uint64_t sessionId, uint64_t opId, int index) {
+    if (sessionId != 0 && opId != 0 && IsSubtitleIntentCurrent(sessionId, opId))
+      m_callback.OnSubtitleError(sessionId, opId, index, "播放会话已结束");
+  };
+  if (m_hasPendingHlsSubtitle)
+    failCurrent(m_hlsSubtitleSession, m_hlsSubtitleOp, m_hlsSubtitleIndex);
+  m_hasPendingHlsSubtitle = false;
+  while (!m_pendingSubtitleCommands.empty())
+  {
+    PlayerSubtitleCommand const& cmd = m_pendingSubtitleCommands.front();
+    failCurrent(cmd.sessionId, cmd.opId, cmd.streamId);
+    m_pendingSubtitleCommands.pop_front();
+  }
+  {
+    std::shared_ptr<CDVDMsg> pending;
+    while (m_messenger.Get(pending, 0ms) == MSGQ_OK)
+    {
+      if (const auto command = std::dynamic_pointer_cast<CSubtitleCommandMsg>(pending))
+      {
+        PlayerSubtitleCommand const& cmd = command->m_command;
+        failCurrent(cmd.sessionId, cmd.opId, cmd.streamId);
+      }
+    }
+  }
+
   m_messenger.End();
 
   m_bStop = true;
@@ -1408,6 +1527,343 @@ void CVideoPlayer::OnExit()
     m_callback.OnPlayBackError();
   else
     m_callback.OnPlayBackEnded();
+}
+
+bool CVideoPlayer::SubmitSubtitleCommand(PlayerSubtitleCommand command)
+{
+  // 只投消息队列：所有流/解析器/显隐状态都归播放线程，调用线程不碰任何字幕成员。
+  if (command.sessionId == 0 || command.opId == 0) return false;
+  if (command.kind == PlayerSubtitleCommandKind::External && !command.prepared) return false;
+  return m_messenger.Put(std::make_shared<CSubtitleCommandMsg>(std::move(command))) == MSGQ_OK;
+}
+
+uint64_t CVideoPlayer::CurrentSubtitleSession() const
+{
+  return m_subtitleIntent.Session();
+}
+
+void CVideoPlayer::BeginSubtitleSession(uint64_t sessionId)
+{
+  m_subtitleIntent.Begin(sessionId);
+  m_effectiveSubtitleIndex.store(-1);
+}
+
+void CVideoPlayer::EndSubtitleSession(uint64_t sessionId)
+{
+  m_subtitleIntent.End(sessionId);
+  m_effectiveSubtitleIndex.store(-1);
+}
+
+void CVideoPlayer::SupersedeSubtitleIntent(uint64_t sessionId, uint64_t opId)
+{
+  m_subtitleIntent.Supersede(sessionId, opId);
+}
+
+bool CVideoPlayer::IsSubtitleIntentCurrent(uint64_t sessionId, uint64_t opId) const
+{
+  return m_subtitleIntent.IsCurrent(sessionId, opId);
+}
+
+void CVideoPlayer::SetEffectiveSubtitleIndex(uint64_t sessionId, int index, bool notify)
+{
+  const int previous = m_effectiveSubtitleIndex.exchange(index);
+  if (notify && previous != index && sessionId != 0)
+    m_callback.OnSubtitleEffectiveChanged(sessionId, index);
+}
+
+void CVideoPlayer::ExecuteSubtitleCommand(PlayerSubtitleCommand const& command)
+{
+  if (!IsSubtitleIntentCurrent(command.sessionId, command.opId))
+  {
+    CLog::LogF(LOGINFO, "字幕命令 op={} sid={} 已过期，丢弃", command.opId,
+               command.sessionId);
+    return;
+  }
+
+  auto applySettings = [this](int streamId, bool visible) {
+    CVideoSettings settings = m_processInfo->GetVideoSettings();
+    settings.m_SubtitleStream = streamId;
+    settings.m_SubtitleOn = visible;
+    m_processInfo->SetVideoSettings(settings);
+    if (m_VideoPlayerVideo) m_VideoPlayerVideo->EnableSubtitle(visible);
+  };
+  m_subtitlePacketLogged = false;
+  if (m_hasPendingHlsSubtitle)
+  {
+    // 上一条 HLS 已经在等清单且尚未生效；新命令到来先停旧加载，避免它在后台
+    // 稍后完成还把旧语言的 overlay 塞进来。实际来源此前已经公告为“无字幕”。
+    if (m_VideoPlayerSubtitle) m_VideoPlayerSubtitle->CloseStream(false);
+    m_CurrentSubtitle.Clear();
+    m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+    CVideoSettings settings = m_processInfo->GetVideoSettings();
+    settings.m_SubtitleStream = -1;
+    settings.m_SubtitleOn = false;
+    m_processInfo->SetVideoSettings(settings);
+    if (m_VideoPlayerVideo) m_VideoPlayerVideo->EnableSubtitle(false);
+  }
+  m_hasPendingHlsSubtitle = false;
+
+  if (command.kind == PlayerSubtitleCommandKind::Close)
+  {
+    // 显式关闭必须同时停掉字幕线程来源与内置流；外挂解析器不占
+    // `m_CurrentSubtitle.id`，所以不能只靠 CloseStream(m_CurrentSubtitle)。
+    if (m_VideoPlayerSubtitle) m_VideoPlayerSubtitle->CloseStream(false);
+    m_CurrentSubtitle.Clear();
+    m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+    m_pendingSubtitleToken.store(0);
+    m_effectiveSubtitleIndex.store(-1);
+    applySettings(-1, false);
+    CLog::LogF(LOGINFO, "字幕命令 op={} sid={}：关闭并停掉当前来源", command.opId,
+               command.sessionId);
+    m_callback.OnSubtitleApplied(command.sessionId, command.opId, -1);
+    return;
+  }
+
+  if (command.kind == PlayerSubtitleCommandKind::External)
+  {
+    if (!m_VideoPlayerSubtitle || !command.prepared)
+    {
+      m_callback.OnSubtitleError(command.sessionId, command.opId, -2, "外挂字幕解析器未准备好");
+      return;
+    }
+    // InstallPreparedFile 内部先建好/持有新解析器，再替换旧来源并清旧 overlay；
+    // 这一步在播放线程执行，不依赖后面的消息顺序。
+    if (!m_VideoPlayerSubtitle->InstallPreparedFile(command.prepared))
+    {
+      m_callback.OnSubtitleError(command.sessionId, command.opId, -2, "外挂字幕安装失败");
+      return;
+    }
+    m_CurrentSubtitle.Clear();
+    m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+    m_pendingSubtitleToken.store(0);
+    m_effectiveSubtitleIndex.store(-2);
+    applySettings(-1, true);
+    CLog::LogF(LOGINFO, "字幕命令 op={} sid={}：外挂已生效 {}", command.opId,
+               command.sessionId, command.path);
+    m_callback.OnSubtitleApplied(command.sessionId, command.opId, -2);
+    return;
+  }
+
+  if (!m_pDemuxer)
+  {
+    m_callback.OnSubtitleError(command.sessionId, command.opId, command.streamId,
+                               "播放线程尚未就绪");
+    return;
+  }
+
+  // HLS 转码字幕是独立取片源。每次明确的 Embedded 命令都重建源，不能在 hint 未变时
+  // 只发 GENERAL_RESET 复用旧清单；resetSubtitle 已重写服务端清单，旧缓存必须失效。
+  auto beginHls = [&](CDemuxStream* stream, int callbackIndex) -> bool {
+    if (!m_VideoPlayerSubtitle) return false;
+    const std::string playlistUrl = HlsSubtitlePlaylistForStream(stream->uniqueId);
+    if (playlistUrl.empty()) return false;
+    auto* subPlayer = static_cast<CVideoPlayerSubtitle*>(m_VideoPlayerSubtitle.get());
+    const double startUs = m_pDemuxer ? m_pDemuxer->GetStartTimeUs() : 0.0;
+    if (!subPlayer->OpenHlsSubtitle(
+            playlistUrl,
+            [this](const std::string& url) {
+              return m_pInputStream ? m_pInputStream->CreateNested(url) : nullptr;
+            },
+            startUs))
+      return false;
+    // 与 OpenStream 成功分支保持同一份当前流信息；旁路没有 demux 包，但流变化检测、
+    // OpenDefaultStreams 和调试信息仍依赖这些字段。
+    m_CurrentSubtitle.id = stream->uniqueId;
+    m_CurrentSubtitle.demuxerId = stream->demuxerId;
+    m_CurrentSubtitle.source = stream->source;
+    m_CurrentSubtitle.hint.Assign(*stream, true);
+    m_CurrentSubtitle.stream = static_cast<void*>(stream);
+    m_CurrentSubtitle.changes = stream->changes;
+    m_CurrentSubtitle.lastdts = DVD_NOPTS_VALUE;
+    m_subtitleStart.store(PlayerSubtitleStart::Embedded);
+    applySettings(callbackIndex, true);
+    // OpenHlsSubtitle 已撤下旧源，实际来源先变为「无」；只有后台清单读到并解析成功
+    // 后 PollPendingHlsSubtitle 才回操作成功。过程中新意图可立即作废它。
+    SetEffectiveSubtitleIndex(command.sessionId, -1, true);
+    m_hasPendingHlsSubtitle = true;
+    m_hlsSubtitleSession = command.sessionId;
+    m_hlsSubtitleOp = command.opId;
+    m_hlsSubtitleIndex = callbackIndex;
+    CLog::LogF(LOGINFO, "字幕命令 op={}：开始重建 HLS 字幕源（请求轨 {}）", command.opId,
+               callbackIndex);
+    return true;
+  };
+
+  CDemuxStream* target = nullptr;
+  const auto streams = m_pDemuxer->GetStreams();
+  if (command.kind == PlayerSubtitleCommandKind::Embedded)
+  {
+    for (CDemuxStream* stream : streams)
+    {
+      if (stream && stream->type == STREAM_SUBTITLE && stream->uniqueId == command.streamId)
+      {
+        target = stream;
+        break;
+      }
+    }
+    // 转码 HLS 档：UI 传的是服务端 subtitle_index，demux 里只有合成的旁路字幕流；
+    // 没有同号流时改走第一条带 subtitle.m3u8 的合成流（与旧逻辑一致）。
+    if (!target)
+    {
+      for (CDemuxStream* stream : streams)
+      {
+        if (stream && stream->type == STREAM_SUBTITLE &&
+            !HlsSubtitlePlaylistForStream(stream->uniqueId).empty())
+        {
+          target = stream;
+          break;
+        }
+      }
+    }
+  }
+  else // Auto：只用于字幕列表拿不到时的兼容兜底
+  {
+    // 不只试第一条：某条打不开时继续找下一个候选。每次失败 OpenStream 会把该流标为
+    // disabled，下一次流变化不会再反复碰它。
+    for (CDemuxStream* stream : streams)
+    {
+      if (!stream || stream->type != STREAM_SUBTITLE || stream->disabled) continue;
+      if (!HlsSubtitlePlaylistForStream(stream->uniqueId).empty())
+      {
+        if (beginHls(stream, stream->uniqueId)) return;
+        continue; // HLS 启动失败不能退回 OpenStream；后者对同一旁路只会 GENERAL_RESET 旧源
+      }
+      if (OpenStream(m_CurrentSubtitle, stream->demuxerId, stream->uniqueId, stream->source))
+      {
+        m_subtitleStart.store(PlayerSubtitleStart::Embedded);
+        m_pendingSubtitleToken.store(0);
+        applySettings(stream->uniqueId, true);
+        m_effectiveSubtitleIndex.store(stream->uniqueId);
+        CLog::LogF(LOGINFO, "字幕命令 op={}：Auto 选中内嵌字幕 {} 并生效", command.opId,
+                   stream->uniqueId);
+        m_callback.OnSubtitleApplied(command.sessionId, command.opId, stream->uniqueId);
+        return;
+      }
+    }
+    CLog::LogF(LOGWARNING, "字幕命令 op={}：没有可打开的字幕候选", command.opId);
+    m_callback.OnSubtitleError(command.sessionId, command.opId, command.streamId,
+                               "没有可打开的字幕候选");
+    return;
+  }
+
+  if (!target)
+  {
+    CLog::LogF(LOGWARNING, "字幕命令 op={}：目标 {} 不存在或类型不对", command.opId,
+               command.streamId);
+    m_callback.OnSubtitleError(command.sessionId, command.opId, command.streamId,
+                               "目标字幕流不存在或类型不对");
+    return;
+  }
+
+  if (command.kind == PlayerSubtitleCommandKind::Embedded)
+  {
+    if (!HlsSubtitlePlaylistForStream(target->uniqueId).empty())
+    {
+      if (beginHls(target, command.streamId)) return;
+      CLog::LogF(LOGWARNING, "字幕命令 op={}：HLS 字幕源启动失败", command.opId);
+      m_callback.OnSubtitleError(command.sessionId, command.opId, command.streamId,
+                                 "HLS 字幕源启动失败");
+      return;
+    }
+  }
+
+  // 不先 CloseStream：OpenSubtitleStream 内部先创建新 codec，成功后才替换旧来源。
+  // 因此打开失败时旧的 m_CurrentSubtitle 仍在，applied 不被失败目标破坏。
+  if (!OpenStream(m_CurrentSubtitle, target->demuxerId, target->uniqueId, target->source))
+  {
+    CLog::LogF(LOGWARNING, "字幕命令 op={}：打开内嵌字幕 {} 失败，保留原轨", command.opId,
+               target->uniqueId);
+    m_callback.OnSubtitleError(command.sessionId, command.opId, command.streamId,
+                               "打开内嵌字幕流失败");
+    return;
+  }
+
+  const int wanted = command.kind == PlayerSubtitleCommandKind::Auto ? target->uniqueId
+                                                                      : command.streamId;
+  m_subtitleStart.store(PlayerSubtitleStart::Embedded);
+  m_pendingSubtitleToken.store(0);
+  m_effectiveSubtitleIndex.store(wanted);
+  applySettings(wanted, true);
+  CLog::LogF(LOGINFO, "字幕命令 op={}：内嵌字幕已生效（demux {}，请求 {}）", command.opId,
+             target->uniqueId, wanted);
+  CLog::LogF(LOGINFO, "字幕命令 op={}：显示标志 renderSubs={} settingsOn={}", command.opId,
+             m_VideoPlayerVideo && m_VideoPlayerVideo->IsSubtitleEnabled(),
+             m_processInfo->GetVideoSettings().m_SubtitleOn);
+  m_callback.OnSubtitleApplied(command.sessionId, command.opId, wanted);
+}
+
+void CVideoPlayer::ProcessPendingSubtitleCommands()
+{
+  while (!m_pendingSubtitleCommands.empty())
+  {
+    PlayerSubtitleCommand const& front = m_pendingSubtitleCommands.front();
+    if (!IsSubtitleIntentCurrent(front.sessionId, front.opId))
+    {
+      CLog::LogF(LOGINFO, "丢弃已被新意图取代的暂存字幕命令 op={}", front.opId);
+      m_pendingSubtitleCommands.pop_front();
+      continue;
+    }
+    if (!m_pDemuxer) return;
+    // 外挂安装必须等 streamsReady：此前再跑 OpenDefaultStreams 会把解析器清掉。
+    if (front.kind == PlayerSubtitleCommandKind::External && !m_State.streamsReady) break;
+    PlayerSubtitleCommand command = std::move(m_pendingSubtitleCommands.front());
+    m_pendingSubtitleCommands.pop_front();
+    CLog::LogF(LOGINFO, "处理播放线程暂存的字幕命令 op={} kind={}", command.opId,
+               static_cast<int>(command.kind));
+    ExecuteSubtitleCommand(command);
+  }
+}
+
+void CVideoPlayer::PollPendingHlsSubtitle()
+{
+  if (!m_hasPendingHlsSubtitle) return;
+
+  if (!IsSubtitleIntentCurrent(m_hlsSubtitleSession, m_hlsSubtitleOp))
+  {
+    // 旧意图还没成功就被作废：旧源已经撤下，不能再让它在稍后显示。
+    m_hasPendingHlsSubtitle = false;
+    if (m_VideoPlayerSubtitle) m_VideoPlayerSubtitle->CloseStream(false);
+    m_CurrentSubtitle.Clear();
+    m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+    m_effectiveSubtitleIndex.store(-1);
+    CVideoSettings settings = m_processInfo->GetVideoSettings();
+    settings.m_SubtitleStream = -1;
+    settings.m_SubtitleOn = false;
+    m_processInfo->SetVideoSettings(settings);
+    if (m_VideoPlayerVideo) m_VideoPlayerVideo->EnableSubtitle(false);
+    CLog::LogF(LOGINFO, "HLS 字幕源 op={} 已过期，停止加载", m_hlsSubtitleOp);
+    return;
+  }
+
+  int state = static_cast<int>(KodiSubtitles::HlsPlaylistState::Failed);
+  if (m_VideoPlayerSubtitle)
+    state = m_VideoPlayerSubtitle->GetHlsPlaylistState();
+  if (state == static_cast<int>(KodiSubtitles::HlsPlaylistState::Loading)) return;
+
+  const uint64_t session = m_hlsSubtitleSession;
+  const uint64_t op = m_hlsSubtitleOp;
+  const int index = m_hlsSubtitleIndex;
+  m_hasPendingHlsSubtitle = false;
+  if (state == static_cast<int>(KodiSubtitles::HlsPlaylistState::Ready))
+  {
+    m_effectiveSubtitleIndex.store(index);
+    CLog::LogF(LOGINFO, "HLS 字幕源 op={} 新清单已就绪并生效（轨 {}）", op, index);
+    m_callback.OnSubtitleApplied(session, op, index);
+    return;
+  }
+
+  // 清单重试耗尽：此前旧源已撤下，真实状态是无字幕，不能回执成功或保留虚假的旧轨。
+  if (m_VideoPlayerSubtitle) m_VideoPlayerSubtitle->CloseStream(false);
+  m_CurrentSubtitle.Clear();
+  m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+  m_effectiveSubtitleIndex.store(-1);
+  CVideoSettings settings = m_processInfo->GetVideoSettings();
+  settings.m_SubtitleStream = -1;
+  settings.m_SubtitleOn = false;
+  m_processInfo->SetVideoSettings(settings);
+  if (m_VideoPlayerVideo) m_VideoPlayerVideo->EnableSubtitle(false);
+  CLog::LogF(LOGWARNING, "HLS 字幕源 op={} 清单加载失败", op);
+  m_callback.OnSubtitleError(session, op, index, "HLS 字幕清单加载失败");
 }
 
 void CVideoPlayer::HandleMessages()
@@ -1506,10 +1962,56 @@ void CVideoPlayer::HandleMessages()
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_SUBTITLESTREAM))
     {
+      if (const auto command = std::dynamic_pointer_cast<CSubtitleCommandMsg>(pMsg))
+      {
+        const PlayerSubtitleCommand& cmd = command->m_command;
+        if (!IsSubtitleIntentCurrent(cmd.sessionId, cmd.opId))
+        {
+          CLog::LogF(LOGINFO, "丢弃旧字幕命令 op={} sid={}", cmd.opId, cmd.sessionId);
+          continue;
+        }
+        // 最新意图只占一个槽：任何新命令都先作废旧暂存，绝不从队尾绕过旧命令。
+        m_pendingSubtitleCommands.clear();
+        const bool isAutoOrEmbedded = cmd.kind == PlayerSubtitleCommandKind::Embedded ||
+                                      cmd.kind == PlayerSubtitleCommandKind::Auto;
+        const bool needsWait =
+            (isAutoOrEmbedded && !m_pDemuxer) ||
+            (cmd.kind == PlayerSubtitleCommandKind::External &&
+             (!m_pDemuxer || !m_State.streamsReady));
+        if (needsWait)
+        {
+          CLog::LogF(LOGINFO, "字幕命令 op={} 暂存（demux={} streamsReady={}）", cmd.opId,
+                     m_pDemuxer ? 1 : 0, m_State.streamsReady ? 1 : 0);
+          m_pendingSubtitleCommands.push_back(cmd);
+        }
+        else
+          ExecuteSubtitleCommand(cmd);
+        continue;
+      }
       // 对应 Kodi VideoPlayer.cpp:2860-2892 的「切字幕流」分支。
       // 在播放线程上执行：关旧字幕流（false = 清 overlay 容器）→ 开新流。
-      const int streamId = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
+      int streamId = -1;
+      int token = 0;
+      const uint64_t session = CurrentSubtitleSession();
+      if (const auto select = std::dynamic_pointer_cast<CSubtitleSelectMsg>(pMsg))
+      {
+        streamId = select->m_streamId;
+        token = select->m_token;
+      }
+      else
+      {
+        streamId = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
+      }
 
+      if (streamId < 0)
+      {
+        CloseStream(m_CurrentSubtitle, false);
+        CVideoSettings settings = m_processInfo->GetVideoSettings();
+        settings.m_SubtitleStream = -1;
+        m_processInfo->SetVideoSettings(settings);
+        SetSubtitleVisible(false);
+        continue;
+      }
       CDemuxStream* st = m_pDemuxer ? m_pDemuxer->GetStream(streamId) : nullptr;
       if (st && st->type == STREAM_SUBTITLE)
       {
@@ -1518,17 +2020,25 @@ void CVideoPlayer::HandleMessages()
         {
           CLog::LogF(LOGWARNING, "{} - 切字幕流 {} 失败", __FUNCTION__, streamId);
           m_CurrentSubtitle.Clear();
+          if (token != 0)
+            m_callback.OnSubtitleError(session, static_cast<uint64_t>(token), streamId,
+                                       "打开内嵌字幕流失败");
         }
         else
         {
           CVideoSettings settings = m_processInfo->GetVideoSettings();
           settings.m_SubtitleStream = streamId;
           m_processInfo->SetVideoSettings(settings);
+          if (token != 0)
+            m_callback.OnSubtitleApplied(session, static_cast<uint64_t>(token), streamId);
         }
       }
       else
       {
         CLog::LogF(LOGWARNING, "{} - 字幕流 {} 不存在或类型不对", __FUNCTION__, streamId);
+        if (token != 0)
+          m_callback.OnSubtitleError(session, static_cast<uint64_t>(token), streamId,
+                                     "目标字幕流不存在或类型不对");
       }
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_AUDIOSTREAM))
@@ -2195,8 +2705,25 @@ bool CVideoPlayer::OpenSubtitleStream(CDVDStreamInfo& hint, bool reset)
 
   if (m_CurrentSubtitle.id < 0 || !m_CurrentSubtitle.hint.Equal(hint, CDVDStreamInfo::COMPARE_ALL))
   {
-    if (!player->OpenStream(hint))
+    // HLS 字幕旁路（issue #48）：主清单剥离后合成的字幕流（uniqueId >= 9000）没有 demux 包，
+    // 由 CVideoPlayerSubtitle 按 subtitle.m3u8 独立取片；起旁路需要 URL 与嵌套流工厂。
+    const std::string playlistUrl = HlsSubtitlePlaylistForStream(hint.uniqueId);
+    if (!playlistUrl.empty())
+    {
+      auto* subPlayer = static_cast<CVideoPlayerSubtitle*>(player);
+      const double startUs = m_pDemuxer ? m_pDemuxer->GetStartTimeUs() : 0.0;
+      if (!subPlayer->OpenHlsSubtitle(
+              playlistUrl,
+              [this](const std::string& url) {
+                return m_pInputStream ? m_pInputStream->CreateNested(url) : nullptr;
+              },
+              startUs))
+        return false;
+    }
+    else if (!player->OpenStream(hint))
+    {
       return false;
+    }
     m_CurrentSubtitle.syncState = IDVDStreamPlayer::SYNC_STARTING;
     m_CurrentSubtitle.packets = 0;
   }
@@ -2204,6 +2731,11 @@ bool CVideoPlayer::OpenSubtitleStream(CDVDStreamInfo& hint, bool reset)
     player->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESET), 0);
 
   return true;
+}
+
+std::string CVideoPlayer::HlsSubtitlePlaylistForStream(int uniqueId) const
+{
+  return m_pDemuxer ? m_pDemuxer->GetHlsSubtitlePlaylistUrl(uniqueId) : std::string();
 }
 
 bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
@@ -2505,12 +3037,16 @@ int CVideoPlayer::GetSubtitleStream() const
   return m_CurrentSubtitle.id;
 }
 
-bool CVideoPlayer::SelectSubtitleStream(int index)
+bool CVideoPlayer::SelectSubtitleStream(int index, int token)
 {
   if (index < 0)
   {
-    // -1 = 关：等价于隐藏（不关流，避免重开抖动）。
+    // -1 是用户的明确关闭，不只是暂时隐藏：必须让播放线程关掉内置流，否则强制字幕
+    // 会绕过 m_SubtitleOn 继续出画。隐藏先挡普通帧，关流由消息按顺序完成。
+    m_subtitleStart.store(PlayerSubtitleStart::Disabled);
+    m_pendingSubtitleToken.store(0);
     SetSubtitleVisible(false);
+    m_messenger.Put(std::make_shared<CSubtitleSelectMsg>(-1, token));
     {
       CVideoSettings settings = m_processInfo->GetVideoSettings();
       settings.m_SubtitleStream = -1;
@@ -2529,6 +3065,7 @@ bool CVideoPlayer::SelectSubtitleStream(int index)
     settings.m_SubtitleStream = index;
     m_processInfo->SetVideoSettings(settings);
     SetSubtitleVisible(true);
+    m_pendingSubtitleToken.store(token);
     CLog::LogF(LOGINFO, "{} - demuxer 未就绪，先记下字幕流 {}，起播时按它选", __FUNCTION__,
               index);
     return true;
@@ -2545,11 +3082,29 @@ bool CVideoPlayer::SelectSubtitleStream(int index)
     }
   }
   if (!target)
+  {
+    // 转码 HLS 档：UI 传的是服务端 subtitle_index，demux 里只有合成的旁路字幕流
+    // （uniqueId >= 9000，没有与 index 对应的流）。落到第一条旁路流。
+    for (CDemuxStream* stream : m_pDemuxer->GetStreams())
+    {
+      if (stream && stream->type == STREAM_SUBTITLE &&
+          !HlsSubtitlePlaylistForStream(stream->uniqueId).empty())
+      {
+        CLog::LogF(LOGINFO, "{} - 字幕流 {} 无对应 demux 流，改用 HLS 字幕旁路流 {}", __FUNCTION__,
+                   index, stream->uniqueId);
+        target = stream;
+        break;
+      }
+    }
+  }
+  if (!target)
     return false;
+  const int targetId = target->uniqueId;
+  m_subtitleStart.store(PlayerSubtitleStart::Embedded);
 
   // 流切换必须投到播放线程（CVideoPlayer 的状态不是多线程安全的，见桥的头注释）。
   // 这里通过消息队列把「切字幕流」交给 HandleMessages。
-  m_messenger.Put(std::make_shared<CDVDMsgInt>(CDVDMsg::PLAYER_SET_SUBTITLESTREAM, index));
+  m_messenger.Put(std::make_shared<CSubtitleSelectMsg>(targetId, token));
   // 选中一条字幕 = 要显示它（Kodi 的 GUI 层在 `SetSubtitle()` 之后另外调
   // `SetSubtitleVisible(true)`，见 PlayerController.cpp:122 / PlayerOperations.cpp:1332）。
   // 不补这一步，用户先关字幕后选轨时 `m_SubtitleOn` 仍是 false，
@@ -2595,6 +3150,8 @@ bool CVideoPlayer::LoadSubtitleFile(const std::string& path)
   if (!m_VideoPlayerSubtitle->OpenFile(path))
     return false;
 
+  // 外挂生效后仍保持禁用内置来源，避免解码器重开时又按旧设置选回一条内嵌轨。
+  m_subtitleStart.store(PlayerSubtitleStart::Disabled);
   // 外挂字幕默认可见：用户点「加载字幕」的意图就是「显示它」。
   SetSubtitleVisible(true);
   CLog::LogF(LOGINFO, "{} - 已加载外挂字幕：{}", __FUNCTION__, path);

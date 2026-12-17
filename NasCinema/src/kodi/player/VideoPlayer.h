@@ -34,14 +34,36 @@
 #include "kodi/player/IVideoPlayer.h"
 #include "kodi/player/PlayerFactory.h"
 #include "kodi/player/ProcessInfo.h"
+#include "kodi/player/SubtitleIntentGate.h"
 #include "kodi/player/VideoPlayerVideo.h"
 
 #include <atomic>
+#include <deque>
 #include <memory>
 #include <string>
 
 class CDemuxStream;
 class CVideoPlayerSubtitle;
+struct PreparedSubtitleFile;
+
+// 播放线程字幕命令。外挂解析器已在桥 worker 上准备好，播放线程只做提交。
+enum class PlayerSubtitleCommandKind
+{
+  Close = 0,
+  Embedded,
+  External,
+  Auto,
+};
+
+struct PlayerSubtitleCommand
+{
+  uint64_t sessionId = 0;
+  uint64_t opId = 0;
+  PlayerSubtitleCommandKind kind = PlayerSubtitleCommandKind::Close;
+  int streamId = -1;
+  std::shared_ptr<PreparedSubtitleFile> prepared;
+  std::string path;
+};
 
 // 对应 Kodi VideoPlayer.h:35-72（只留播放逻辑真正读的字段）
 struct SPlayerState
@@ -205,7 +227,7 @@ public:
   bool IsSubtitleVisible() const;
   // 切内嵌字幕轨（index = demux 流的 uniqueId；-1 = 关）。
   // 返回 false = 没有这条流（调用方应保持原状态）。
-  bool SelectSubtitleStream(int index);
+  bool SelectSubtitleStream(int index, int token = 0);
   // 当前选中的内嵌字幕轨 uniqueId（-1 = 无）。
   int GetSubtitleStream() const;
   // 字幕样式：字号百分比（90/100/125/150/200）、距底刻度（Kodi 720 样式刻度，
@@ -217,6 +239,15 @@ public:
   // 加载外挂字幕文件（绝对路径）。返回 true = 已受理并解析完。
   // 必须在播放线程执行（桥投 worker）：CVideoPlayer 的流状态不是多线程安全的。
   bool LoadSubtitleFile(const std::string& path);
+  // 统一字幕命令入口：只把请求投到播放线程消息队列，不在调用线程改流状态。
+  // 成功受理返回 true；真正生效/失败由回调回报（会话号与意图号原样带回）。
+  bool SubmitSubtitleCommand(PlayerSubtitleCommand command);
+  // 播放会话归属与意图栅栏。桥在 UI 线程分配会话、在每次用户意图变化时立刻推进
+  // opId；旧会话/旧于栅栏的命令即使还在队列或异步准备中，也不得再修改播放层。
+  void BeginSubtitleSession(uint64_t sessionId);
+  void EndSubtitleSession(uint64_t sessionId);
+  void SupersedeSubtitleIntent(uint64_t sessionId, uint64_t opId);
+  bool IsSubtitleIntentCurrent(uint64_t sessionId, uint64_t opId) const;
 
   // --- 音轨切换（Kodi 的 SetAudioStream，VideoPlayer.cpp:5320-5325）
   // 切内嵌音轨（index = demux 流的 uniqueId）。返回 false = 没有这条流（调用方保持原状态）。
@@ -301,6 +332,11 @@ protected:
 
   void HandlePlaySpeed();
   void HandleMessages();
+  void ProcessPendingSubtitleCommands();
+  void ExecuteSubtitleCommand(PlayerSubtitleCommand const& command);
+  void PollPendingHlsSubtitle();
+  void SetEffectiveSubtitleIndex(uint64_t sessionId, int index, bool notify);
+  uint64_t CurrentSubtitleSession() const;
   void SynchronizeDemuxer();
   IDVDStreamPlayer* GetStreamPlayer(unsigned int player);
   void SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int target);
@@ -315,6 +351,9 @@ protected:
   bool OpenAudioStream(CDVDStreamInfo& hint, bool reset = true);
   bool OpenVideoStream(CDVDStreamInfo& hint, bool reset = true);
   bool OpenSubtitleStream(CDVDStreamInfo& hint, bool reset = true);
+  // HLS 字幕旁路：合成字幕流（uniqueId >= 9000）对应的 subtitle.m3u8 绝对地址；
+  // 不是合成流 / demuxer 不是 CDVDDemuxFFmpeg 返回空。
+  std::string HlsSubtitlePlaylistForStream(int uniqueId) const;
   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers);
 
   void UpdatePlayState(double timeout);
@@ -326,6 +365,24 @@ protected:
 
   std::string m_item; // 当前 URL
   CPlayerOptions m_playerOptions;
+  // 本次播放的字幕来源策略。OpenDefaultStreams 在解码器重开等内部路径也会再次执行，
+  // 所以它不能只是一次性的起播参数；运行中明确关闭/选轨会更新这里。
+  std::atomic<PlayerSubtitleStart> m_subtitleStart{PlayerSubtitleStart::Default};
+  // 切字幕请求可能早于 demuxer 就绪；等 OpenDefaultStreams 真正打开目标流后把 token 回执出去。
+  std::atomic<int> m_pendingSubtitleToken{0};
+  // 字幕控制面的归属：只允许当前播放会话、且 opId 等于最新栅栏的命令落地。
+  CSubtitleIntentGate m_subtitleIntent;
+  // 播放层实际生效的字幕：-1 无 / -2 外挂 / >=0 内嵌（HLS 存服务端请求号）。
+  std::atomic<int> m_effectiveSubtitleIndex{-1};
+  // HLS 源要等后台清单解析成功才能回执；只允许播放线程读写这些字段。
+  bool m_hasPendingHlsSubtitle{false};
+  uint64_t m_hlsSubtitleSession{0};
+  uint64_t m_hlsSubtitleOp{0};
+  int m_hlsSubtitleIndex{-1};
+  // 诊断：每次命令成功后只记一次「首个字幕包进入播放线程」。
+  bool m_subtitlePacketLogged{false};
+  // 最新意图最多保留一条：后到的当前意图直接替换旧 pending；不能再让旧外挂绕过新关闭。
+  std::deque<PlayerSubtitleCommand> m_pendingSubtitleCommands;
   // 主线程（CloseFile）写、播放线程（Process）读：必须是原子量，否则播放线程可能一直看不到
   // abort 标志（t30 的死锁里这条只是嫌疑之一，但没理由留一个数据竞争）。
   std::atomic<bool> m_bAbortRequest{false};

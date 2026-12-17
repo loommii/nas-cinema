@@ -907,6 +907,8 @@ void VodApiImpl::GetItemDetailAsync(std::string const& guid, DetailCallback cb)
     detail.localNumberOfEpisodes = item.localNumberOfEpisodes;
     detail.seasonNumber = item.seasonNumber;
     detail.episodeNumber = item.episodeNumber;
+    detail.watchedSec = item.watchedTs;
+    detail.durationSec = item.duration;
     detail.playItemGuid = item.playItemGuid;
     detail.canPlay = item.canPlay;
     detail.playError = item.playError;
@@ -2041,6 +2043,7 @@ void VodApiImpl::GetMediaStreamsForMediaAsync(std::string const& guid,
         streams.colorRangeType = json::Str(&video, "color_range_type");
         streams.videoBps = json::Int(&video, "bps");
         streams.videoBitDepth = json::Int(&video, "bit_depth");
+        streams.videoDurationSec = json::Int(&video, "duration");
         streams.videoHeight = json::Int(&video, "height");
         // 播放信息面板的列 D / 媒体源列：官方 `PlayerInfoView.setVideoInfo` 直接读这几个原值。
         streams.videoWidth = json::Int(&video, "width");
@@ -2134,6 +2137,9 @@ void VodApiImpl::GetMediaStreamsForMediaAsync(std::string const& guid,
           option.title = json::Str(&entry, "title");
           option.isExternal = json::Int(&entry, "is_external") == 1;
           option.isDefault = json::Int(&entry, "is_default") == 1;
+          // 官方 `isPgs() = codec_name 命中 || is_bitmap==1`（`SubtitleStream.isPgs`）。
+          // 播放页据此做图像轨门控，缺这一位屏内 `isPgs` 恒 false。
+          option.isBitmap = json::Int(&entry, "is_bitmap") == 1;
           // 详情页下拉按官方 `VZ` 自己拼行文本：原始语言码走 `languageName`（屏查语言表转中文名）。
           option.languageName = json::Str(&entry, "language");
           option.codecName = json::Str(&entry, "codec_name");

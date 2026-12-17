@@ -125,6 +125,36 @@ public:
   virtual void OnPlayBackSeek(int64_t iTime, int64_t seekOffset) {}
   virtual void OnAVStarted() {}
   virtual void OnAVChange() {}
+  // 字幕控制面的结果。sessionId/opId 原样带回，桥和屏幕都据此拒绝旧会话/旧意图。
+  virtual void OnSubtitleApplied(uint64_t sessionId, uint64_t opId, int index)
+  {
+    (void)sessionId;
+    (void)opId;
+    (void)index;
+  }
+  virtual void OnSubtitleError(uint64_t sessionId, uint64_t opId, int index,
+                               std::string const& message)
+  {
+    (void)sessionId;
+    (void)opId;
+    (void)index;
+    (void)message;
+  }
+  // 实际来源变化但操作尚未完成（重建 HLS 源时先撤下旧源）。-1 = 当前无字幕。
+  virtual void OnSubtitleEffectiveChanged(uint64_t sessionId, int index)
+  {
+    (void)sessionId;
+    (void)index;
+  }
+};
+
+// 本应用对 Kodi CPlayerOptions 的扩展。字幕不是“轨号 + 是否显示”两个独立值：
+// 选外挂时既不能打开内置流，也不能靠 hide 挡住强制字幕。
+enum class PlayerSubtitleStart : unsigned char
+{
+  Default = 0,
+  Disabled,
+  Embedded,
 };
 
 // 起播参数。对应 Kodi CPlayerOptions（cores/IPlayer.h），只留播放需要的字段。
@@ -135,4 +165,9 @@ struct CPlayerOptions
   double startpercent{0.0};
   bool videoOnly{false};
   bool preferStereo{false};
+  // 字幕起播策略；Embedded 时 subtitleStream 是唯一的字幕目标。UI 必须在知道类型和
+  // 轨号之后才调用 OpenFile，播放层仍可异步打开流。音轨沿用 Kodi 的目标轨参数。
+  PlayerSubtitleStart subtitleStart{PlayerSubtitleStart::Default};
+  int subtitleStream{-1};
+  int audioStream{-1};
 };

@@ -76,7 +76,9 @@ public:
     // 新一轮的 1 号请求会被旧的高水位挡住。
     m_streamsSeq = 0;
     m_streamsAcceptedSeq = 0;
+    m_resumeSeq = 0;
     m_streams = MediaStreams{};
+    m_watchedRevision = ctx.watched.Revision();
     Load(ctx);
     LoadLanguageNames(ctx);
     FnTv::Log("UI 详情：进入 %s", m_guid.c_str());
@@ -121,10 +123,81 @@ public:
     }
     for (auto& episode : m_episodes)
       episode.watched = ctx.watched.Resolve(episode.guid, episode.watched);
+    // 先用播放页留下的进度覆盖立刻更新按钮文案（不等网络回包，也不怕回包抢在最后
+    // 一次 play/record 落库前返回）；GET 回来后只作校正（评审 #8）。
+    ApplyProgressOverlay(ctx);
+    m_watchedRevision = ctx.watched.Revision();
+    RefreshResumeProgress();
   }
 
-  void Frame(ScreenContext&, double dtSeconds) override
+  // 本次会话内的进度覆盖：播放页退出/上报时写入，优先级高于服务端 `item/{guid}`。
+  void ApplyProgressOverlay(ScreenContext& ctx)
   {
+    if (m_detail.guid.empty()) return;
+    if (m_detail.watched)
+    {
+      m_detail.watchedSec = 0;
+      return;
+    }
+    const int overlay = ctx.watched.Progress(m_detail.guid);
+    if (overlay >= 0) m_detail.watchedSec = overlay;
+  }
+
+  // 官方每次离开详情页（`T9.y()` 的 `m0==false` 分支）都会重拉 `item/{guid}`，
+  // 观察者再用新回包重算按钮文案 —— 「播一半返回，按钮变继续播放」靠的就是这一步。
+  // 这里只取进度两个字段，不重跑 Load：轨列表、演职员、滚动位置都不动。
+  // 请求序号 `m_resumeSeq`：快速往返时旧刷新回包不能覆盖新回包；回包到达时若会话里
+  // 已有更新的进度覆盖，以覆盖为准（旧 GET 可能先于最后一次 play/record 落库返回）。
+  void RefreshResumeProgress()
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    const unsigned seq = ++m_resumeSeq;
+    Host().Context().vod.GetItemDetailAsync(
+        guid, [this, queue, token, epoch, guid, seq](ApiResult result, MediaDetail detail) {
+          queue->Post(0, [this, token, epoch, guid, seq, result, detail = std::move(detail)]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (seq != m_resumeSeq) return;  // 更旧的刷新回包
+            if (!result.transportOk || result.code != 0) return;
+            const IWatchedState& watched = Host().Context().watched;
+            m_detail.watched = watched.Resolve(m_detail.guid, detail.watched);
+            if (m_detail.watched)
+            {
+              m_detail.watchedSec = 0;
+            }
+            else
+            {
+              const int overlay = watched.Progress(m_detail.guid);
+              m_detail.watchedSec = overlay >= 0 ? overlay : detail.watchedSec;
+            }
+            // 详情接口的 duration 恒为 0（总时长来自 stream/list 的视频流）：
+            // 只有回包真的给了非 0 值才覆盖，否则会把 LoadStreams 补好的时长冲回 0。
+            if (detail.durationSec > 0) m_detail.durationSec = detail.durationSec;
+          });
+        });
+  }
+
+  void Frame(ScreenContext& ctx, double dtSeconds) override
+  {
+    // 播放页的已看回包可能晚于用户退出结束页到达：那时本屏已经过完 OnResume，
+    // 必须跟着覆盖层的 revision 再校正一次，否则按钮仍按旧进度显示。
+    const std::uint64_t watchedRevision = ctx.watched.Revision();
+    if (watchedRevision != m_watchedRevision)
+    {
+      m_watchedRevision = watchedRevision;
+      m_detail.watched = ctx.watched.Resolve(m_detail.guid, m_detail.watched);
+      if (m_detail.watched)
+      {
+        m_detail.watchedSec = 0;
+      }
+      else
+      {
+        const int overlay = ctx.watched.Progress(m_detail.guid);
+        if (overlay >= 0) m_detail.watchedSec = overlay;
+      }
+    }
     m_clock += dtSeconds;
     m_page.Begin(dtSeconds, Metrics());
     m_pickerScroll.Update(dtSeconds);
@@ -701,7 +774,9 @@ public:
            (m_detail.watched ? "1" : "0") +
            " loading=" + (m_loading ? "1" : "0") + " picker=" + std::to_string(m_picker) +
            " pickerChecks=" + std::to_string(pickerChecks) +
-           " subclosed=" + (m_subtitleClosed ? "1" : "0");
+           " subclosed=" + (m_subtitleClosed ? "1" : "0") +
+           // 主按钮文案（「播放 / 继续播放 / 第 N 集」）：自测据此断言续播判据。
+           " playLabel=" + Narrow(BuildPlayLabel(m_detail));
   }
 
 private:
@@ -1017,6 +1092,9 @@ private:
             if (seq <= m_streamsAcceptedSeq) return;  // 更旧的一次，丢弃
             m_streamsAcceptedSeq = seq;
             m_streams = std::move(streams);
+            // 官方 `C2107qN.java:408`：详情接口 `item/{guid}` 的 `duration` 是 0，
+            // 用视频流时长覆盖它，`C2638wb0.e()` 的续播判据才拿得到总时长。
+            if (m_streams.videoDurationSec > 0) m_detail.durationSec = m_streams.videoDurationSec;
             FnTv::Log("UI 详情：流信息 视频=%s 音频=%d 字幕=%d（seq=%u media=%s）",
                       m_streams.videoCodec.c_str(), m_streams.audioCount,
                       m_streams.subtitleCount, seq, m_streams.mediaGuid.c_str());
@@ -1402,9 +1480,12 @@ private:
     ScreenHost* host = &Host();
     IWatchedState* watched = &Host().Context().watched;
     const std::string guid = m_detail.guid;
+    const int progressBefore = watched->Progress(guid);
     Host().Context().vod.SetWatchedAsync(
-        guid, want, [this, queue, token, epoch, host, watched, guid, want](ApiResult result) {
-          queue->Post(0, [this, token, epoch, host, watched, guid, want, result]() {
+        guid, want,
+        [this, queue, token, epoch, host, watched, guid, want, progressBefore](ApiResult result) {
+          queue->Post(0, [this, token, epoch, host, watched, guid, want, progressBefore,
+                          result]() {
             if (!result.transportOk || result.code != 0 || !result.dataTrue)
             {
               if (token->alive && epoch == m_epoch) m_detail.watched = !want;
@@ -1415,6 +1496,9 @@ private:
             // 即使详情页已经返回，也要把结果写进会话覆盖层并弹出窗口级提示：
             // 官方 Toast 归 Activity 所有，不随 Fragment 销毁。
             watched->Set(guid, want);
+            if (want && watched->Progress(guid) == progressBefore)
+              watched->SetProgress(guid, 0);
+            if (token->alive && epoch == m_epoch && want) m_detail.watchedSec = 0;
             host->ShowToast(want ? kToastMarkWatched : kToastMarkUnwatched);
           });
         });
@@ -1422,6 +1506,7 @@ private:
 
   std::shared_ptr<AsyncToken> m_token;
   unsigned m_epoch = 0;
+  std::uint64_t m_watchedRevision = 0;
   std::string m_guid;
   std::string m_titleHint;
   MediaDetail m_detail;
@@ -1470,6 +1555,7 @@ private:
   // 只接受序号大于已落地的回包，旧请求晚到不会覆盖新结果。
   unsigned m_streamsSeq = 0;
   unsigned m_streamsAcceptedSeq = 0;
+  unsigned m_resumeSeq = 0;  // 进度刷新的请求序号（旧回包丢弃）
   int m_picker = 0;  // 0 关闭 / 1 字幕面板 / 2 音频面板
   Rect m_pickerRect{};
   Rect m_pickerListRect{};

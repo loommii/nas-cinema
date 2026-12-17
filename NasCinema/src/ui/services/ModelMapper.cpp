@@ -212,6 +212,7 @@ MediaItem MapMediaItem(ui::IJsonValue const& object)
     item.resolutions = json::StrArray(FindOrNull(stream, "resolutions"));
 
   item.duration = json::Int(&object, "duration");
+  item.watchedTs = json::Int(&object, "watched_ts");
   item.episodeNumber = json::Int(&object, "episode_number", -1);
   item.seasonNumber = json::Int(&object, "season_number", -1);
   item.numberOfSeasons = json::Int(&object, "number_of_seasons");
