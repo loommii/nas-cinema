@@ -281,12 +281,14 @@ CHlsSubtitleSource::Impl::FetchResult CHlsSubtitleSource::Impl::FetchUrl(const s
   bool ok = false;
   if (stream->Open())
     ok = ReadAll(*stream, out);
-  stream->Close();
+  // 先在 currentMutex 下摘除再 Close：Invalidate() 可能正从播放线程 AbortCurrent()
+  // 拿到同一条流，不能一边 Close 一边 Abort。
   {
     std::lock_guard<std::mutex> lock(currentMutex);
     if (current == stream)
       current.reset();
   }
+  stream->Close();
   if (abortRequested.load())
     return FetchResult::Failed;
   if (generation.load() != gen)

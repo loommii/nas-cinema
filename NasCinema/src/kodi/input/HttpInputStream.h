@@ -159,14 +159,15 @@ private:
 
   int64_t m_position{0};
   int64_t m_length{-1};
-  bool m_eof{false};
-  bool m_opened{false};
-  bool m_rangeSupported{true};
+  // Close()/Abort() 可能在别的线程改这些标志，Read/Seek/IsEOF 在 worker 线程读。
+  std::atomic<bool> m_eof{false};
+  std::atomic<bool> m_opened{false};
+  std::atomic<bool> m_rangeSupported{true};
   int m_requestCount{0};
   int m_retryCount{0};
 
   // 中止标志：Abort() 置位，退避睡眠与重试循环据此立即退出，
-  // 关闭不能卡在 30 s 预算上。
+  // 关闭不能卡在 30 s 预算上。对单条流是粘滞的：Open() 不清外部已请求的取消。
   std::atomic<bool> m_aborted{false};
 
   std::unique_ptr<Impl> m_impl;

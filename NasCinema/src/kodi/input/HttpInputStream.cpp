@@ -137,6 +137,10 @@ struct CHttpInputStream::Impl
   int64_t bodyStart{0};      // body 当前偏移对应的文件位置
   int faultInjectedCount{0}; // 已对该偏移注入过几次合成失败
 
+  // 保护 client / body 的赋值与读取：worker 在读写它们的同时，Close()/Abort()
+  // 可能从播放线程或字幕旁路线程进来清空并打断在途请求。锁内不做阻塞调用。
+  std::mutex ioMutex;
+
   // 【t33】当前在途异步操作的取消器。Abort() 从别的线程调它，
   // 让卡在 op.get() 上的读立刻以取消异常返回（而不是等 20 s 超时）。
   // 用 mutex 而不是 atomic 是因为 std::function 不是原子类型；这把锁只在
@@ -161,6 +165,18 @@ auto CHttpInputStream::AwaitCancelable(TOp const& op, int timeoutMs) -> decltype
       {
       }
     };
+    // 登记后再复查一次中止位：Abort() 若发生在走到这里之前，已经错过了这次阻塞，
+    // 这里补调 Cancel 让它以取消异常立刻返回；置位后不能阻塞等待。
+    if (m_aborted.load(std::memory_order_relaxed))
+    {
+      try
+      {
+        op.Cancel();
+      }
+      catch (hresult_error const&)
+      {
+      }
+    }
   }
 
   std::atomic<bool> done{false};
@@ -228,6 +244,9 @@ void CHttpInputStream::Close()
 
   if (m_impl)
   {
+    // 与 worker 的读写交接用 ioMutex：Abort()/Close() 可能和 Read 并发，
+    // 不能无锁清空 WinRT 句柄。
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
     m_impl->body = nullptr;
     m_impl->client = nullptr;
   }
@@ -236,10 +255,17 @@ void CHttpInputStream::Close()
 
 bool CHttpInputStream::Open()
 {
+  // 取消状态对单条流是粘滞的：Abort()/Close() 之后不允许重新 Open，
+  // 否则会把外部已请求的取消清掉（issue #55 第 1 条）。
+  if (m_aborted.load(std::memory_order_relaxed))
+  {
+    CLog::LogF(LOGDEBUG, "CHttpInputStream: open refused after abort");
+    return false;
+  }
+
   EnsureApartment();
 
   m_opened = true;
-  m_aborted.store(false, std::memory_order_relaxed);
   m_eof = false;
   m_position = 0;
   m_length = -1;
@@ -249,9 +275,13 @@ bool CHttpInputStream::Open()
   if (m_impl)
     m_impl->faultInjectedCount = 0;
 
-  m_impl->client = HttpClient();
-  // 服务端要求的固定 Cookie；Authorization/Authx 每请求另发
-  m_impl->client.DefaultRequestHeaders().TryAppendWithoutValidation(L"Cookie", L"mode=relay");
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    m_impl->client = HttpClient();
+    // 服务端要求的固定 Cookie；Authorization/Authx 每请求另发
+    if (m_impl->client)
+      m_impl->client.DefaultRequestHeaders().TryAppendWithoutValidation(L"Cookie", L"mode=relay");
+  }
 
   if (!Fill())
   {
@@ -267,7 +297,14 @@ bool CHttpInputStream::Open()
 // 发一次 Range 请求。返回三态，让 Fill() 决定要不要退避重试。
 CHttpInputStream::FillResult CHttpInputStream::FillOnce()
 {
-  if (!m_impl || !m_impl->client)
+  // 持锁只做句柄快照，不在锁内发起异步请求。
+  HttpClient client{nullptr};
+  if (m_impl)
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    client = m_impl->client;
+  }
+  if (!client)
     return FillResult::Permanent;
 
   // 【t33 第 3 条】Abort 之后不再发新 Range 请求，哪怕签名还没过期。
@@ -287,7 +324,10 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
     return FillResult::Permanent;
   }
 
-  m_impl->body = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    m_impl->body = nullptr;
+  }
 
   const int64_t from = m_position;
   const int64_t to = m_length > 0
@@ -347,7 +387,7 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
   try
   {
     response = AwaitCancelable(
-        m_impl->client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead),
+        client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead),
         m_options.requestTimeoutMs);
   }
   catch (hresult_error const& e)
@@ -420,9 +460,10 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
   if (auto contentType = response.Content().Headers().ContentType(); contentType)
     m_content = to_string(contentType.MediaType());
 
+  Streams::IInputStream body{nullptr};
   try
   {
-    m_impl->body =
+    body =
         AwaitCancelable(response.Content().ReadAsInputStreamAsync(), m_options.requestTimeoutMs);
   }
   catch (hresult_error const& e)
@@ -439,6 +480,17 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
                static_cast<unsigned>(e.code()));
     return transient ? FillResult::Transient : FillResult::Permanent;
   }
+  {
+    // 拿到 body 后再查一次取消/清空：Close()/Abort() 可能发生在 ReadAsInputStreamAsync
+    // 的等待期间，此时上面登记的那一块已经错过，不能把一条已关闭的 body 挂回成员。
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    if (m_aborted.load(std::memory_order_relaxed))
+    {
+      CLog::LogF(LOGDEBUG, "CHttpInputStream: read stream aborted at {}", from);
+      return FillResult::Permanent;
+    }
+    m_impl->body = body;
+  }
 
   // body 起点可能早于请求位置（服务端按块对齐返回）：先把前面的字节读掉
   int64_t skip = m_position - m_impl->bodyStart;
@@ -451,7 +503,7 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
     try
     {
       auto read = AwaitCancelable(
-          m_impl->body.ReadAsync(chunk, want, Streams::InputStreamOptions::Partial),
+          body.ReadAsync(chunk, want, Streams::InputStreamOptions::Partial),
           m_options.requestTimeoutMs);
       got = read.Length();
     }
@@ -510,8 +562,13 @@ bool CHttpInputStream::InterruptibleSleep(int milliseconds)
 //      避免一次抖动在日志里留下三条 ERROR）。
 bool CHttpInputStream::Fill()
 {
-  if (!m_impl || !m_impl->client)
+  if (!m_impl)
     return false;
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    if (!m_impl->client)
+      return false;
+  }
 
   if (!m_options.retryEnabled || m_options.retryBudgetMs <= 0)
   {
@@ -605,12 +662,17 @@ bool CHttpInputStream::Fill()
 
 int CHttpInputStream::Read(uint8_t* buf, int buf_size)
 {
-  if (!m_opened || !m_impl || !m_impl->client)
+  if (!m_opened.load(std::memory_order_relaxed) || !m_impl)
     return 0;
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    if (!m_impl->client)
+      return 0;
+  }
   if (buf_size <= 0)
     return 0;
 
-  if (m_eof)
+  if (m_eof.load(std::memory_order_relaxed))
     return 0;
 
   EnsureApartment();
@@ -625,12 +687,21 @@ int CHttpInputStream::Read(uint8_t* buf, int buf_size)
 
     // Seek 只记目标位置并把 body 置空（惰性），真正的 Range 请求在这里发生。
     // 忘了这一步就会对空 IInputStream 调 ReadAsync —— 实测 0xC0000005。
-    if (!m_impl->body)
+    Streams::IInputStream body{nullptr};
+    {
+      std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+      body = m_impl->body;
+    }
+    if (!body)
     {
       if (!Fill())
         return -1;
-      if (m_eof)
+      if (m_eof.load(std::memory_order_relaxed))
         return 0;
+      std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+      body = m_impl->body;
+      if (!body)
+        return -1;
     }
 
     // 一次读不超过调用方要的量：ffmpeg 的探测读只有几 KB，不该触发整块下载
@@ -643,8 +714,8 @@ int CHttpInputStream::Read(uint8_t* buf, int buf_size)
     try
     {
       auto read = AwaitCancelable(
-          m_impl->body.ReadAsync(chunk, static_cast<uint32_t>(want),
-                                 Streams::InputStreamOptions::Partial),
+          body.ReadAsync(chunk, static_cast<uint32_t>(want),
+                         Streams::InputStreamOptions::Partial),
           m_options.requestTimeoutMs);
       got = read.Length();
       if (got > 0)
@@ -671,7 +742,10 @@ int CHttpInputStream::Read(uint8_t* buf, int buf_size)
 
       // 读到一半连接断了：丢掉这条 body，下一轮重新发 Range（m_position 已前进，
       // 所以新请求是从断点继续，不会重复读已交给调用方的字节）。Fill() 自带退避重试。
-      m_impl->body = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+        if (m_impl->body == body) m_impl->body = nullptr;
+      }
       continue;
     }
 
@@ -685,7 +759,8 @@ int CHttpInputStream::Read(uint8_t* buf, int buf_size)
     // 这一段 Range 读完了：还有后续就换下一段
     if (m_length > 0 && m_position < m_length)
     {
-      m_impl->body = nullptr;
+      std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+      if (m_impl->body == body) m_impl->body = nullptr;
       continue;
     }
 
@@ -735,11 +810,14 @@ int64_t CHttpInputStream::Seek(int64_t offset, int whence)
   if (target == m_position)
     return m_position;
 
-  if (!m_rangeSupported)
+  if (!m_rangeSupported.load(std::memory_order_relaxed))
   {
     // 不支持 Range：只能从 0 重来再丢弃到目标位置
     m_position = 0;
-    m_impl->body = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+      m_impl->body = nullptr;
+    }
     m_eof = false;
     if (!Fill())
       return -1;
@@ -759,7 +837,10 @@ int64_t CHttpInputStream::Seek(int64_t offset, int whence)
   // 这样 ffmpeg 的「试探 → 回退 → 重读」序列不会打出多余请求（每个请求都要签一次名）。
   m_position = target;
   m_eof = false;
-  m_impl->body = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    m_impl->body = nullptr;
+  }
   return m_position;
 }
 
@@ -802,12 +883,18 @@ void CHttpInputStream::Abort()
     }
   }
 
-  // 打断阻塞中的读（兜底：有些 WinRT 实现 Cancel 不彻底，Close 更直接）
-  if (m_impl && m_impl->body)
+  // 打断阻塞中的读（兜底：有些 WinRT 实现 Cancel 不彻底，Close 更直接）。
+  // 取副本后在锁外 Close：Close 可能阻塞，不能让 ioMutex 被它占住。
+  Streams::IInputStream body{nullptr};
+  {
+    std::lock_guard<std::mutex> lock(m_impl->ioMutex);
+    body = m_impl->body;
+  }
+  if (body)
   {
     try
     {
-      m_impl->body.Close();
+      body.Close();
     }
     catch (hresult_error const&)
     {

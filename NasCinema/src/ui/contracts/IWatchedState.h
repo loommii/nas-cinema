@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace ui
@@ -35,6 +36,15 @@ public:
   // 覆盖只在本次会话有效，`Clear()` 时一并清掉；默认实现 no-op/返回 -1，桩照旧工作。
   virtual void SetProgress(std::string_view /*guid*/, int /*watchedSec*/) {}
   virtual int Progress(std::string_view /*guid*/) const { return -1; }
+
+  // ---- 会话内字幕选择覆盖（additive、带默认实现）----
+  // 字幕选择的唯一权威来源（含关闭哨兵 `_no_display_`）：播放页退出时写本会话实际
+  // 生效的选择，详情页手选时立即写（覆盖层为空时也承接 `play/info` 的服务端记忆）。
+  // 详情页只读它推导标签/勾选/起播参数，不另存内存副本，避免旧值盖回新选择
+  // （issue #56）。不推进 `Revision()`（那是「已看」过滤条件用的）。
+  // 返回空串 = 无覆盖，调用方回落到 `play/info` 记忆；默认实现 no-op，桩照旧工作。
+  virtual void SetSubtitleChoice(std::string_view /*guid*/, std::string_view /*subtitleGuid*/) {}
+  virtual std::string SubtitleChoice(std::string_view /*guid*/) const { return {}; }
 };
 
 } // namespace ui

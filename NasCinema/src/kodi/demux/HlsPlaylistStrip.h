@@ -42,3 +42,11 @@ bool ParseSubtitleRenditions(const std::string& original, const std::string& bas
 // 纯函数：把相对的 HLS URI 按 baseUrl 的目录展开成绝对地址。支持
 // http(s):// 与本地路径（Windows 反斜杠 / POSIX 正斜杠）；已带 scheme 的原样返回。
 std::string ResolveHlsUri(const std::string& baseUrl, const std::string& relative);
+
+class IInputStream;
+
+// 主清单预读（issue #55 第 4 条）：从 input 读完整清单并回到起点。只对 .m3u8/.m3u
+// 路径生效；读取错误（Read 返回 <0）、超过 2 MB 上限或 Seek 复位失败都返回 false，
+// 绝不用截断内容做剥离。返回 true 表示 original 是一份完整的主清单且含 SUBTITLES。
+// 纯读取逻辑抽到这里是为了让 DemuxSelfCheck 用假输入流覆盖错误/EOF/超限分支。
+bool ReadHlsPlaylistForStrip(IInputStream& input, std::string& original);

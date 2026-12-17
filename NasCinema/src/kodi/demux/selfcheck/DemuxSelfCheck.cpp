@@ -29,6 +29,10 @@
 #include <memory>
 #include <string>
 
+extern "C" {
+#include <libavformat/avio.h>
+}
+
 namespace
 {
 int g_failures = 0;
@@ -267,6 +271,114 @@ int RunHlsPlaylistStripSelfTest()
   Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8", "sub.m3u8?x=1") ==
             "http://h:1/v/m/x/sub.m3u8?x=1",
         "uri: relative with query");
+
+  // 主清单预读：错误/EOF/超限/Seek 失败分开处理（issue #55 第 4 条）。
+  {
+    class CFakePlaylistInput : public IInputStream
+    {
+    public:
+      CFakePlaylistInput(std::string name, std::string data, int failAfterBytes = -1,
+                         size_t chunk = 4096, bool failSeek = false)
+        : m_name(std::move(name)), m_data(std::move(data)), m_failAfterBytes(failAfterBytes),
+          m_chunk(chunk), m_failSeek(failSeek)
+      {
+      }
+      bool Open() override { return true; }
+      void Close() override {}
+      int Read(uint8_t* buf, int buf_size) override
+      {
+        if (m_failAfterBytes >= 0 && static_cast<int>(m_pos) >= m_failAfterBytes)
+          return -1;
+        if (m_pos >= m_data.size())
+          return 0;
+        size_t want = (std::min)(static_cast<size_t>(buf_size), m_chunk);
+        want = (std::min)(want, m_data.size() - m_pos);
+        if (m_failAfterBytes >= 0)
+          want = (std::min)(want, static_cast<size_t>(m_failAfterBytes) - m_pos);
+        if (want == 0)
+          return -1;
+        std::memcpy(buf, m_data.data() + m_pos, want);
+        m_pos += want;
+        return static_cast<int>(want);
+      }
+      int64_t Seek(int64_t offset, int whence) override
+      {
+        if (whence == SEEK_POSSIBLE)
+          return 1;
+        if (whence == AVSEEK_SIZE)
+          return static_cast<int64_t>(m_data.size());
+        // 只让「复位到起点」失败：预读读完后 `ReadHlsPlaylistForStrip` 调的是
+        // `Seek(0, SEEK_SET)`；`SEEK_CUR` 仍要能查当前位置（自测断言用它确认
+        // 失败后位置停在预读推进到的位置，见下方「documented limitation」）。
+        if (m_failSeek && whence == SEEK_SET)
+          return -1;
+        if (whence == SEEK_SET)
+        {
+          m_pos = static_cast<size_t>(std::max<int64_t>(0, offset));
+          return static_cast<int64_t>(m_pos);
+        }
+        if (whence == SEEK_CUR)
+        {
+          m_pos = static_cast<size_t>(
+              std::max<int64_t>(0, static_cast<int64_t>(m_pos) + offset));
+          return static_cast<int64_t>(m_pos);
+        }
+        if (whence == SEEK_END)
+        {
+          m_pos = static_cast<size_t>(
+              std::max<int64_t>(0, static_cast<int64_t>(m_data.size()) + offset));
+          return static_cast<int64_t>(m_pos);
+        }
+        return -1;
+      }
+      int64_t GetLength() override { return static_cast<int64_t>(m_data.size()); }
+      std::string& GetContent() override { return m_content; }
+      std::string GetFileName() override { return m_name; }
+      bool IsEOF() override { return m_pos >= m_data.size(); }
+      void Abort() override {}
+      int GetBlockSize() override { return 4096; }
+      bool IsRealtime() override { return false; }
+
+    private:
+      std::string m_name;
+      std::string m_content;
+      std::string m_data;
+      size_t m_pos{0};
+      size_t m_chunk{4096};
+      int m_failAfterBytes{-1};
+      bool m_failSeek{false};
+    };
+
+    std::string out;
+    CFakePlaylistInput ok("http://h:1/preset.m3u8", serverMaster);
+    Check(ReadHlsPlaylistForStrip(ok, out) && out == serverMaster,
+          "preread: complete master playlist read and rewound");
+    Check(ok.Seek(0, SEEK_CUR) == 0, "preread: position reset to 0 after read");
+
+    out.clear();
+    CFakePlaylistInput readError("http://h:1/preset.m3u8", serverMaster, /*failAfterBytes*/ 24);
+    Check(!ReadHlsPlaylistForStrip(readError, out) && out.empty(),
+          "preread: read error (<0) is not treated as EOF (truncated playlist not used)");
+
+    out.clear();
+    std::string huge = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,SUBTITLES=\"s\"\n";
+    huge.append(2 * 1024 * 1024 + 17, 'x');
+    CFakePlaylistInput tooLarge("http://h:1/preset.m3u8", huge, -1, 16 * 1024);
+    Check(!ReadHlsPlaylistForStrip(tooLarge, out) && out.empty(),
+          "preread: over 2 MB limit is rejected, not used as complete playlist");
+
+    out.clear();
+    CFakePlaylistInput seekFail("http://h:1/preset.m3u8", serverMaster, -1, 4096, true);
+    Check(!ReadHlsPlaylistForStrip(seekFail, out) && out.empty(),
+          "preread: Seek back failure rejects the playlist");
+    // Seek 失败时流位置停在预读推进到的位置：调用方不应再把它当真清单读（已知限制）。
+    Check(seekFail.Seek(0, SEEK_CUR) > 0,
+          "preread: Seek back failure leaves position advanced (documented limitation)");
+
+    out.clear();
+    CFakePlaylistInput notPlaylist("http://h:1/preset.m3u8", "not an m3u8");
+    Check(!ReadHlsPlaylistForStrip(notPlaylist, out), "preread: non-master text rejected");
+  }
 
   return g_failures;
 }
