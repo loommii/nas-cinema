@@ -11,8 +11,11 @@
 #include "kodi/player/overlay/DVDOverlayCodecFFmpeg.h"
 #include "kodi/player/overlay/DVDOverlayCodecSSA.h"
 #include "kodi/player/overlay/DVDOverlayCodecText.h"
+#include "kodi/player/overlay/OverlayCodecWebVTT.h"
 #include "kodi/player/subtitles/DVDFactorySubtitle.h"
 #include "kodi/player/subtitles/DVDSubtitleParser.h"
+#include "kodi/player/subtitles/hls/HlsSubtitleSource.h"
+#include "kodi/input/Url.h"
 #include "kodi/platform/KodiLog.h"
 
 #include <libavcodec/avcodec.h>
@@ -40,6 +43,17 @@ static std::unique_ptr<CDVDOverlayCodec> CreateOverlayCodec(CDVDStreamInfo& hint
     case AV_CODEC_ID_ASS:
     {
       auto codec = std::make_unique<CDVDOverlayCodecSSA>();
+      CDVDCodecOptions options;
+      if (codec->Open(hint, options))
+        return codec;
+      return nullptr;
+    }
+    case AV_CODEC_ID_WEBVTT:
+    {
+      // HLS 的 `EXT-X-MEDIA:TYPE=SUBTITLES` 字幕流 / 内嵌 WebVTT：走上游同款处理器，
+      // 直接进 libass 事件表。不接这一支的话会落到下面的 ffmpeg 解码器，
+      // 它输出 ASS 格式的 AVSubtitle，而 GetOverlay 只认位图 —— 会被静默丢弃。
+      auto codec = std::make_unique<COverlayCodecWebVTT>();
       CDVDCodecOptions options;
       if (codec->Open(hint, options))
         return codec;
@@ -95,6 +109,11 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
         while ((overlay = m_pOverlayCodec->GetOverlay()))
         {
           m_pOverlayContainer->ProcessAndAddOverlayIfValid(overlay);
+          if (!m_loggedOverlay)
+          {
+            m_loggedOverlay = true;
+            CLog::LogF(LOGINFO, "字幕 overlay 首次交给容器");
+          }
         }
       }
     }
@@ -106,73 +125,148 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
       m_pOverlayCodec->Flush();
     if (m_pSubtitleFileParser)
       m_pSubtitleFileParser->Reset();
+    // HLS 旁路：flush 清空事件表后必须让旁路失效并按当前位置重拉当前分片，
+    // 否则 loadedSeq 仍等于当前段，同段 seek 后字幕消失直到下一段；在途旧响应也要作废。
+    if (m_hlsSubtitle)
+      m_hlsSubtitle->Invalidate();
 
     /* 文件字幕要在 flush 时清掉当前 overlay，解析器会重新填充。 */
     m_pOverlayContainer->Flush();
+    // 容器的 flush 会拿掉 HLS 旁路那个空壳 overlay；下次拿到 .vtt 时要重新塞回去。
+    m_overlayAdded = false;
 
     m_lastPts = DVD_NOPTS_VALUE;
   }
 }
 
-bool CVideoPlayerSubtitle::OpenFile(const std::string& filename)
+// 外挂字幕加载失败时，播放层不能把正在正常显示的旧字幕一起丢掉：
+// 解析器/解析结果都先在本地建好，成功后再替换当前来源；失败保持原状返回 false。
+struct PreparedSubtitleFile
 {
-  // 对应 Kodi VideoPlayerSubtitle.cpp:120-143 的「文件字幕」分支。
-  std::unique_lock<CCriticalSection> lock(m_section);
+  std::unique_ptr<CDVDSubtitleParser> parser;
+};
 
-  CloseStream(false);
-
+std::shared_ptr<PreparedSubtitleFile> CVideoPlayerSubtitle::PrepareFile(const std::string& filename)
+{
   std::string file = filename;
-  m_pSubtitleFileParser.reset(CDVDFactorySubtitle::CreateParser(file));
-  if (!m_pSubtitleFileParser)
+  std::unique_ptr<CDVDSubtitleParser> parser(CDVDFactorySubtitle::CreateParser(file));
+  if (!parser)
   {
     CLog::Log(LOGERROR, "{} - 无法创建字幕解析器：{}", __FUNCTION__, filename);
-    CloseStream(true);
-    return false;
+    return nullptr;
   }
 
-  CLog::Log(LOGINFO, "Created subtitles parser: {}", m_pSubtitleFileParser->GetName());
+  CLog::Log(LOGINFO, "Created subtitles parser: {}", parser->GetName());
 
   CDVDStreamInfo hints;
-  if (!m_pSubtitleFileParser->Open(hints))
+  if (!parser->Open(hints))
   {
     CLog::Log(LOGERROR, "{} - 无法初始化字幕解析器：{}", __FUNCTION__, filename);
-    CloseStream(true);
-    return false;
+    return nullptr;
   }
-  m_pSubtitleFileParser->Reset();
+  parser->Reset();
+  auto prepared = std::make_shared<PreparedSubtitleFile>();
+  prepared->parser = std::move(parser);
+  return prepared;
+}
 
-  // 立刻让新字幕生效：清 overlay 容器（旧内嵌字幕的 overlay 不应残留）。
+bool CVideoPlayerSubtitle::InstallPreparedFile(std::shared_ptr<PreparedSubtitleFile> prepared)
+{
+  if (!prepared || !prepared->parser) return false;
+  std::unique_lock<CCriticalSection> lock(m_section);
+  // 播放线程里替换旧来源（旁路线程、旧 codec、旧解析器），再挂新解析器并清旧 overlay。
+  StopHlsSubtitle();
+  m_pOverlayCodec.reset();
+  m_pSubtitleFileParser.reset();
+  m_overlayAdded = false;
+  m_loggedOverlay = false;
+  m_pSubtitleFileParser = std::move(prepared->parser);
   m_pOverlayContainer->Clear();
   return true;
+}
+
+bool CVideoPlayerSubtitle::OpenFile(const std::string& filename)
+{
+  // 兼容旧接口：解析准备与提交都在当前线程完成。
+  auto prepared = PrepareFile(filename);
+  return prepared && InstallPreparedFile(std::move(prepared));
 }
 
 bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo hints)
 {
   std::unique_lock<CCriticalSection> lock(m_section);
 
-  CloseStream(false);
-  m_streaminfo = hints;
-
-  // 这里只建内嵌流；外挂文件走 OpenFile（见头文件说明）。
-  // DVD 导航字幕（AV_CODEC_ID_DVD_SUBTITLE）由 CDVDOverlayCodecFFmpeg 接管，
-  // 不再像 M2 那样直接拒绝。
-  m_pOverlayCodec = CreateOverlayCodec(hints);
-  if (m_pOverlayCodec)
+  // 先建新 codec，成功后再替换：失败时旧字幕来源保持不动。
+  std::unique_ptr<CDVDOverlayCodec> codec = CreateOverlayCodec(hints);
+  if (!codec)
   {
-    CLog::Log(LOGDEBUG, "Created subtitles overlay codec: {}", m_pOverlayCodec->GetName());
-    return true;
+    CLog::Log(LOGERROR, "{} - Unable to init overlay codec", __FUNCTION__);
+    return false;
   }
 
-  CLog::Log(LOGERROR, "{} - Unable to init overlay codec", __FUNCTION__);
-  return false;
+  CloseStream(false);
+  m_streaminfo = hints;
+  m_pOverlayCodec = std::move(codec);
+  CLog::Log(LOGDEBUG, "Created subtitles overlay codec: {}", m_pOverlayCodec->GetName());
+  return true;
+}
+
+bool CVideoPlayerSubtitle::OpenHlsSubtitle(
+    const std::string& playlistUrl,
+    std::function<std::shared_ptr<IInputStream>(const std::string&)> factory,
+    double containerStartUs)
+{
+  std::unique_lock<CCriticalSection> lock(m_section);
+
+  // 旁路的 .vtt 是完整文本（含时间行与 X-TIMESTAMP-MAP）：走 COverlayCodecWebVTT 的
+  // 文本路径（不置 FLAG_WEBVTT_DATA_PACKETS）。
+  CDVDStreamInfo hint;
+  hint.codec = AV_CODEC_ID_WEBVTT;
+  hint.type = STREAM_SUBTITLE;
+  std::unique_ptr<CDVDOverlayCodec> codec = CreateOverlayCodec(hint);
+  if (!codec)
+  {
+    CLog::Log(LOGERROR, "{} - Unable to init WebVTT overlay codec for HLS subtitle", __FUNCTION__);
+    return false;
+  }
+
+  // 与 OpenFile/OpenStream 同款：新 codec 建好后才关掉上一条来源。
+  CloseStream(false);
+  m_pOverlayCodec = std::move(codec);
+  m_overlayAdded = false;
+  m_hlsStartUs = containerStartUs;
+
+  m_hlsSubtitle = std::make_unique<KodiSubtitles::CHlsSubtitleSource>(playlistUrl, std::move(factory));
+  m_hlsSubtitle->Start();
+  CLog::Log(LOGINFO, "{} - HLS 字幕旁路已开始：{}", __FUNCTION__,
+            KodiInput::RedactUrl(playlistUrl));
+  return true;
+}
+
+int CVideoPlayerSubtitle::GetHlsPlaylistState() const
+{
+  if (!m_hlsSubtitle)
+    return static_cast<int>(KodiSubtitles::HlsPlaylistState::Failed);
+  return static_cast<int>(m_hlsSubtitle->GetPlaylistState());
+}
+
+void CVideoPlayerSubtitle::StopHlsSubtitle()
+{
+  if (m_hlsSubtitle)
+  {
+    m_hlsSubtitle->Stop();
+    m_hlsSubtitle.reset();
+  }
 }
 
 void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
 {
   std::unique_lock<CCriticalSection> lock(m_section);
 
+  StopHlsSubtitle();
   m_pOverlayCodec.reset();
   m_pSubtitleFileParser.reset();
+  m_overlayAdded = false;
 
   if (!bWaitForBuffers)
     m_pOverlayContainer->Clear();
@@ -181,6 +275,38 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
 void CVideoPlayerSubtitle::Process(double pts, double offset)
 {
   std::unique_lock<CCriticalSection> lock(m_section);
+
+  // HLS 字幕旁路：把当前时钟告诉后台线程，再取它已拉好的 .vtt 文本进事件表。
+  // libass 事件表只在本线程写（旁路线程只放原文进 pending）。
+  if (m_hlsSubtitle)
+  {
+    if (pts != DVD_NOPTS_VALUE)
+      m_hlsSubtitle->SetPosition(static_cast<int64_t>(pts));
+
+    std::vector<std::string> vt;
+    if (m_hlsSubtitle->TakeVtt(vt))
+    {
+      auto* webvtt = dynamic_cast<COverlayCodecWebVTT*>(m_pOverlayCodec.get());
+      if (webvtt)
+      {
+        // mediaRefRawUs 取当前位置（播放时钟、片内微秒）加回 containerStartUs：
+        // MPEGTS 在 33 位原始时钟上，离当前媒体位置最近的那个周期就是当前片内时刻。
+        const double mediaRefRawUs =
+            (pts == DVD_NOPTS_VALUE ? 0.0 : pts) + m_hlsStartUs;
+        for (auto& text : vt)
+          webvtt->DecodeText(text, 0.0, m_hlsStartUs, mediaRefRawUs);
+        if (!m_overlayAdded)
+        {
+          if (std::shared_ptr<CDVDOverlay> overlay = m_pOverlayCodec->GetOverlay())
+          {
+            m_pOverlayContainer->ProcessAndAddOverlayIfValid(overlay);
+            m_overlayAdded = true;
+          }
+        }
+      }
+    }
+    return;
+  }
 
   // 文件字幕：按当前时钟从解析器的行集合里取该显示的 overlay。
   // 对应 Kodi VideoPlayerSubtitle.cpp:171-206。

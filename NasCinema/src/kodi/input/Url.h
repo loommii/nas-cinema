@@ -31,6 +31,11 @@ struct ParsedUrl
 
 ParsedUrl ParseUrl(const std::string& url);
 
+// 日志用的脱敏 URL：只留 scheme+host+path（去掉 query 与 userinfo）。
+// 本地路径（没有 scheme://）原样返回：它不含凭据，去掉反而看不出是哪个文件。
+// 不带 scheme 但带 query 的字符串也按同样规则截掉 query。
+std::string RedactUrl(const std::string& url);
+
 // 百分号解码（'+' 不转空格：签名侧服务端用的是 queryParameter，不按表单语义解）
 std::string PercentDecode(const std::string& text);
 

@@ -51,6 +51,7 @@ struct MediaItem
   std::vector<std::string> genreNames;  // 详情 genres[].name（有就用，没有回退 id）
   std::vector<std::string> resolutions; // media_stream.resolutions[]
   int duration = 0;                     // 秒（服务端字段 duration）
+  int watchedTs = 0;                    // 已看进度（秒，服务端 watched_ts）：详情页「继续播放」判据
   int episodeNumber = -1;
   int seasonNumber = -1;
   int numberOfSeasons = 0;

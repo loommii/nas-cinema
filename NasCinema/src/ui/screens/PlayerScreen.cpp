@@ -11,10 +11,12 @@
 #include "ui/screens/AssetView.h"
 #include "ui/screens/PlaybackSessionReporter.h"
 #include "ui/screens/PlayerOverlays.h"
+#include "ui/screens/SubtitleGate.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/SeekAccumulator.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/services/SubtitleCoordinator.h"
 
 #include "Log.h"
 
@@ -354,13 +356,19 @@ public:
     // 空态提示只在「确实加载过且一条都没有」时显示（`m_subtitlesLoaded`），
     // 回包到达前不会闪「当前没有字幕可设置」。
     m_subtitleTracks.clear();
-    m_prevSubtitleTracks.clear();
     m_subtitlesLoaded = false;
+    m_subtitlesForMediaGuid.clear();
     m_subtitleLoading = false;
-    m_subtitleSelected = -1;
+    m_subtitleLoadFailed = false;
+    m_openIssued = false;
     m_subtitleGuidFromServer.clear();
     m_playInfoArrived = false;
-    m_subtitleUserPicked = false;
+    m_subtitle.Reset();
+    m_subtitleOps.clear();
+    m_subtitleResetInFlight = 0;
+    m_subtitleResetOp = 0;
+    m_subtitleFallbackTried = false;
+    m_subtitleUserPickedThisSession = false;
     m_audioTracks.clear();
     m_prevAudioTracks.clear();
     m_audioLoaded = false;
@@ -475,6 +483,7 @@ public:
   {
     m_error.clear();
     m_state = PlaybackState::Opening;
+    m_openIssued = false;
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
@@ -542,6 +551,11 @@ public:
           LoadSubtitles(Host().Context(), m_guid, url.mediaGuid);
           LoadAudioTracks(Host().Context(), m_guid, url.mediaGuid);
         }
+        else if (m_subtitleLoadFailed)
+        {
+          m_subtitleLoadFailed = false;
+          LoadSubtitles(Host().Context(), m_guid, m_streamsMediaGuid);
+        }
         // play/info 给的是直连地址：本会话不是转码会话（切档时 selectQuality 据此选路径）。
         m_transcodeSession = false;
         // 标题两行按官方 `PlayerMediaInfoView.setMediaInfo`（PlayerMediaInfoView.java:55-110）：
@@ -591,18 +605,15 @@ public:
           m_resumeFocusPending = !m_pauseOnStartPending;
         }
         ScreenContext& context = Host().Context();
-        context.playback.OpenAsync(url.url, url.headers, effectiveStartMs);
-        // 起播选轨：请求带上去的值优先，其次回包（官方 `C0725aU` 把本次 guid 写进
-        // `VideoDataController`，`C0839bi.e()` 再按它解析；回包只在请求为空时兜底）。
         m_subtitleGuidFromServer =
             !requested.subtitleGuid.empty() ? requested.subtitleGuid : url.subtitleGuid;
         m_audioGuidFromServer = !requested.audioGuid.empty() ? requested.audioGuid : url.audioGuid;
+        const int startAudioIndex = ResolveEmbeddedIndexByGuid(m_audioGuidFromServer, /*audio*/ true);
         m_playInfoArrived = true;
-        FnTv::Log("UI 播放：起播选轨 请求=%s 回包=%s（用 %s）", requested.subtitleGuid.c_str(),
-                  url.subtitleGuid.c_str(), m_subtitleGuidFromServer.c_str());
-        FnTv::Log("UI 播放：起播选音轨 请求=%s 回包=%s（用 %s）", requested.audioGuid.c_str(),
-                  url.audioGuid.c_str(), m_audioGuidFromServer.c_str());
-        ApplyServerSubtitleSelection();
+        FnTv::Log("UI 播放：起播选音轨 请求=%s 回包=%s（用 %s）→ 起播音轨号 %d", requested.audioGuid.c_str(),
+                  url.audioGuid.c_str(), m_audioGuidFromServer.c_str(), startAudioIndex);
+        // 播放地址、记住的字幕 guid 已到齐；还缺轨类型时这里只登记等待，不打开播放器。
+        TryOpenPlannedPlayback(context, startAudioIndex);
         ApplyServerAudioSelection();
       });
     });
@@ -750,28 +761,49 @@ public:
   //   · 「关闭」项不入列表，由 UI 固定补在最前（官方把它插在「添加字幕」后）。
   void LoadSubtitles(ScreenContext& ctx, std::string const& guid, std::string const& mediaGuid)
   {
+    // 新请求从清空旧列表开始：换媒体文件后，旧文件已加载/已失败的状态不能让起播规划误用。
+    // loadGen 还会挡住旧请求迟到回包（即使它恰好带回同一个 mediaGuid）。
     m_subtitleLoading = true;
+    m_subtitlesLoaded = false;
+    m_subtitlesForMediaGuid.clear();
+    m_subtitleLoadFailed = false;
+    m_subtitleTracks.clear();
+    const unsigned loadGen = ++m_subtitleLoadGen;
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
     ctx.vod.GetMediaStreamsForMediaAsync(
         guid, mediaGuid,
-        [this, queue, token, epoch, guid](ApiResult result, MediaStreams streams) {
-          queue->Post(0, [this, token, epoch, guid, result, streams = std::move(streams)]() {
+        [this, queue, token, epoch, guid, mediaGuid, loadGen](ApiResult result,
+                                                              MediaStreams streams) {
+          queue->Post(0, [this, token, epoch, guid, mediaGuid, loadGen, result,
+                          streams = std::move(streams)]() {
             if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (loadGen != m_subtitleLoadGen) return;
             if (!result.transportOk || result.code != 0)
             {
               m_subtitleLoading = false;
+              m_subtitlesLoaded = false;
+              m_subtitlesForMediaGuid.clear();
+              m_subtitleLoadFailed = true;
+              MaybeResolveInitialSubtitle();
               return;
             }
             // 预拉（按首个文件）与 play/info 后的重拉会并发：晚到的预拉结果不能覆盖
             // 已按正确文件落地的字幕轨（判定键与 `LoadRecordResolution` 共用）。
-            if (!m_streamsMediaGuid.empty() && streams.mediaGuid != m_streamsMediaGuid) return;
+            if ((!mediaGuid.empty() && streams.mediaGuid != mediaGuid) ||
+                (!m_streamsMediaGuid.empty() && streams.mediaGuid != m_streamsMediaGuid))
+            {
+              FnTv::Log("UI 播放：丢弃不属于目标媒体的字幕列表（请求=%s 回包=%s 目标=%s）",
+                        mediaGuid.c_str(), streams.mediaGuid.c_str(), m_streamsMediaGuid.c_str());
+              m_subtitleLoading = false;
+              m_subtitleLoadFailed = true;
+              MaybeResolveInitialSubtitle();
+              return;
+            }
             if (m_streamsMediaGuid.empty()) m_streamsMediaGuid = streams.mediaGuid;
             m_streams = streams;  // 播放信息面板的列 A/C/D/E 要用
             m_subtitleLoading = false;
-            // 记录重拉前的列表：选中项按 guid 重定位要用（见下）。
-            m_prevSubtitleTracks = m_subtitleTracks;
             // `StreamOption` 只带显示信息，字幕轨的完整字段要另取。这里用
             // `subtitleOptions` 的 guid 回填最小可用集（index 由下面的单独请求补）。
             m_subtitleTracks.clear();
@@ -788,6 +820,11 @@ public:
               track.index = option.index;
               track.isExternal = option.isExternal;
               track.isDefault = option.isDefault;
+              // 图像轨判定（官方 `SubtitleStream.isPgs()`：codec 命中或 is_bitmap）：
+              // 调整页/偏移/长按删除都读 `track.isPgs`，不回填就整条门控失效。
+              track.codecName = option.codecName;
+              track.isBitmap = option.isBitmap;
+              track.isPgs = track.codecName == "hdmv_pgs_subtitle" || track.isBitmap;
               m_subtitleTracks.push_back(std::move(track));
             }
             // 内置在前、外挂在后（官方 `C0897cP` case 7 按 isExternal 排序）。
@@ -796,30 +833,12 @@ public:
                                return !a.isExternal && b.isExternal;
                              });
             m_subtitlesLoaded = true;
-            // 选中态只认回包的 `subtitle_guid`（官方 `C0839bi.e()`）；详情页的选择已经随
-            // `play/info` 上报，客户端不再拿入口参数二次判断。回包未到（预拉）时留 -1，
-            // 到达后由 `ApplyServerSubtitleSelection` 补齐。
-            // 【重拉时不丢用户选择】用户已手选过（`m_subtitleUserPicked`）就按 guid 在
-            // 新列表里重新定位，定位不到才回 -1（评审 P1-2）。
-            const int prevSelected = m_subtitleSelected;
-            const std::string prevGuid =
-                (m_subtitleUserPicked && prevSelected >= 0 &&
-                 prevSelected < static_cast<int>(m_prevSubtitleTracks.size()))
-                    ? m_prevSubtitleTracks[static_cast<size_t>(prevSelected)].guid
-                    : std::string();
-            m_subtitleSelected = -1;
-            if (!prevGuid.empty())
-            {
-              for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
-                if (m_subtitleTracks[i].guid == prevGuid)
-                {
-                  m_subtitleSelected = static_cast<int>(i);
-                  break;
-                }
-            }
-            ApplyServerSubtitleSelection();
-            FnTv::Log("UI 播放：字幕轨 %zu 条，选中 %d", m_subtitleTracks.size(),
-                      m_subtitleSelected);
+            m_subtitlesForMediaGuid = streams.mediaGuid;
+            m_subtitleLoadFailed = false;
+            // 列表只更新数据目录；选中态由 Coordinator 按稳定 guid/轨号解析，行号不参与所有权。
+            MaybeResolveInitialSubtitle();
+            FnTv::Log("UI 播放：字幕轨 %zu 条，%s", m_subtitleTracks.size(),
+                      m_subtitle.DebugString().c_str());
           });
         });
   }
@@ -972,7 +991,7 @@ public:
               // `setVideoPath` 同 URL 分支一致：整体重置 + 同 URL 重开 + seek 回原位。
               PrepareReopen(keepMs);
               Host().Context().playback.CloseAsync();
-              Host().Context().playback.OpenAsync(m_url, m_headers, keepMs);
+              OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
             });
           });
       return;
@@ -998,6 +1017,515 @@ public:
     m_record.audioGuid = m_audioTracks[static_cast<size_t>(prevIndex)].guid;
   }
 
+  // 外挂格式白名单（判据在 `SubtitleGate.h`，供自测直接验证）。
+  static bool IsTextSubtitleFormat(SubtitleTrack const& track)
+  {
+    return ui::IsSupportedTextSubtitleFormat(track.format);
+  }
+
+  // 转码会话的内置字幕能不能显示。
+  // 【收敛点】转码档的字幕由服务端出 WebVTT（`preset.m3u8` 的 `EXT-X-MEDIA:TYPE=SUBTITLES`），
+  // 播放层已接 WebVTT 处理器（`OverlayCodecWebVTT`），能正常显示 —— 所以这里返回 true。
+  // 留成一个函数而不是删掉判据：若某台服务端的 HLS 不带字幕流，只改这一处即可退回判否。
+  bool TranscodeSubtitlePlayable() const { return true; }
+
+  // 本地能力闸门：这条轨在当前会话里能不能显示。判否时不落勾、不写进度上报。
+  // 与官方不同：官方不做选轨前判定（靠服务端 errno 事后 toast），我们本地能判就本地判。
+  bool JudgedUnplayable(SubtitleTrack const& track) const
+  {
+    if (track.isExternal)
+      return !IsTextSubtitleFormat(track);  // 外挂：格式不支持，避免白下载
+    // 内置轨：转码会话按上面收敛点的能力判；直连一律交给播放层，失败走回执。
+    return !TranscodeSubtitlePlayable() && m_transcodeSession;
+  }
+
+  static ui::SubtitleTarget SubtitleTargetForTrack(SubtitleTrack const& track)
+  {
+    ui::SubtitleTarget t;
+    if (track.isExternal)
+    {
+      t.kind = ui::SubtitleTargetKind::External;
+      t.guid = track.guid;
+      t.format = track.format;
+    }
+    else
+    {
+      t.kind = ui::SubtitleTargetKind::Embedded;
+      t.guid = track.guid;
+      t.streamId = track.index;
+    }
+    return t;
+  }
+
+  static bool SameSubtitleTarget(ui::SubtitleTarget const& a, ui::SubtitleTarget const& b)
+  {
+    if (a.kind != b.kind) return false;
+    if (a.kind == ui::SubtitleTargetKind::Closed) return true;
+    if (a.kind == ui::SubtitleTargetKind::External) return a.guid == b.guid;
+    if (a.kind == ui::SubtitleTargetKind::Embedded)
+      return !a.guid.empty() || !b.guid.empty() ? a.guid == b.guid : a.streamId == b.streamId;
+    return false;
+  }
+
+  int FindSubtitleTrackIndex(ui::SubtitleTarget const& target) const
+  {
+    for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
+    {
+      const SubtitleTrack& t = m_subtitleTracks[i];
+      if (target.kind == ui::SubtitleTargetKind::External && t.isExternal &&
+          t.guid == target.guid)
+        return static_cast<int>(i);
+      if (target.kind == ui::SubtitleTargetKind::Embedded && !t.isExternal)
+      {
+        if (!target.guid.empty() && t.guid == target.guid) return static_cast<int>(i);
+        if (target.guid.empty() && t.index == target.streamId) return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  int SubtitleDisplayIndex() const
+  {
+    const ui::SubtitleSnapshot s = m_subtitle.Snapshot();
+    const ui::SubtitleTarget& target = s.pending ? s.pendingTarget : s.applied;
+    return FindSubtitleTrackIndex(target);
+  }
+
+  bool SubtitleDisplayVisible() const
+  {
+    const ui::SubtitleSnapshot s = m_subtitle.Snapshot();
+    const ui::SubtitleTarget& target = s.pending ? s.pendingTarget : s.applied;
+    return target.kind == ui::SubtitleTargetKind::Embedded ||
+           target.kind == ui::SubtitleTargetKind::External ||
+           target.kind == ui::SubtitleTargetKind::Auto;
+  }
+
+  void SyncSubtitleRecordFromCoordinator()
+  {
+    const ui::SubtitleTarget applied = m_subtitle.Snapshot().applied;
+    if (applied.kind == ui::SubtitleTargetKind::Closed)
+      m_record.subtitleGuid = kCloseSubtitleGuid;
+    else if (!applied.guid.empty())
+      m_record.subtitleGuid = applied.guid;
+  }
+
+  // 记住每个已发意图请求的目标；旧意图即使被新意图取代，仍可能已经真实生效，
+  // 回执要用它同步 applied（但绝不能拿它完成当前 pending）。
+  ui::SubtitleTarget SubtitleTargetForOp(uint64_t op, ui::SubtitleTarget const& fallback) const
+  {
+    auto it = m_subtitleOps.find(op);
+    return it == m_subtitleOps.end() ? fallback : it->second;
+  }
+
+  ui::SubtitleTarget ResolveActualSubtitleTarget(uint64_t op, int index,
+                                                  ui::SubtitleTarget const& fallback) const
+  {
+    if (index == -1) return ui::SubtitleTarget::Closed();
+    if (index == -2)
+    {
+      ui::SubtitleTarget target = SubtitleTargetForOp(op, fallback);
+      if (target.kind == ui::SubtitleTargetKind::External) return target;
+      // 老接口没有意图上下文时，仍以外挂类型作为可识别结果。
+      target.kind = ui::SubtitleTargetKind::External;
+      return target;
+    }
+    for (const auto& t : m_subtitleTracks)
+    {
+      if (!t.isExternal && t.index == index) return SubtitleTargetForTrack(t);
+    }
+    ui::SubtitleTarget target = SubtitleTargetForOp(op, fallback);
+    if (target.kind == ui::SubtitleTargetKind::Auto)
+    {
+      // Auto 没有服务端轨号：Auto 选中 HLS 合成流时回执的是 demux 内部号（9000+），
+      // 不能顶替列表轨号。保持 Auto 本身，重开/换档时继续按候选动态兜底。
+      return target;
+    }
+    if (target.kind == ui::SubtitleTargetKind::Embedded)
+    {
+      target.streamId = index;
+      return target;
+    }
+    ui::SubtitleTarget embedded;
+    embedded.kind = ui::SubtitleTargetKind::Embedded;
+    embedded.streamId = index;
+    return embedded;
+  }
+
+  uint64_t SetSubtitleDesired(ui::SubtitleTarget target)
+  {
+    const uint64_t op = m_subtitle.SetDesired(target);
+    m_subtitleOps[op] = target;
+    const ui::SubtitleSnapshot snap = m_subtitle.Snapshot();
+    if (snap.sessionId != 0)
+      Host().Context().playback.SupersedeSubtitle(snap.sessionId, op);
+    return op;
+  }
+
+  // 所有实际打开播放器的入口（首次、失效重开、换档、切转码音轨）都从这里走：
+  // 会话号由桥分配并立即激活，Coordinator 只接收它；再以 Disabled 托管打开。
+  bool OpenManagedPlayback(int64_t startMs, int audioIndex)
+  {
+    auto& playback = Host().Context().playback;
+    const uint64_t session = playback.BeginPlaybackSession();
+    if (session == 0) return false;
+    m_subtitle.BeginPlayback(session);
+    m_subtitleOps.clear();
+    const ui::SubtitleSnapshot beginSnap = m_subtitle.Snapshot();
+    if (beginSnap.pending)
+    {
+      m_subtitleOps[beginSnap.pendingOpId] = beginSnap.pendingTarget;
+      playback.SupersedeSubtitle(session, beginSnap.pendingOpId);
+    }
+    m_subtitleResetInFlight = 0;
+    m_subtitleResetOp = 0;
+    m_subtitleFallbackTried = false;
+    m_subtitleUserPickedThisSession = false;
+    m_openIssued = true;
+    FnTv::Log("UI 播放：托管打开 sid=%llu（%s）", static_cast<unsigned long long>(session),
+              m_subtitle.DebugString().c_str());
+    if (!playback.OpenAsync(m_url, m_headers, startMs, session, ui::SubtitleStartMode::Disabled, -1,
+                            audioIndex))
+    {
+      m_openIssued = false;
+      m_subtitle.EndPlayback();
+      return false;
+    }
+    MaybeResolveInitialSubtitle();
+    PumpSubtitleActions();
+    return true;
+  }
+
+  std::string ExternalSubtitleFileNameFor(ui::SubtitleTarget const& target) const
+  {
+    std::string ext = target.format.empty() ? "srt" : target.format;
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return "sub-" + target.guid + "." + ext;
+  }
+
+  // 字幕列表与 play/info 回来后才决定首次期望。列表失败不拦视频：交给 Auto 兜底；
+  // 记住的 guid 不在当前媒体列表里则回退默认并提示，绝不把失效 guid 当已生效。
+  void MaybeResolveInitialSubtitle()
+  {
+    const ui::SubtitleSnapshot snap = m_subtitle.Snapshot();
+    if (!m_playInfoArrived || m_openIssued == false || m_subtitleUserPickedThisSession ||
+        snap.desired.kind != ui::SubtitleTargetKind::None)
+      return;
+    const bool listCurrent = m_subtitlesLoaded && !m_subtitlesForMediaGuid.empty() &&
+                             (m_streamsMediaGuid.empty() ||
+                              m_subtitlesForMediaGuid == m_streamsMediaGuid);
+    if (!listCurrent && !m_subtitleLoadFailed) return; // 还在路上
+
+    ui::SubtitleTarget chosen; // None = 尚未决定，由后面的规则解析
+    bool notifyBadMemory = false;
+    if (m_subtitleLoadFailed || !listCurrent)
+    {
+      chosen = ui::SubtitleTarget::Auto();
+      FnTv::Log("UI 播放：字幕信息不可用（wanted=%s）→ Auto 兜底",
+                m_subtitleGuidFromServer.c_str());
+    }
+    else
+    {
+      const std::string& wanted = m_subtitleGuidFromServer;
+      if (wanted == kCloseSubtitleGuid)
+      {
+        chosen = ui::SubtitleTarget::Closed();
+      }
+      else
+      {
+        int found = -1;
+        if (!wanted.empty())
+        {
+          for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
+            if (m_subtitleTracks[i].guid == wanted)
+            {
+              found = static_cast<int>(i);
+              break;
+            }
+        }
+        if (found >= 0)
+        {
+          const SubtitleTrack& t = m_subtitleTracks[static_cast<size_t>(found)];
+          if (t.isExternal)
+            chosen = SubtitleTargetForTrack(t);
+          else if (t.index >= 0)
+            chosen = SubtitleTargetForTrack(t);
+          else
+          {
+            FnTv::Log("UI 播放：记住的字幕轨 guid=%s 没有内嵌轨号 → 回退默认", wanted.c_str());
+            found = -1;
+          }
+        }
+        if (chosen.kind == ui::SubtitleTargetKind::None)
+        {
+          if (!wanted.empty() && found < 0)
+          {
+            notifyBadMemory = true;
+            FnTv::Log("UI 播放：记住的字幕轨 guid=%s 不在当前列表（media=%s）→ 回退默认",
+                      wanted.c_str(), m_subtitlesForMediaGuid.c_str());
+          }
+          const int fallback = DefaultSubtitleIndex();
+          if (fallback >= 0 && fallback < static_cast<int>(m_subtitleTracks.size()))
+            chosen = SubtitleTargetForTrack(m_subtitleTracks[static_cast<size_t>(fallback)]);
+          else
+            chosen = (!wanted.empty() && wanted != kCloseSubtitleGuid)
+                         ? ui::SubtitleTarget::Closed()
+                         : ui::SubtitleTarget::Closed();
+        }
+      }
+    }
+    if (chosen.kind == ui::SubtitleTargetKind::None) chosen = ui::SubtitleTarget::Closed();
+    SetSubtitleDesired(chosen);
+    if (notifyBadMemory) Host().ShowToast(L"记住的字幕轨不可用，已切换默认字幕");
+    FnTv::Log("UI 播放：起播字幕意图 resolved（%s）", m_subtitle.DebugString().c_str());
+    PumpSubtitleActions();
+  }
+
+  void DispatchSubtitleApply(ui::SubtitleTarget const& target, uint64_t op,
+                             std::string const& path)
+  {
+    if (!m_subtitle.MarkStage(op, ui::SubtitleStage::Applying)) return;
+    const ui::SubtitleSnapshot snap = m_subtitle.Snapshot();
+    ui::SubtitleCommand cmd;
+    cmd.sessionId = snap.sessionId;
+    cmd.seq = snap.seq;
+    cmd.opId = op;
+    if (target.kind == ui::SubtitleTargetKind::Closed)
+      cmd.kind = ui::SubtitleCommandKind::Close;
+    else if (target.kind == ui::SubtitleTargetKind::Embedded)
+    {
+      cmd.kind = ui::SubtitleCommandKind::Embedded;
+      cmd.streamId = target.streamId;
+    }
+    else if (target.kind == ui::SubtitleTargetKind::External)
+    {
+      cmd.kind = ui::SubtitleCommandKind::External;
+      cmd.path = path;
+    }
+    else
+      cmd.kind = ui::SubtitleCommandKind::Auto;
+    FnTv::Log("UI 播放：下发字幕命令 op=%llu seq=%llu kind=%d stream=%d path=%s",
+              static_cast<unsigned long long>(op),
+              static_cast<unsigned long long>(cmd.seq), static_cast<int>(cmd.kind),
+              cmd.streamId, cmd.path.c_str());
+    Host().Context().playback.ApplySubtitle(cmd);
+  }
+
+  void StartSubtitleDownload(ui::SubtitleTarget const& target, uint64_t op)
+  {
+    const std::string fileName = ExternalSubtitleFileNameFor(target);
+    if (target.guid.empty())
+    {
+      HandleSubtitleFailure(op, "外挂字幕没有 guid", L"字幕下载失败，请重试");
+      return;
+    }
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    Host().ShowToast(L"正在下载外挂字幕…");
+    FnTv::Log("UI 播放：开始下载外挂字幕 op=%llu guid=%s",
+              static_cast<unsigned long long>(op), target.guid.c_str());
+    Host().Context().vod.FetchSubtitleFileAsync(
+        target.guid, [this, queue, token, epoch, guid, op, target, fileName](
+                         ApiResult result, std::vector<uint8_t> bytes) {
+          queue->Post(0, [this, token, epoch, guid, op, target, fileName, result,
+                          bytes = std::move(bytes)]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!m_subtitle.IsCurrent(op))
+            {
+              FnTv::Log("UI 播放：丢弃过期外挂下载回包 op=%llu（当前 %llu）",
+                        static_cast<unsigned long long>(op),
+                        static_cast<unsigned long long>(m_subtitle.CurrentOp()));
+              return;
+            }
+            if (!result.transportOk || result.code != 0 || bytes.empty())
+            {
+              FnTv::Log("UI 播放：外挂字幕下载失败（op=%llu code=%d，%zu 字节）",
+                        static_cast<unsigned long long>(op), result.code, bytes.size());
+              Host().ShowToast(L"字幕下载失败，请重试");
+              HandleSubtitleFailure(op, "外挂字幕下载失败", L"");
+              return;
+            }
+            if (!Host().Context().services.Storage().WriteFileBinary(fileName, bytes))
+            {
+              Host().ShowToast(L"字幕写入失败");
+              HandleSubtitleFailure(op, "外挂字幕写入失败", L"");
+              return;
+            }
+            const std::string folder = Host().Context().services.Storage().LocalFolderPath();
+            if (folder.empty())
+            {
+              HandleSubtitleFailure(op, "无法定位本地目录", L"无法定位本地目录，字幕未能加载");
+              return;
+            }
+            FnTv::Log("UI 播放：外挂字幕已落盘 op=%llu file=%s，交播放层安装",
+                      static_cast<unsigned long long>(op), fileName.c_str());
+            if (!m_subtitle.IsCurrent(op)) return;
+            DispatchSubtitleApply(target, op, folder + "\\" + fileName);
+          });
+        });
+  }
+
+  void StartTranscodeSubtitleReset(ui::SubtitleTarget const& target, uint64_t op)
+  {
+    if (!m_subtitle.MarkStage(op, ui::SubtitleStage::Resetting)) return;
+    m_subtitleResetInFlight = op;
+    const int64_t keepMs = std::max<int64_t>(0, m_positionMs);
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    const int streamId = target.streamId;
+    Host().Context().vod.ResetSubtitleAsync(
+        m_record.playLink, keepMs, streamId,
+        [this, queue, token, epoch, guid, op, streamId, target](ApiResult result,
+                                                                 SubtitleResetResult reset) {
+          queue->Post(0, [this, token, epoch, guid, op, streamId, target, result, reset]() {
+            if (!token->alive) return;
+            if (m_subtitleResetInFlight == op) m_subtitleResetInFlight = 0;
+            if (epoch != m_epoch || guid != m_guid) return;
+            if (!m_subtitle.IsCurrent(op))
+            {
+              FnTv::Log("UI 播放：丢弃过期 resetSubtitle 回包 op=%llu（当前 %llu）",
+                        static_cast<unsigned long long>(op),
+                        static_cast<unsigned long long>(m_subtitle.CurrentOp()));
+              PumpSubtitleActions();
+              return;
+            }
+            if (!result.transportOk)
+            {
+              HandleSubtitleFailure(op, "resetSubtitle 网络不可用", L"网络不可用");
+              return;
+            }
+            if (!reset.ok)
+            {
+              Host().ShowToast(result.code == 68157448 ? L"所选字幕解码失败，请切换其他字幕"
+                                                       : L"切换字幕失败");
+              FnTv::Log("UI 播放：resetSubtitle 失败（op=%llu code=%d idx=%d）",
+                        static_cast<unsigned long long>(op), result.code, streamId);
+              HandleSubtitleFailure(op, "resetSubtitle 被服务端拒绝", L"");
+              return;
+            }
+            FnTv::Log("UI 播放：resetSubtitle 成功 op=%llu idx=%d updateM3u8=%d，重开 HLS 字幕旁路流",
+                      static_cast<unsigned long long>(op), streamId, reset.updateM3u8 ? 1 : 0);
+            if (m_subtitleResetOp == op) m_subtitleResetOp = 0;
+            DispatchSubtitleApply(target, op, {});
+          });
+        });
+  }
+
+  // 字幕适配层只按 Coordinator 快照推进当前 pending；不直接改选中态/记录。
+  // 不在这里等 mediaReady：播放层会把早到的内置/关闭命令暂存到 demuxer 打开后、
+  // 在每个包进入前消费，避免等 AVStarted 期间把小文件的前几段字幕包读丢。
+  void PumpSubtitleActions()
+  {
+    const ui::SubtitleSnapshot s = m_subtitle.Snapshot();
+    if (!s.pending || s.stage != ui::SubtitleStage::Queued) return;
+    const uint64_t op = s.pendingOpId;
+    const ui::SubtitleTarget target = s.pendingTarget;
+    if (target.kind == ui::SubtitleTargetKind::Closed ||
+        target.kind == ui::SubtitleTargetKind::Auto)
+    {
+      DispatchSubtitleApply(target, op, {});
+      return;
+    }
+    if (target.kind == ui::SubtitleTargetKind::Embedded)
+    {
+      if (!target.guid.empty() || target.streamId >= 0)
+      {
+        // 只有用户在当前转码会话里改选内置轨时才需要 resetSubtitle；重开/切档时
+        // 服务端会话已带了同一 subtitle_guid，直接重开 HLS 旁路即可。
+        if (m_transcodeSession && !m_record.playLink.empty() && m_subtitleResetOp == op)
+        {
+          if (m_subtitleResetInFlight != 0) return; // 等旧 reset 回包，再按最新意图发
+          StartTranscodeSubtitleReset(target, op);
+        }
+        else
+          DispatchSubtitleApply(target, op, {});
+      }
+      else
+        HandleSubtitleFailure(op, "内嵌字幕没有有效轨号", L"该字幕没有内嵌轨道号");
+      return;
+    }
+    if (target.kind == ui::SubtitleTargetKind::External)
+    {
+      const std::string fileName = ExternalSubtitleFileNameFor(target);
+      std::string existing;
+      const bool cached = Host().Context().services.Storage().ReadFile(fileName, existing) &&
+                          !existing.empty();
+      if (cached)
+      {
+        const std::string folder = Host().Context().services.Storage().LocalFolderPath();
+        if (folder.empty())
+        {
+          HandleSubtitleFailure(op, "无法定位本地目录", L"无法定位本地目录，字幕未能加载");
+          return;
+        }
+        FnTv::Log("UI 播放：外挂缓存命中 op=%llu file=%s",
+                  static_cast<unsigned long long>(op), fileName.c_str());
+        DispatchSubtitleApply(target, op, folder + "\\" + fileName);
+      }
+      else
+      {
+        if (!m_subtitle.MarkStage(op, ui::SubtitleStage::Downloading)) return;
+        StartSubtitleDownload(target, op);
+      }
+    }
+  }
+
+  int DefaultSubtitleIndexExcluding(ui::SubtitleTarget const& excluded) const
+  {
+    for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
+    {
+      const auto& t = m_subtitleTracks[i];
+      if (t.isDefault && !t.isExternal && t.index >= 0 && !JudgedUnplayable(t) &&
+          !SameSubtitleTarget(SubtitleTargetForTrack(t), excluded))
+        return static_cast<int>(i);
+    }
+    for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
+    {
+      const auto& t = m_subtitleTracks[i];
+      if (!t.isExternal && t.index >= 0 && !JudgedUnplayable(t) &&
+          !SameSubtitleTarget(SubtitleTargetForTrack(t), excluded))
+        return static_cast<int>(i);
+    }
+    return -1;
+  }
+
+  void TrySubtitleFallback(ui::SubtitleTarget const& failed)
+  {
+    if (m_subtitleUserPickedThisSession) return;
+    const int fallback = DefaultSubtitleIndexExcluding(failed);
+    if (fallback < 0 || fallback >= static_cast<int>(m_subtitleTracks.size())) return;
+    const ui::SubtitleTarget target = SubtitleTargetForTrack(m_subtitleTracks[static_cast<size_t>(fallback)]);
+    const uint64_t op = SetSubtitleDesired(target);
+    m_subtitleFallbackTried = true;
+    if (m_transcodeSession && target.kind == ui::SubtitleTargetKind::Embedded)
+      m_subtitleResetOp = op;
+    FnTv::Log("UI 播放：首次字幕失败，回退默认可播轨 op=%llu guid=%s（failed=%s）",
+              static_cast<unsigned long long>(op), target.guid.c_str(), failed.guid.c_str());
+    PumpSubtitleActions();
+  }
+
+  void HandleSubtitleFailure(uint64_t op, std::string const& logMessage,
+                             std::wstring const& toast)
+  {
+    const ui::SubtitleSnapshot before = m_subtitle.Snapshot();
+    if (!m_subtitle.IsCurrent(op)) return;
+    const ui::SubtitleTarget failed = before.pendingTarget;
+    const bool mayFallback =
+        !before.sessionHasSuccess && !m_subtitleUserPickedThisSession && !m_subtitleFallbackTried;
+    if (!m_subtitle.AckFailed(op, logMessage)) return;
+    if (m_subtitleResetOp == op) m_subtitleResetOp = 0;
+    SyncSubtitleRecordFromCoordinator();
+    FnTv::Log("UI 播放：字幕操作失败 op=%llu target=%s（%s），applied 保持 %s",
+              static_cast<unsigned long long>(op), failed.guid.c_str(), logMessage.c_str(),
+              m_subtitle.DebugString().c_str());
+    if (!toast.empty()) Host().ShowToast(toast);
+    if (mayFallback && failed.kind != ui::SubtitleTargetKind::Closed)
+      TrySubtitleFallback(failed);
+  }
+
   // 官方 `PlayerPage.xaml.cs:514-521` 的档位映射：服务端词表是 2160/1080/720/480/360。
   static std::string ResolutionTag(int height)
   {
@@ -1015,7 +1543,17 @@ public:
     // 位置用桥给的最后权威值（HUD 的 m_positionMs 是本地插值，误差到 400 ms 级；
     // CloseAndPop 已先关桥时 Info 可能归零，所以只看 OnPosition 留下的快照）。
     const int64_t exitMs = m_bridgePositionMs > 0 ? m_bridgePositionMs : m_positionMs;
-    SendRecord(ctx, m_reporter.FinalTick(exitMs));
+    const int finalTs = m_reporter.FinalTick(exitMs);
+    if (finalTs > 0)
+    {
+      // 本次播放已有进度，不能再沿用旧的「已看」覆盖：手工标已看后重新播放，
+      // 服务端会恢复成未看并记录新进度，旧覆盖却会让详情一直判成「播放」。
+      ctx.watched.Set(m_guid, false);
+      // 乐观更新本次会话的进度覆盖：回详情页的 `item/{guid}` 刷新可能抢在最后的
+      // `play/record` 落库之前返回，拿旧 `watched_ts` 覆盖按钮文案（评审 #8）。
+      ctx.watched.SetProgress(m_guid, finalTs);
+    }
+    SendRecord(ctx, finalTs);
     m_reporter.Begin(std::string());  // 防止同一屏实例再次离开时重复补发
     {
       std::lock_guard<std::mutex> lock(m_observerMutex);
@@ -1030,6 +1568,9 @@ public:
     }
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    m_subtitle.EndPlayback();
+    m_subtitleResetInFlight = 0;
+    m_subtitleResetOp = 0;
     // 干净退出：删掉未完成的播放记录，下次冷启动不再恢复（被系统杀掉时走不到这里）。
     ClearPendingPlay(ctx);
     FnTv::Log("UI 播放：离开（closed=%d）", m_closed ? 1 : 0);
@@ -1109,6 +1650,8 @@ public:
   {
     // 单调时钟：退出确认的 2 秒窗口与提示倒计时都用它，不依赖系统时间（可离线自测）。
     m_nowSeconds += dtSeconds;
+    // 所有字幕推进都从 Coordinator 快照派生；帧内兜底重试（如等待媒体就续后发起）。
+    PumpSubtitleActions();
     // 抽屉高度动画（官方 `C1511jT.a()`：ValueAnimator 300ms DecelerateInterpolator，
     // 0↔444dp）。用剩余时间做进度，等价于官方按 animatedFraction 收尾。
     if (m_drawerRemain > 0.0)
@@ -1356,8 +1899,10 @@ public:
       const std::string guid = m_guid;
       MessageQueue* queue = &Host().Messages();
       ScreenHost* host = &Host();
-      std::shared_ptr<AsyncToken> token = m_token;
-      ctx.vod.SetWatchedAsync(guid, true, [guid, queue, host, token](ApiResult result) {
+      // 写会话覆盖层不依赖播放页还活着：用户可能在回包前就退出结束页。
+      // 已看落库后把旧进度写成 0 墓碑；若期间已有新播放写入不同进度，不覆盖它。
+      const int progressBefore = ctx.watched.Progress(guid);
+      ctx.vod.SetWatchedAsync(guid, true, [guid, queue, host, progressBefore](ApiResult result) {
         if (!result.transportOk || result.code != 0 || !result.dataTrue)
         {
           FnTv::Log("UI 播放：已看写入未确认（guid=%s transport=%d code=%d）", guid.c_str(),
@@ -1366,9 +1911,10 @@ public:
         }
         // 服务端确认后再写会话覆盖层：返回首页/媒体库时卡片眼睛立刻是对的
         // （覆盖层规则见 IWatchedState.h）。
-        queue->Post(0, [host, token, guid]() {
-          if (!token->alive) return;
-          host->Context().watched.Set(guid, true);
+        queue->Post(0, [host, guid, progressBefore]() {
+          IWatchedState& watched = host->Context().watched;
+          watched.Set(guid, true);
+          if (watched.Progress(guid) == progressBefore) watched.SetProgress(guid, 0);
         });
       });
     }
@@ -1876,7 +2422,7 @@ public:
                         quality.resolution.c_str(), static_cast<long long>(quality.bitrate),
                         reset.updateM3u8 ? 1 : 0, m_record.playLink.c_str());
               Host().Context().playback.CloseAsync();
-              Host().Context().playback.OpenAsync(m_url, m_headers, keepMs);
+              OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
             });
           });
       return;
@@ -1929,7 +2475,7 @@ public:
             FnTv::Log("UI 播放：切清晰度 %s / %lld → %s", quality.resolution.c_str(),
                       static_cast<long long>(quality.bitrate), stream.url.c_str());
             Host().Context().playback.CloseAsync();
-            Host().Context().playback.OpenAsync(stream.url, m_headers, keepMs);
+            OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
           });
         });
   }
@@ -2196,7 +2742,7 @@ public:
                          Host().Focus().SetFocusById("player-sub-add");
                        else
                        {
-                         const int index = m_subtitleSelected >= 0 ? m_subtitleSelected : -1;
+                         const int index = SubtitleDisplayIndex();
                          Host().Focus().SetFocusById(SubtitleItemId(index));
                        }
                        return true;
@@ -2314,10 +2860,9 @@ public:
   //     字幕流，PGS 只可能出现在直连）。
   bool SubtitleAdjustable() const
   {
-    if (m_subtitleSelected < 0 ||
-        m_subtitleSelected >= static_cast<int>(m_subtitleTracks.size()))
-      return false;
-    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(m_subtitleSelected)];
+    const int selected = SubtitleDisplayIndex();
+    if (selected < 0 || selected >= static_cast<int>(m_subtitleTracks.size())) return false;
+    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(selected)];
     if (track.isPgs && !track.isExternal)
       return !m_transcodeSession;
     return true;
@@ -2328,202 +2873,125 @@ public:
   bool SubtitleOffsetAdjustable() const
   {
     if (!SubtitleAdjustable()) return false;
-    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(m_subtitleSelected)];
+    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(SubtitleDisplayIndex())];
     return track.isExternal && !track.isPgs;
   }
 
   void SelectSubtitle(int index)
   {
-    m_subtitleUserPicked = true;
+    const ui::SubtitleSnapshot snap = m_subtitle.Snapshot();
+    auto isCurrentTarget = [&snap](ui::SubtitleTarget const& target, bool& pending) {
+      if (snap.pending && SameSubtitleTarget(snap.pendingTarget, target))
+      {
+        pending = true;
+        return true;
+      }
+      pending = false;
+      return !snap.pending && SameSubtitleTarget(snap.applied, target);
+    };
     if (index < 0)
     {
-      // 关闭字幕：官方发 `close` 事件并把进度上报的 subtitle_guid 写成 `_no_display_`。
-      m_subtitleSelected = -1;
-      m_record.subtitleGuid = kCloseSubtitleGuid;
-      Host().Context().playback.SetSubtitleVisible(false);
+      bool pending = false;
+      if (isCurrentTarget(ui::SubtitleTarget::Closed(), pending))
+      {
+        Host().ShowToast(L"已关闭字幕");
+        return;
+      }
+      m_subtitleUserPickedThisSession = true;
+      m_subtitleResetOp = 0;
+      const uint64_t op = SetSubtitleDesired(ui::SubtitleTarget::Closed());
+      FnTv::Log("UI 播放：用户关闭字幕 op=%llu（%s）",
+                static_cast<unsigned long long>(op), m_subtitle.DebugString().c_str());
+      PumpSubtitleActions();
       Host().ShowToast(L"已关闭字幕");
       return;
     }
     if (index >= static_cast<int>(m_subtitleTracks.size())) return;
-    if (index == m_subtitleSelected) return;
-    m_subtitleSelected = index;
-    m_record.subtitleGuid = m_subtitleTracks[static_cast<size_t>(index)].guid;
-    ApplySubtitleTrack(index, /*toast*/ true);
-  }
-
-  // 起播选轨（官方 `TrimPlayerView` case 3 → `getDefaultSubtitle()` → `C0839bi.e()`）：
-  //   · 回包 `subtitle_guid` 是 `_no_display_` → 关闭字幕；
-  //   · 非空 → 按 guid 找轨，找到就应用；
-  //   · 空或找不到 → `b()`：第一条 `is_default`，没有就第一条内置轨。
-  // 轨列表与回包是两条异步线（`stream/list` 可能晚于 `play/info`），两边到齐才执行，
-  // 所以字幕轨落地与回包落地各调一次；用户手动选过（`m_subtitleUserPicked`）就不再覆盖。
-  void ApplyServerSubtitleSelection()
-  {
-    if (!m_playInfoArrived || !m_subtitlesLoaded || m_subtitleUserPicked) return;
-    if (m_subtitleTracks.empty()) return;
-    const std::string& wanted = m_subtitleGuidFromServer;
-    int index = -1;
-    if (wanted == kCloseSubtitleGuid)
-    {
-      m_subtitleSelected = -1;
-      FnTv::Log("UI 播放：回包字幕 guid=%s → 关闭字幕", wanted.c_str());
-      Host().Context().playback.SetSubtitleVisible(false);
-      return;
-    }
-    if (!wanted.empty())
-    {
-      for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
-      {
-        if (m_subtitleTracks[i].guid == wanted)
-        {
-          index = static_cast<int>(i);
-          break;
-        }
-      }
-    }
-    if (index < 0)
-    {
-      for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
-      {
-        if (m_subtitleTracks[i].isDefault)
-        {
-          index = static_cast<int>(i);
-          break;
-        }
-      }
-    }
-    if (index < 0)
-    {
-      for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
-      {
-        if (!m_subtitleTracks[i].isExternal)
-        {
-          index = static_cast<int>(i);
-          break;
-        }
-      }
-    }
-    if (index < 0) return;
-    m_subtitleSelected = index;
-    m_record.subtitleGuid = m_subtitleTracks[static_cast<size_t>(index)].guid;
-    FnTv::Log("UI 播放：按回包选字幕 guid=%s → 轨 %d（内嵌号 %d）", wanted.c_str(), index,
-              m_subtitleTracks[static_cast<size_t>(index)].index);
-    // 由「关闭」恢复成某条轨时要显式打开显示：起播那次 `SetSubtitleVisible(false)`
-    // 已把 `m_SubtitleOn` 置 false，光切流不会让它重新为 true
-    // （Kodi 的 GUI 层也是 `SetSubtitle` 之后再单独 `SetSubtitleVisible(true)`）。
-    Host().Context().playback.SetSubtitleVisible(true);
-    ApplySubtitleTrack(index, /*toast*/ false);
-  }
-
-  // 把第 index 条字幕轨真正下发给播放层（UI 选中态由调用方维护）。
-  // 外挂轨走「下载 → LoadSubtitleFile」，内置轨走 `SelectSubtitle(uniqueId)`。
-  void ApplySubtitleTrack(int index, bool toast)
-  {
-    if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return;
     const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(index)];
-    if (track.isExternal)
+    const ui::SubtitleTarget target = SubtitleTargetForTrack(track);
+    bool pending = false;
+    if (isCurrentTarget(target, pending)) return;
+    // 【先判后落】本地能判出放不出的轨，在改选中态之前就拒绝：不落勾、不写进度上报。
+    // 否则坏轨会被 `play/record` 记住，下次起播又撞同一条。
+    if (JudgedUnplayable(track))
     {
-      // 外挂字幕要先把文件下到本地再交给播放层（官方 `C0670Zm.e()`：
-      // 目标 `filesDir/<trimId|guid>/<title>.<format>`，本地已存在则直接复用）。
-      // 我们用 `sub-<guid>.<format>` 平铺在 LocalState（IStorage 不支持子目录）。
-      LoadExternalSubtitle(index);
+      Host().ShowToast(L"所选字幕解码失败，请切换其他字幕");
+      FnTv::Log("UI 播放：字幕轨被本地闸门拒绝（transcode=%d ext=%d fmt=%s）",
+                m_transcodeSession ? 1 : 0,
+                track.isExternal ? 1 : 0, track.format.c_str());
       return;
     }
-    // 内置轨：客户端切轨，不重开流。要显式恢复可见：起播时若回包是
-    // `_no_display_`，`ApplyServerSubtitleSelection` 已把字幕关掉；用户此时选轨
-    // 必须同时打开显示（官方 `H()` 之后同样会走 `openOrCloseBuiltInSubtitle(true)`）。
-    if (track.index >= 0)
+    if (!track.isExternal && track.index < 0)
     {
-      Host().Context().playback.SetSubtitleVisible(true);
-      Host().Context().playback.SelectSubtitle(track.index);
-    }
-    else if (toast)
       Host().ShowToast(L"该字幕没有内嵌轨道号");
+      return;
+    }
+    m_subtitleUserPickedThisSession = true;
+    m_subtitleResetOp = 0;
+    const uint64_t op = SetSubtitleDesired(target);
+    if (m_transcodeSession && !track.isExternal && track.index >= 0)
+      m_subtitleResetOp = op; // 运行中转码会话改语言才需要通知服务端重出 .vtt
+    FnTv::Log("UI 播放：用户选择字幕 index=%d op=%llu（%s）", index,
+              static_cast<unsigned long long>(op), m_subtitle.DebugString().c_str());
+    PumpSubtitleActions();
   }
 
-  // 外挂字幕下载（官方 `C0670Zm.e()` → `c()`）：拉字节 → 落盘 → 交给播放层。
-  // 本地已有同名文件时直接复用，不重复下载（官方同行为）。
-  void LoadExternalSubtitle(int index)
+  int CurrentAudioStreamIndex() const
   {
-    if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return;
-    const SubtitleTrack track = m_subtitleTracks[static_cast<size_t>(index)];
-    if (track.guid.empty())
-    {
-      Host().ShowToast(L"这条外挂字幕没有 guid，无法下载");
-      return;
-    }
-    const std::string fileName = ExternalSubtitleFileName(track);
-    std::string existing;
-    if (Host().Context().services.Storage().ReadFile(fileName, existing) && !existing.empty())
-    {
-      ApplyExternalSubtitle(index, fileName);
-      return;
-    }
-
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
-    Host().ShowToast(L"正在下载外挂字幕…");
-    Host().Context().vod.FetchSubtitleFileAsync(
-        track.guid, [this, queue, token, epoch, guid, index,
-                     fileName](ApiResult result, std::vector<uint8_t> bytes) {
-          queue->Post(0, [this, token, epoch, guid, index, fileName, result,
-                          bytes = std::move(bytes)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
-            if (!result.transportOk || result.code != 0 || bytes.empty())
-            {
-              Host().ShowToast(L"字幕下载失败，请重试");
-              FnTv::Log("UI 播放：外挂字幕下载失败（code=%d，%zu 字节）", result.code,
-                        bytes.size());
-              return;
-            }
-            if (!Host().Context().services.Storage().WriteFileBinary(fileName, bytes))
-            {
-              Host().ShowToast(L"字幕写入失败");
-              return;
-            }
-            ApplyExternalSubtitle(index, fileName);
-          });
-        });
+    if (m_audioSelected < 0 || m_audioSelected >= static_cast<int>(m_audioTracks.size()))
+      return -1;
+    return m_audioTracks[static_cast<size_t>(m_audioSelected)].index;
   }
 
-  // 本地文件名：`sub-<guid>.<format>`。guid 是服务端 id（字母数字/短横线），
-  // 直接拼进文件名是安全的；format 缺失时按 srt 兜底（播放层按内容嗅探，不只看扩展名）。
-  static std::string ExternalSubtitleFileName(SubtitleTrack const& track)
+  // 把服务端 guid 解析成播放层要的内嵌轨道号（demux uniqueId）；解析不到返回 -1。
+  // 起播时字幕/音轨列表可能还没到（预拉与 play/info 是两条异步线），此时返回 -1，
+  // 起播由托管方式打开，字幕期望在列表与回包到齐后由 Coordinator 解析一次。
+  int ResolveEmbeddedIndexByGuid(std::string const& guid, bool audio = false) const
   {
-    std::string ext = track.format.empty() ? "srt" : track.format;
-    for (char& c : ext)
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return "sub-" + track.guid + "." + ext;
+    if (guid.empty() || guid == kCloseSubtitleGuid) return -1;
+    if (audio)
+    {
+      for (auto const& t : m_audioTracks)
+        if (t.guid == guid && t.index >= 0) return t.index;
+      return -1;
+    }
+    for (auto const& t : m_subtitleTracks)
+      if (t.guid == guid && t.index >= 0) return t.index;
+    return -1;
   }
 
-  void ApplyExternalSubtitle(int index, std::string const& fileName)
+  // 默认规则只用于“没有记住的字幕”或字幕元数据不可用；返回列表里可实际打开的一条。
+  // 外挂不在这里直接选：没有明确偏好时不该顺手触发下载。
+  int DefaultSubtitleIndex() const
   {
-    if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return;
-    // 播放层要绝对路径（`IPlaybackBridge::LoadSubtitleFile` 不认 URI）。
-    const std::string folder = Host().Context().services.Storage().LocalFolderPath();
-    if (folder.empty())
+    for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
     {
-      Host().ShowToast(L"无法定位本地目录，字幕未能加载");
-      FnTv::Log("UI 播放：LocalFolderPath 为空，放弃加载 %s", fileName.c_str());
-      return;
+      const auto& t = m_subtitleTracks[i];
+      if (t.isDefault && !t.isExternal && t.index >= 0 && !JudgedUnplayable(t))
+        return static_cast<int>(i);
     }
-    const std::string fullPath = folder + "\\" + fileName;
-    if (!Host().Context().playback.LoadSubtitleFile(fullPath))
+    for (size_t i = 0; i < m_subtitleTracks.size(); ++i)
     {
-      Host().ShowToast(L"字幕加载失败");
-      FnTv::Log("UI 播放：LoadSubtitleFile 拒绝 %s", fullPath.c_str());
-      return;
+      const auto& t = m_subtitleTracks[i];
+      if (!t.isExternal && t.index >= 0 && !JudgedUnplayable(t))
+        return static_cast<int>(i);
     }
-    // 与内置轨同理：加载外挂字幕就是为了显示，先前的「关闭」状态要解除。
-    Host().Context().playback.SetSubtitleVisible(true);
-    m_subtitleSelected = index;
-    m_record.subtitleGuid = m_subtitleTracks[static_cast<size_t>(index)].guid;
-    Host().ShowToast(L"外挂字幕已加载");
-    FnTv::Log("UI 播放：外挂字幕已加载 %s", fullPath.c_str());
+    return -1;
   }
 
+  // 播放地址已拿到后唯一的开播入口。视频起播不再等待字幕列表：先以托管方式打开，
+  // 轨元数据到达后由 Coordinator 解析期望并等媒体就绪再应用。
+  void TryOpenPlannedPlayback(ScreenContext&, int startAudioIndex)
+  {
+    if (m_openIssued) return;
+    if (!OpenManagedPlayback(m_startMs, startAudioIndex))
+    {
+      m_error = "播放器未能开始打开视频";
+      m_state = PlaybackState::Error;
+      return;
+    }
+    FnTv::Log("UI 播放：播放器已按托管方式打开（%s）", m_subtitle.DebugString().c_str());
+  }
   // 在线搜索字幕（官方 `SearchSubtitleDialog` + `dialog_search_subtitle.xml`）：
   // 居中 1260×940、圆角 48；顶部标题（当前文件名）+ 语言下拉（300×60）+ 分隔线 +
   // 结果列表（行 92 高：文件名 28sp + 「下载量：N」24sp + 右侧下载/已下载图标）。
@@ -2753,11 +3221,11 @@ public:
               return;
             }
             m_subtitleTracks.push_back(track);
-            m_subtitleSelected = static_cast<int>(m_subtitleTracks.size()) - 1;
-            m_record.subtitleGuid = track.guid;
+            const int newIndex = static_cast<int>(m_subtitleTracks.size()) - 1;
             CloseNasBrowse();
             Host().ShowToast(L"字幕已添加");
             FnTv::Log("UI 播放：NAS 字幕已添加 %s", track.guid.c_str());
+            SelectSubtitle(newIndex);
           });
         });
   }
@@ -2907,17 +3375,21 @@ public:
             if (index >= 0 && index < static_cast<int>(m_subtitleTracks.size()) &&
                 m_subtitleTracks[static_cast<size_t>(index)].guid == track.guid)
             {
+              const ui::SubtitleTarget removed = SubtitleTargetForTrack(track);
+              const ui::SubtitleSnapshot snap = m_subtitle.Snapshot();
+              const bool current =
+                  SameSubtitleTarget(snap.applied, removed) ||
+                  (snap.pending && SameSubtitleTarget(snap.pendingTarget, removed));
               m_subtitleTracks.erase(m_subtitleTracks.begin() + index);
-              // 当前选中的轨被删：回到「关闭」，并清进度上报的 guid。
-              if (m_subtitleSelected == index)
+              // 当前轨被删：通过 Coordinator 明确关闭；记录要等关闭回执后才更新。
+              if (current)
               {
-                m_subtitleSelected = -1;
-                m_record.subtitleGuid = kCloseSubtitleGuid;
-                Host().Context().playback.SetSubtitleVisible(false);
-              }
-              else if (m_subtitleSelected > index)
-              {
-                --m_subtitleSelected;
+                m_subtitleUserPickedThisSession = true;
+                m_subtitleResetOp = 0;
+                const uint64_t op = SetSubtitleDesired(ui::SubtitleTarget::Closed());
+                FnTv::Log("UI 播放：删除当前字幕 %s → 关闭 op=%llu", track.guid.c_str(),
+                          static_cast<unsigned long long>(op));
+                PumpSubtitleActions();
               }
             }
             Host().ShowToast(L"字幕已删除");
@@ -3062,11 +3534,11 @@ public:
             }
             // 服务端返回的字幕轨直接并入列表（官方 `C1310h4` case 20 同做法）。
             m_subtitleTracks.push_back(track);
-            m_subtitleSelected = static_cast<int>(m_subtitleTracks.size()) - 1;
-            m_record.subtitleGuid = track.guid;
+            const int newIndex = static_cast<int>(m_subtitleTracks.size()) - 1;
             CloseSubtitleSearch();
             Host().ShowToast(L"字幕已下载");
             FnTv::Log("UI 播放：字幕已下载 %s", track.guid.c_str());
+            SelectSubtitle(newIndex);
           });
         });
   }
@@ -4242,7 +4714,7 @@ public:
                       arrow);
           continue;
         }
-        const bool selected = (index == m_subtitleSelected);
+        const bool selected = (index == SubtitleDisplayIndex());
         if (selected)
         {
           IconStyle check;
@@ -5140,7 +5612,9 @@ public:
            " pauseonstart=" + (m_pauseOnStartPending ? "1" : "0") +
            " siblings=" + std::to_string(m_siblings.size()) +
            " subtracks=" + std::to_string(m_subtitleTracks.size()) +
-           " subsel=" + std::to_string(m_subtitleSelected) +
+           " subsel=" + std::to_string(SubtitleDisplayIndex()) +
+           " subvis=" + (SubtitleDisplayVisible() ? "1" : "0") +
+           " subtitle={" + m_subtitle.DebugString() + "}" +
            " audiotracks=" + std::to_string(m_audioTracks.size()) +
            " audiosel=" + std::to_string(m_audioSelected) +
            " audiobusy=" + (m_audioBusy ? "1" : "0") +
@@ -5172,7 +5646,30 @@ public:
   // ---- IPlaybackObserver（工作线程） ----
   void OnStateChanged(PlaybackState state) override
   {
-    PostObserver([this, state]() { m_state = state; });
+    PostObserver([this, state]() {
+      m_state = state;
+      // Playing 只代表 OpenFile 返回；字幕要等带会话代号的 OnPlaybackReady。
+    });
+  }
+  void OnPlaybackReady(uint64_t sessionId) override
+  {
+    PostObserver([this, sessionId]() {
+      if (!m_subtitle.MarkMediaReady(sessionId))
+      {
+        FnTv::Log("UI 播放：丢弃旧播放会话的就绪回执 sid=%llu（当前 %llu）",
+                  static_cast<unsigned long long>(sessionId),
+                  static_cast<unsigned long long>(m_subtitle.SessionId()));
+        return;
+      }
+      FnTv::Log("UI 播放：播放会话已可安全开字幕 sid=%llu（%s）",
+                static_cast<unsigned long long>(sessionId), m_subtitle.DebugString().c_str());
+      PumpSubtitleActions();
+    });
+  }
+  // 兼容未实现 OnPlaybackReady 的旧实现：把它当作当前会话的 AVStarted。
+  void OnAVStarted() override
+  {
+    OnPlaybackReady(m_subtitle.SessionId());
   }
   void OnPosition(int64_t positionMs, int64_t durationMs) override
   {
@@ -5187,12 +5684,92 @@ public:
   {
     PostObserver([this, code, message]() {
       m_error = "播放错误（" + std::to_string(code) + "）";
+      m_subtitle.EndPlayback();
       if (!message.empty()) FnTv::Log("UI 播放：桥错误 %s", message.c_str());
+    });
+  }
+  // 字幕回执先验播放会话，再验当前意图。旧会话的结果绝不能由新屏消费；同一会话里
+  // 被新意图取代的“成功”仍要同步实际来源，但“失败”不影响已经变化的实际状态。
+  void OnSubtitleErrorWithToken(uint64_t sessionId, uint64_t opId, int index,
+                                std::string const& message) override
+  {
+    PostObserver([this, sessionId, opId, index, message]() {
+      if (!m_subtitle.IsActiveSession(sessionId))
+      {
+        FnTv::Log("UI 播放：丢弃旧会话字幕失败回执 sid=%llu op=%llu（当前 sid=%llu）",
+                  static_cast<unsigned long long>(sessionId),
+                  static_cast<unsigned long long>(opId),
+                  static_cast<unsigned long long>(m_subtitle.SessionId()));
+        return;
+      }
+      FnTv::Log("UI 播放：收到字幕失败回执 op=%llu index=%d：%s",
+                static_cast<unsigned long long>(opId), index, message.c_str());
+      if (!m_subtitle.IsCurrent(opId))
+      {
+        FnTv::Log("UI 播放：丢弃过期字幕失败回执 op=%llu（当前 %llu）",
+                  static_cast<unsigned long long>(opId),
+                  static_cast<unsigned long long>(m_subtitle.CurrentOp()));
+        return;
+      }
+      if (message == "播放会话已结束")
+      {
+        // 会话已自然到结尾：只结束当前 pending，不再尝试回退/启动新命令。
+        if (m_subtitle.AckFailed(opId, message)) SyncSubtitleRecordFromCoordinator();
+        return;
+      }
+      HandleSubtitleFailure(opId, message, L"所选字幕解码失败，请切换其他字幕");
+    });
+  }
+  void OnSubtitleApplied(uint64_t sessionId, uint64_t opId, int index) override
+  {
+    PostObserver([this, sessionId, opId, index]() {
+      if (!m_subtitle.IsActiveSession(sessionId))
+      {
+        FnTv::Log("UI 播放：丢弃旧会话字幕成功回执 sid=%llu op=%llu（当前 sid=%llu）",
+                  static_cast<unsigned long long>(sessionId),
+                  static_cast<unsigned long long>(opId),
+                  static_cast<unsigned long long>(m_subtitle.SessionId()));
+        return;
+      }
+      const ui::SubtitleSnapshot before = m_subtitle.Snapshot();
+      const ui::SubtitleTarget actual = ResolveActualSubtitleTarget(opId, index, before.pendingTarget);
+      if (!m_subtitle.IsCurrent(opId))
+      {
+        if (m_subtitle.ObserveApplied(opId, actual))
+        {
+          SyncSubtitleRecordFromCoordinator();
+          FnTv::Log("UI 播放：旧意图已实际生效 op=%llu index=%d，仅同步 applied（%s）",
+                    static_cast<unsigned long long>(opId), index,
+                    m_subtitle.DebugString().c_str());
+        }
+        return;
+      }
+      if (!m_subtitle.AckApplied(opId, actual)) return;
+      if (m_subtitleResetOp == opId) m_subtitleResetOp = 0;
+      SyncSubtitleRecordFromCoordinator();
+      FnTv::Log("UI 播放：字幕已实际生效 op=%llu index=%d（%s）",
+                static_cast<unsigned long long>(opId), index, m_subtitle.DebugString().c_str());
+    });
+  }
+  void OnSubtitleEffectiveChanged(uint64_t sessionId, int index) override
+  {
+    PostObserver([this, sessionId, index]() {
+      if (!m_subtitle.IsActiveSession(sessionId)) return;
+      const ui::SubtitleSnapshot before = m_subtitle.Snapshot();
+      const ui::SubtitleTarget actual =
+          ResolveActualSubtitleTarget(0, index, before.pendingTarget);
+      m_subtitle.NoteEffective(actual);
+      SyncSubtitleRecordFromCoordinator();
+      FnTv::Log("UI 播放：播放层实际来源改变 sid=%llu index=%d（%s）",
+                static_cast<unsigned long long>(sessionId), index,
+                m_subtitle.DebugString().c_str());
     });
   }
   void OnEnded() override
   {
     PostObserver([this]() {
+      // 自然结束不会再给未完成字幕意图发结果；关闭会话，避免 Applying 永远挂着。
+      m_subtitle.EndPlayback();
       m_state = PlaybackState::Stopped;
       m_hudVisible = false;
       m_idleSeconds = 0.0;
@@ -5368,6 +5945,7 @@ private:
   void SendRecord(ScreenContext& ctx, int tsSeconds)
   {
     if (tsSeconds <= 0) return;
+    if (!m_guid.empty()) ctx.watched.SetProgress(m_guid, tsSeconds);
     PlayRecordReport report = m_record;
     report.ts = tsSeconds;
     ctx.vod.ReportPlayRecordAsync(report, [tsSeconds](ApiResult result) {
@@ -5518,7 +6096,7 @@ private:
     // 先把旧流关掉再开：桥的 OpenAsync 不保证会替你关（官方 rePlay 也是先 stop 再 play）。
     Host().Context().playback.CloseAsync();
     if (!m_url.empty())
-      Host().Context().playback.OpenAsync(m_url, m_headers, 0);
+      OpenManagedPlayback(0, CurrentAudioStreamIndex());
     FnTv::Log("UI 播放：重新播放 %s", m_guid.c_str());
   }
 
@@ -5532,7 +6110,7 @@ private:
     PrepareReopen(0);
     Host().Context().playback.CloseAsync();
     if (!m_url.empty())
-      Host().Context().playback.OpenAsync(m_url, m_headers, 0);
+      OpenManagedPlayback(0, CurrentAudioStreamIndex());
     FnTv::Log("UI 播放：从头开始");
   }
 
@@ -5650,9 +6228,12 @@ private:
   // 只放真实轨（guid 非空），关闭项用 `kCloseSubtitleGuid` 这个哨兵表示（官方
   // `VideoDataController.CLOSE_SUBTITLE_RECORD_GUID`，进度上报也认这个值）。
   std::vector<SubtitleTrack> m_subtitleTracks;
-  // 重拉字幕前的当前选中项（按 guid 定位用户已手选的轨，见 LoadSubtitles；评审 P1-2）。
-  std::vector<SubtitleTrack> m_prevSubtitleTracks;
   bool m_subtitlesLoaded = false;
+  // 当前列表实际对应的媒体文件；起播规划只接受与 m_streamsMediaGuid 相同的那份。
+  std::string m_subtitlesForMediaGuid;
+  unsigned m_subtitleLoadGen = 0;
+  bool m_subtitleLoadFailed = false;
+  bool m_openIssued = false;
   bool m_subtitleLoading = false;
   // 档位/字幕轨那次 `stream/list` 用的媒体文件过滤键（空 = 按首个视频流的 media_guid）。
   // `StartPlayback` 用它判断 play/info 选的文件是否与预拉一致，不一致才重拉。
@@ -5660,8 +6241,14 @@ private:
   // ISO639 码 → 中文名（服务端 `/tag/iso6392` + `/tag/iso6391`，官方同源）。
   // 空 = 还没拉到；此时 `LanguageName` 退回内置常见语种。
   std::map<std::string, std::string> m_langNames;
-  // 当前选中轨的下标（-1 = 关闭字幕）。
-  int m_subtitleSelected = -1;
+  // 字幕控制面：desired/applied/pending/错误与播放会话代号都在 Coordinator；
+  // 屏只保留列表目录、异步资源适配与界面展示，不再保存上一轨快照或回滚分支。
+  ui::SubtitleCoordinator m_subtitle;
+  uint64_t m_subtitleResetInFlight = 0; // 正在等待的 resetSubtitle op（串行化服务端重写清单）
+  uint64_t m_subtitleResetOp = 0;       // 当前用户改选的内嵌轨 op 需要先 resetSubtitle
+  std::map<uint64_t, ui::SubtitleTarget> m_subtitleOps;
+  bool m_subtitleFallbackTried = false;
+  bool m_subtitleUserPickedThisSession = false;
   // ---- 音频----
   // 与字幕共用同一次 `stream/list` 回包（`audioOptions`）；单选、没有「关闭」项
   // （官方 `fragment_audio` 也没有关闭行）。选中态按 guid/默认轨在回包到达后落定。
@@ -5683,12 +6270,10 @@ private:
   bool m_settingsDefaulted = false;
   // 用户是否手动切过设置页 tile（之后不再按 type 重算默认）。
   bool m_settingsUserPicked = false;
-  // 起播选轨的两个输入：回包的 `subtitle_guid` 与「回包已到」。轨列表与回包两条异步线
-  // 到齐才执行一次，见 `ApplyServerSubtitleSelection`。
+  // 起播输入：回包的 `subtitle_guid` 与「回包已到」。轨列表与回包两条异步线到齐后
+  // 由 `MaybeResolveInitialSubtitle` 只决定一次初始期望。
   std::string m_subtitleGuidFromServer;
   bool m_playInfoArrived = false;
-  // 用户手动选过字幕（含关闭）：之后到齐的回包不再覆盖他的选择。
-  bool m_subtitleUserPicked = false;
   // 「调整字幕」子页是否展开（官方 lt_select / lt_adjust 互斥）。
   bool m_subtitleAdjustPage = false;
   // 左列两个入口的屏幕矩形（Layout 时由 `AddDrawerItem` 返回，绘制与焦点共用同一份）。

@@ -856,7 +856,10 @@ void CSubtitleRenderer::DrawImage(const CachedImage& img, float frameWidth, floa
   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context->VSSetShader(s_vs.Get(), nullptr, 0);
   context->PSSetShader(s_ps.Get(), nullptr, 0);
-  context->PSSetConstantBuffers(0, 1, s_cb.GetAddressOf());
+  // frameSize 由顶点着色器用来把像素坐标换算成 NDC，必须绑到 VS 阶段。
+  // 只绑 PS 时 VS 读到的是全 0 → 除以 0 得 inf → 顶点全被裁掉，
+  // 表现为「几何算对了、Draw 也调了，但一个像素都不上屏」。
+  context->VSSetConstantBuffers(0, 1, s_cb.GetAddressOf());
   context->PSSetShaderResources(0, 1, img.srv.GetAddressOf());
   context->PSSetSamplers(0, 1, s_sampler.GetAddressOf());
   const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};

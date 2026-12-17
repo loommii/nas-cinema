@@ -12,7 +12,8 @@
 //   · RegComp 返回是否编译成功（std::regex 编译失败不抛，返回 false）；
 //   · RegFind 返回首个匹配的起点字节偏移（没匹配返回 -1），匹配结果留到 GetMatch；
 //   · GetMatch(n) 返回第 n 个捕获组（n=0 是整段匹配），失败返回空串。
-// 不实现的部分（四个解析器都没用到）：caseless/utf8 模式、多次匹配、反向引用。
+//   · GetFindLen / GetSubCount：WebVTT 处理器要用（取 cue 设置串、判断捕获组个数）。
+// 不实现的部分（四个外挂解析器 + WebVTT 都没用到）：caseless/utf8 模式、反向引用。
 #pragma once
 
 #include <regex>
@@ -48,6 +49,21 @@ public:
       return -1;
     m_match = m;
     return static_cast<int>(m.position(0));
+  }
+
+  // 首匹配的字节长度（WebVTT 用 `cueText.substr(GetFindLen(), ...)` 取 cue 设置串）。
+  int GetFindLen() const { return m_match.empty() ? 0 : static_cast<int>(m_match.length(0)); }
+
+  // 最高被命中的捕获组号（不含 0 号整段匹配，没命中返回 0）。
+  // 对齐 Kodi CRegExp::GetSubCount（PCRE 的 rc - 1 = 最高被置位的组号，不是模式声明的组数）：
+  // 可选组没参与匹配时不能把它算进去 —— WebVTT 的 `::cue(.red)` 取最后一个捕获组就是靠这个。
+  int GetSubCount() const
+  {
+    int highest = 0;
+    for (size_t i = 1; i < m_match.size(); ++i)
+      if (m_match[i].matched)
+        highest = static_cast<int>(i);
+    return highest;
   }
 
   std::string GetMatch(size_t group) const

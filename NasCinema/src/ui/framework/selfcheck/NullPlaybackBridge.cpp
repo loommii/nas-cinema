@@ -48,8 +48,10 @@ class NullBridge final : public IPlaybackBridge
 {
 public:
   void SetObserver(IPlaybackObserver*) override {}
+  uint64_t BeginPlaybackSession() override { return 0; }
   bool OpenAsync(std::string const&, std::vector<std::pair<std::string, std::string>> const&,
-                 int64_t) override
+                 int64_t, uint64_t, SubtitleStartMode = SubtitleStartMode::Default, int = -1,
+                 int = -1) override
   {
     WarnOnce(s_warnOpen, "OpenAsync");
     return false;
@@ -62,10 +64,9 @@ public:
   void SeekTo(int64_t) override { WarnOnce(s_warnSeek, "SeekTo"); }
   PlaybackInfo Info() const override { return PlaybackInfo{}; }
   void RenderVideo() override {}
-  void SelectSubtitle(int) override {}
-  void SetSubtitleVisible(bool) override {}
   void SetSubtitleStyle(int, int, int) override {}
-  bool LoadSubtitleFile(std::string const&) override { return false; }
+  void SupersedeSubtitle(uint64_t, uint64_t) override {}
+  void ApplySubtitle(SubtitleCommand const&) override {}
   void SelectAudio(int) override {}
   void SetAspectRatio(int) override {}
   IPlaybackCapability& Capability() override { return m_capability; }

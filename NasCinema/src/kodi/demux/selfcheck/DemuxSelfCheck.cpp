@@ -13,6 +13,7 @@
 #include "kodi/contracts/DemuxPacket.h"
 #include "kodi/contracts/Demuxer.h"
 #include "kodi/demux/DVDDemuxFFmpeg.h"
+#include "kodi/demux/HlsPlaylistStrip.h"
 #include "kodi/input/Authx.h"
 #include "kodi/input/FileInputStream.h"
 #include "kodi/input/HttpInputStream.h"
@@ -161,6 +162,111 @@ int RunRetryPolicySelfTest()
     Check(retries == wantCount, "fault: same range hits exactly syntheticFailureCount times",
           "retries=" + std::to_string(retries));
   }
+
+  return g_failures;
+}
+
+// HLS 主清单剥离（issue #48）：服务端的转码主清单样例 + 边界。
+// 判定必须只认 TYPE=SUBTITLES；AUDIO/CLOSED-CAPTIONS rendition 与引号里的逗号不能动。
+int RunHlsPlaylistStripSelfTest()
+{
+  // 服务端真实形态（Xbox 日志/preset.m3u8 抓到的）：
+  const std::string serverMaster =
+      "#EXTM3U\n"
+      "#EXT-X-VERSION:3\n"
+      "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"SUBS\",DEFAULT=YES,FORCED=YES,"
+      "AUTOSELECT=YES,URI=\"subtitle.m3u8\"\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=100000,SUBTITLES=\"subs\"\n"
+      "main.m3u8\n";
+  Check(IsHlsMasterPlaylist(serverMaster), "strip: server master recognised as HLS master");
+  const std::string stripped = StripSubtitleRenditions(serverMaster);
+  Check(stripped.find("#EXT-X-MEDIA:TYPE=SUBTITLES") == std::string::npos,
+        "strip: SUBTITLES rendition line removed");
+  Check(stripped.find("SUBTITLES=\"subs\"") == std::string::npos,
+        "strip: SUBTITLES attribute removed from STREAM-INF");
+  Check(stripped.find("#EXT-X-STREAM-INF:BANDWIDTH=100000\n") != std::string::npos,
+        "strip: STREAM-INF keeps other attributes");
+  Check(stripped.find("main.m3u8\n") != std::string::npos, "strip: variant URI line preserved");
+  Check(stripped.find("#EXT-X-VERSION:3\n") != std::string::npos, "strip: other lines preserved");
+  Check(StripSubtitleRenditions(stripped) == stripped, "strip: idempotent");
+
+  // PARSE：被剥掉的 rendition 能还原出来，URI 相对主清单绝对化
+  std::vector<HlsSubtitleRendition> renditions;
+  const bool parsed =
+      ParseSubtitleRenditions(serverMaster, "http://192.168.1.10:45346/v/media/abc/preset.m3u8",
+                              renditions);
+  Check(parsed && renditions.size() == 1, "parse: one subtitle rendition");
+  if (!renditions.empty())
+  {
+    Check(renditions[0].name == "SUBS", "parse: NAME");
+    Check(renditions[0].isDefault && renditions[0].isForced && renditions[0].autoSelect,
+          "parse: DEFAULT/FORCED/AUTOSELECT");
+    Check(renditions[0].uri == "http://192.168.1.10:45346/v/media/abc/subtitle.m3u8",
+          "parse: URI resolved against master", renditions[0].uri);
+  }
+
+  // AUDIO rendition 与 STREAM-INF 的属性顺序/引号内逗号：只删 SUBTITLES，其余原样
+  const std::string mixed =
+      "#EXTM3U\n"
+      "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=YES,"
+      "URI=\"audio.m3u8\"\n"
+      "#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"cc1\",INSTREAM-ID=\"CC1\"\n"
+      "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"zh\",LANGUAGE=\"zh\",URI=\"zh.m3u8\"\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"aud\","
+      "SUBTITLES=\"subs\",RESOLUTION=1280x720\n"
+      "main.m3u8\n";
+  const std::string mixedStripped = StripSubtitleRenditions(mixed);
+  Check(mixedStripped.find("TYPE=AUDIO") != std::string::npos, "strip: AUDIO rendition kept");
+  Check(mixedStripped.find("TYPE=CLOSED-CAPTIONS") != std::string::npos,
+        "strip: CLOSED-CAPTIONS rendition kept");
+  Check(mixedStripped.find("TYPE=SUBTITLES") == std::string::npos,
+        "strip: SUBTITLES rendition dropped in mixed playlist");
+  Check(mixedStripped.find("CODECS=\"avc1.4d401f,mp4a.40.2\"") != std::string::npos,
+        "strip: quoted comma inside CODECS preserved");
+  Check(mixedStripped.find("AUDIO=\"aud\",RESOLUTION=1280x720\n") != std::string::npos,
+        "strip: remaining STREAM-INF attributes joined without dangling comma", mixedStripped);
+
+  // 没有 SUBTITLES 的清单原样返回；媒体清单不被当成主清单
+  Check(StripSubtitleRenditions(mixedStripped) == mixedStripped,
+        "strip: playlist without SUBTITLES unchanged");
+  const std::string mediaList = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n00000.vtt\n";
+  Check(!IsHlsMasterPlaylist(mediaList), "strip: media playlist is not a master playlist");
+  Check(IsHlsMasterPlaylist(serverMaster), "strip: master playlist recognised");
+  Check(!IsHlsMasterPlaylist("#EXTM3U\nUNRELATED\n"), "strip: plain m3u8 is not a master playlist");
+  Check(!IsHlsMasterPlaylist("not a playlist"), "strip: non-playlist text rejected");
+  Check(!IsHlsMasterPlaylist("#EXTM3U\n#EXTINF:2.0,\n00000.ts\n"),
+        "strip: single-variant media playlist rejected");
+
+  // 纯音频主清单只有 AUDIO：不含 SUBTITLES，不应改写
+  const std::string audioOnly =
+      "#EXTM3U\n"
+      "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"eng\",DEFAULT=YES,URI=\"a.m3u8\"\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"aud\"\nmain.m3u8\n";
+  Check(StripSubtitleRenditions(audioOnly) == audioOnly, "strip: audio-only master unchanged");
+
+  // URI 解析：绝对 URL / 根路径 / 相对路径
+  Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8", "sub.m3u8") == "http://h:1/v/m/x/sub.m3u8",
+        "uri: relative");
+  Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8", "/abs/sub.m3u8") ==
+            "http://h:1/abs/sub.m3u8",
+        "uri: root-relative");
+  Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8", "http://other/sub.m3u8") ==
+            "http://other/sub.m3u8",
+        "uri: absolute untouched");
+  Check(ResolveHlsUri("D:\\media\\x\\preset.m3u8", "sub.m3u8") == "D:\\media\\x\\sub.m3u8",
+        "uri: local backslash");
+  // 评审报告次要项：无路径 base / 网络路径引用 / 只有 query 的相对引用
+  Check(ResolveHlsUri("http://h:1", "sub.m3u8") == "http://h:1/sub.m3u8",
+        "uri: base without path");
+  Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8?sign=abc", "?sign=def") ==
+            "http://h:1/v/m/x/preset.m3u8?sign=def",
+        "uri: query-only reference");
+  Check(ResolveHlsUri("https://h:1/v/m/x/preset.m3u8", "//cdn.example:443/v/sub.m3u8") ==
+            "https://cdn.example:443/v/sub.m3u8",
+        "uri: network-path reference");
+  Check(ResolveHlsUri("http://h:1/v/m/x/preset.m3u8", "sub.m3u8?x=1") ==
+            "http://h:1/v/m/x/sub.m3u8?x=1",
+        "uri: relative with query");
 
   return g_failures;
 }
@@ -527,6 +633,12 @@ int RunAuthx()
 int RunRetryPolicy()
 {
   return RunRetryPolicySelfTest() == 0 ? 0 : 1;
+}
+
+// HLS 主清单字幕 rendition 剥离/解析的纯函数向量（issue #48）
+int RunHlsPlaylistStrip()
+{
+  return RunHlsPlaylistStripSelfTest() == 0 ? 0 : 1;
 }
 
 int RunInput(const std::string& url, bool isHttp, int seekMs)

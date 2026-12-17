@@ -138,6 +138,19 @@ std::string SortedQueryPayload(const std::string& query)
   return payload;
 }
 
+std::string RedactUrl(const std::string& url)
+{
+  if (url.find("://") == std::string::npos)
+  {
+    const size_t q = url.find('?');
+    return q == std::string::npos ? url : url.substr(0, q);
+  }
+  const ParsedUrl parsed = ParseUrl(url);
+  if (!parsed.valid)
+    return "<bad-url>";
+  return parsed.scheme + "://" + parsed.HostHeader() + parsed.path;
+}
+
 std::string ParsedUrl::HostHeader() const
 {
   const bool defaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);

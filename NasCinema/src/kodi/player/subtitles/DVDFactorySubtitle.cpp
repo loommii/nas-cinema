@@ -14,6 +14,7 @@
 #include "kodi/player/subtitles/DVDSubtitleParserSami.h"
 #include "kodi/player/subtitles/DVDSubtitleParserSSA.h"
 #include "kodi/player/subtitles/DVDSubtitleParserSubrip.h"
+#include "kodi/player/subtitles/DVDSubtitleParserWebVTT.h"
 #include "kodi/player/subtitles/DVDSubtitleParserVplayer.h"
 #include "kodi/player/subtitles/DVDSubtitleStream.h"
 #include "kodi/platform/KodiLog.h"
@@ -66,8 +67,7 @@ CDVDSubtitleParser* CDVDFactorySubtitle::CreateParser(std::string& strFile)
       }
       if (!strncmp(line.c_str(), "WEBVTT", 6))
       {
-        CLog::Log(LOGERROR, "{} - WebVTT 外挂字幕暂不支持（后续版本）：{}", __FUNCTION__, strFile);
-        return nullptr;
+        return new CDVDSubtitleParserWebVTT(std::move(pStream), strFile);
       }
     }
     else

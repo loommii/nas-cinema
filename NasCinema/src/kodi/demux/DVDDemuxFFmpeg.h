@@ -25,6 +25,7 @@
 #include "kodi/contracts/DemuxPacket.h"
 #include "kodi/contracts/Demuxer.h"
 
+#include "kodi/demux/HlsPlaylistStrip.h"
 #include "kodi/platform/CriticalSection.h"
 #include "kodi/platform/TimeUtils.h"
 
@@ -120,6 +121,22 @@ public:
   AVFormatContext* m_pFormatContext{nullptr};
   std::shared_ptr<IInputStream> m_pInput;
 
+  // 主清单剥离后的内存副本（只有 HLS 主清单带 SUBTITLES rendition 时才非空）。
+  // 副输入不换 m_pInput：嵌套子请求仍要经原输入的 CreateNested 走每请求 Authx。
+  std::shared_ptr<IInputStream> m_playlistInput;
+
+  // 被剥掉的字幕 rendition（绝对 URL），字幕旁路按它去拉 subtitle.m3u8。
+  const std::vector<HlsSubtitleRendition>& GetHlsSubtitleRenditions() const
+  {
+    return m_hlsSubtitleRenditions;
+  }
+  // 合成旁路字幕流的 uniqueId 基准（避开真实 AVStream 的 index；服务端字幕轨号也远小于此）。
+  static constexpr int kHlsSubtitleStreamBase = 9000;
+  // 合成字幕流对应哪个 subtitle.m3u8；找不到返回空串（覆盖 IDemuxer 的默认实现）。
+  std::string GetHlsSubtitlePlaylistUrl(int uniqueId) const override;
+  // 容器起始 PTS（微秒，与 ConvertTimestamp 减掉的 start_time 同值）。
+  double GetStartTimeUs() const override;
+
 protected:
   friend class CDemuxStreamAudioFFmpeg;
   friend class CDemuxStreamVideoFFmpeg;
@@ -133,6 +150,7 @@ protected:
   TRANSPORT_STREAM_STATE TransportStreamVideoState();
   bool IsTransportStreamReady();
   void ResetVideoStreams();
+  void TryStripHlsSubtitleRenditions();
   double ConvertTimestamp(int64_t pts, int den, int num);
   bool IsProgramChange();
 
@@ -219,4 +237,5 @@ protected:
   bool m_seekToKeyFrame{false};
   double m_startTime{0};
   int64_t m_demuxerId{-1};
+  std::vector<HlsSubtitleRendition> m_hlsSubtitleRenditions;
 };

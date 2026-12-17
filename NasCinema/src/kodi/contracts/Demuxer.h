@@ -102,6 +102,16 @@ public:
   virtual void SetSpeed(int iSpeed) = 0;
   virtual void FillBuffer(bool mode) = 0; // 缓冲水位提示（VideoPlayer.cpp:1426-1442）
   virtual std::string GetFileName() = 0;
+
+  // HLS 字幕旁路（issue #48，additive、带默认实现）：
+  // 主清单的字幕 rendition 被剥离后，demuxer 会合成一条 STREAM_SUBTITLE 占位流（无 demux 包）；
+  // 传入该流的 uniqueId，返回对应 subtitle.m3u8 的绝对地址，播放层据此开旁路取片。
+  // 不是合成流 / 没有剥离过字幕 rendition 时返回空串。
+  virtual std::string GetHlsSubtitlePlaylistUrl(int /*uniqueId*/) const { return std::string(); }
+  // HLS 字幕旁路时间轴（additive、带默认实现）：容器起始 PTS（微秒），与解封装
+  // ConvertTimestamp 从每个包减掉的 start_time 同值；X-TIMESTAMP-MAP 的 MPEGTS 要减掉它
+  // 才能落到播放时钟（从片内 0 开始）。没有/不支持返回 0。
+  virtual double GetStartTimeUs() const { return 0.0; }
 };
 
 // DemuxPacket 的分配/释放（对应 CDVDDemuxUtils，cores/VideoPlayer/DVDDemuxUtils.cpp）

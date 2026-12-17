@@ -59,6 +59,7 @@ cl %FLAGS% /Fo%OUT%\ /Fd%OUT%\screens-selfcheck.pdb ^
   NasCinema\src\ui\host\UiHostImpl.cpp ^
   NasCinema\src\ui\backend\d2d\D2DDrawContext.cpp ^
   NasCinema\src\ui\backend\d2d\ComposePass.cpp ^
+  NasCinema\src\ui\services\SubtitleCoordinator.cpp ^
   NasCinema\src\ui\services\Json.cpp ^
   NasCinema\src\ui\services\Qr.cpp ^
   NasCinema\src\ui\services\TextUtil.cpp
@@ -78,6 +79,7 @@ link /nologo /OUT:%OUT%\screens-selfcheck.exe ^
   %OUT%\Widgets.obj %OUT%\MessageQueue.obj %OUT%\Animator.obj %OUT%\ScreenRegistry.obj ^
   %OUT%\Navigation.obj %OUT%\InputSource.obj ^
   %OUT%\UiHostImpl.obj %OUT%\D2DDrawContext.obj %OUT%\ComposePass.obj ^
+  %OUT%\SubtitleCoordinator.obj ^
   %OUT%\Json.obj %OUT%\Qr.obj %OUT%\TextUtil.obj ^
   d3d11.lib d2d1.lib dwrite.lib dxgi.lib d3dcompiler.lib windowscodecs.lib ole32.lib uuid.lib
 if errorlevel 1 (

@@ -39,6 +39,7 @@
 #include "kodi/input/HttpInputStream.h"
 #include "kodi/player/PlayerFactory.h"
 #include "kodi/player/VideoPlayer.h"
+#include "kodi/player/VideoPlayerSubtitle.h"
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/ServiceBroker.h"
 #include "kodi/render/AspectRatioStretch.h"
@@ -230,9 +231,14 @@ namespace FnTv::KodiBridge
 
             void SetObserver(IPlaybackObserver* observer) override;
 
+            uint64_t BeginPlaybackSession() override;
             bool OpenAsync(std::string const& url,
                            std::vector<std::pair<std::string, std::string>> const& headers,
-                           int64_t startMs) override;
+                           int64_t startMs,
+                           uint64_t playbackSession,
+                           ui::SubtitleStartMode subtitleMode,
+                           int subtitleStream = -1,
+                           int audioStream = -1) override;
             void CloseAsync() override;
 
             void Pause() override;
@@ -246,11 +252,10 @@ namespace FnTv::KodiBridge
             bool MediaInfo(PlaybackMediaInfo& out) const override;
             void RenderVideo() override;
 
-            // ---- 字幕（t115：显隐/切轨/样式/外挂文件，全部投 worker）----
-            void SelectSubtitle(int index) override;
-            void SetSubtitleVisible(bool visible) override;
+            // ---- 字幕（样式缓存 + 统一控制面命令）----
             void SetSubtitleStyle(int fontScale, int marginV, int offsetMs) override;
-            bool LoadSubtitleFile(std::string const& path) override;
+            void SupersedeSubtitle(uint64_t sessionId, uint64_t opId) override;
+            void ApplySubtitle(ui::SubtitleCommand const& command) override;
 
             // ---- 音轨：切内嵌轨（PLAYER_SET_AUDIOSTREAM），同样投 worker ----
             void SelectAudio(int index) override;
@@ -265,17 +270,25 @@ namespace FnTv::KodiBridge
             // ---- worker 线程 ----
             void WorkerLoop();
             void Post(std::function<void()> task);
+            // 同 Post，但返回是否真的入队（停止中的桥会丢任务）。需要知道结果的入口用它。
+            bool PostTracked(std::function<void()> task);
             void StopWorker();
 
             // ---- 在 worker 线程上执行的实际动作 ----
-            void DoOpen(std::string url, int64_t startMs);
+            void DoOpen(uint64_t sessionId, std::string url, int64_t startMs,
+                        ui::SubtitleStartMode subtitleMode, int subtitleStream, int audioStream);
             void DoClose();
 
             // ---- 状态与回调 ----
             void SetState(PlaybackState s);
             void Notify(PlaybackState s);
             void NotifyEnded();
+            void NotifyAVStarted();
             void NotifyError(int code, std::string const& message);
+            void NotifySubtitleError(uint64_t sessionId, uint64_t opId, int index,
+                                     std::string const& message);
+            void NotifySubtitleApplied(uint64_t sessionId, uint64_t opId, int index);
+            void NotifySubtitleEffectiveChanged(uint64_t sessionId, int index);
             // 观察者回调的统一出口：持 m_observerMutex 调用。
             // 这样 SetObserver(nullptr) 返回后可以保证「没有正在执行的回调、以后也不会再回调」，
             // 屏析构与回调之间的窗口因此关闭（代码评审 P0-5）。
@@ -369,6 +382,12 @@ namespace FnTv::KodiBridge
             std::atomic<int> m_subtitleMarginV{30};
             std::atomic<int> m_subtitleOffsetMs{0};
             std::atomic<bool> m_subtitleStylePending{false};
+            // 播放会话号由桥分配：m_currentSession 在 UI 调 BeginPlaybackSession 时立即激活，
+            // 旧会话命令/回执马上失效；m_playerSession 在 DoOpen 时才切到新号，供 AVStarted
+            // 回执使用，避免旧播放线程的就绪事件误带新会话号。
+            std::atomic<uint64_t> m_nextSession{0};
+            std::atomic<uint64_t> m_currentSession{0};
+            std::atomic<uint64_t> m_playerSession{0};
         };
 
 
@@ -388,7 +407,21 @@ namespace FnTv::KodiBridge
                                                     SetState(s);
                                                     Notify(s);
                                                 },
-                                                [this] { NotifyEnded(); }));
+                                                [this] { NotifyEnded(); },
+                                                [this] { NotifyAVStarted(); },
+                                                [this](uint64_t sessionId, uint64_t opId,
+                                                       int index) {
+                                                    NotifySubtitleApplied(sessionId, opId, index);
+                                                },
+                                                [this](uint64_t sessionId, uint64_t opId, int index,
+                                                       std::string const& message) {
+                                                    NotifySubtitleError(sessionId, opId, index,
+                                                                        message);
+                                                },
+                                                [this](uint64_t sessionId, int index) {
+                                                    NotifySubtitleEffectiveChanged(sessionId,
+                                                                                   index);
+                                                }));
 
             m_worker = std::thread(&UiPlaybackBridge::WorkerLoop, this);
             Log("bridge: created（worker 线程已起）");
@@ -444,12 +477,18 @@ namespace FnTv::KodiBridge
 
         void UiPlaybackBridge::Post(std::function<void()> task)
         {
+            (void)PostTracked(std::move(task));
+        }
+
+        bool UiPlaybackBridge::PostTracked(std::function<void()> task)
+        {
             {
                 std::lock_guard<std::mutex> lock(m_queueMutex);
-                if (m_stopping) return;
+                if (m_stopping) return false;
                 m_queue.push_back(std::move(task));
             }
             m_queueCv.notify_one();
+            return true;
         }
 
         void UiPlaybackBridge::StopWorker()
@@ -494,9 +533,62 @@ namespace FnTv::KodiBridge
             CallObserver([](IPlaybackObserver& obs) { obs.OnEnded(); });
         }
 
+        void UiPlaybackBridge::NotifyAVStarted()
+        {
+            const uint64_t session = m_playerSession.load();
+            CallObserver([session](IPlaybackObserver& obs) { obs.OnPlaybackReady(session); });
+        }
+
         void UiPlaybackBridge::NotifyError(int code, std::string const& message)
         {
             CallObserver([code, &message](IPlaybackObserver& obs) { obs.OnError(code, message); });
+        }
+
+        void UiPlaybackBridge::NotifySubtitleError(uint64_t sessionId, uint64_t opId, int index,
+                                                    std::string const& message)
+        {
+            // 字幕失败不能走 NotifyError：那会把整屏打进错误页，而字幕打不开不影响画面。
+            if (sessionId == 0 || sessionId != m_currentSession.load())
+            {
+                Log("bridge: 丢弃旧会话字幕错误 sid=%llu op=%llu",
+                    static_cast<unsigned long long>(sessionId),
+                    static_cast<unsigned long long>(opId));
+                return;
+            }
+            Log("bridge: subtitle error sid=%llu idx=%d op=%llu: %s",
+                static_cast<unsigned long long>(sessionId), index,
+                static_cast<unsigned long long>(opId), message.c_str());
+            CallObserver([sessionId, opId, index, &message](IPlaybackObserver& obs) {
+                obs.OnSubtitleErrorWithToken(sessionId, opId, index, message);
+            });
+        }
+
+        void UiPlaybackBridge::NotifySubtitleApplied(uint64_t sessionId, uint64_t opId, int index)
+        {
+            if (sessionId == 0 || sessionId != m_currentSession.load())
+            {
+                Log("bridge: 丢弃旧会话字幕回执 sid=%llu op=%llu",
+                    static_cast<unsigned long long>(sessionId),
+                    static_cast<unsigned long long>(opId));
+                return;
+            }
+            Log("bridge: subtitle applied sid=%llu idx=%d op=%llu",
+                static_cast<unsigned long long>(sessionId), index,
+                static_cast<unsigned long long>(opId));
+            CallObserver([sessionId, opId, index](IPlaybackObserver& obs) {
+                obs.OnSubtitleApplied(sessionId, opId, index);
+            });
+        }
+
+        void UiPlaybackBridge::NotifySubtitleEffectiveChanged(uint64_t sessionId, int index)
+        {
+            if (sessionId == 0 || sessionId != m_currentSession.load())
+                return;
+            Log("bridge: subtitle effective sid=%llu idx=%d",
+                static_cast<unsigned long long>(sessionId), index);
+            CallObserver([sessionId, index](IPlaybackObserver& obs) {
+                obs.OnSubtitleEffectiveChanged(sessionId, index);
+            });
         }
 
         void UiPlaybackBridge::SetObserver(IPlaybackObserver* observer)
@@ -713,15 +805,37 @@ namespace FnTv::KodiBridge
         // ==================================================================
         // Open / Close
         // ==================================================================
+        uint64_t UiPlaybackBridge::BeginPlaybackSession()
+        {
+            uint64_t id = m_nextSession.fetch_add(1) + 1;
+            if (id == 0) id = m_nextSession.fetch_add(1) + 1;
+            // 一旦 UI 选择开新会话，旧会话立刻失去修改字幕的资格；不等待 worker 真正
+            // 跑到 DoOpen。播放器以后才创建时在 OpenAsync 里补登记。
+            m_currentSession.store(id);
+            if (m_player) m_player->BeginSubtitleSession(id);
+            Log("bridge: 新播放会话 sid=%llu", static_cast<unsigned long long>(id));
+            return id;
+        }
+
         bool UiPlaybackBridge::OpenAsync(std::string const& url,
                                          std::vector<std::pair<std::string, std::string>> const& headers,
-                                         int64_t startMs)
+                                         int64_t startMs,
+                                         uint64_t playbackSession,
+                                         ui::SubtitleStartMode subtitleMode,
+                                         int subtitleStream,
+                                         int audioStream)
         {
             const unsigned long long t0 = NowMs();
 
             if (url.empty())
             {
                 Log("bridge: OpenAsync 拒绝空 URL");
+                return false;
+            }
+            if (playbackSession == 0 || playbackSession != m_currentSession.load())
+            {
+                Log("bridge: OpenAsync 拒绝非当前播放会话 sid=%llu",
+                    static_cast<unsigned long long>(playbackSession));
                 return false;
             }
 
@@ -750,24 +864,33 @@ namespace FnTv::KodiBridge
                     return false;
                 }
             }
+            m_player->BeginSubtitleSession(playbackSession);
 
             SetState(PlaybackState::Opening);
 
             // 投到 worker：OpenFile 是阻塞的（解封装 + 探测 + 起播同步，可能几百 ms）。
-            Post([this, url, startMs] { DoOpen(url, startMs); });
+            Post([this, playbackSession, url, startMs, subtitleMode, subtitleStream, audioStream] {
+                DoOpen(playbackSession, url, startMs, subtitleMode, subtitleStream, audioStream);
+            });
 
             const unsigned long long elapsed = NowMs() - t0;
-            Log("bridge: open dispatch（UI 线程耗时 %llu ms，url 长度 %zu，头 %zu 条，start=%lld ms）",
-                elapsed, url.size(), headers.size(), static_cast<long long>(startMs));
+            Log("bridge: open dispatch（UI 线程耗时 %llu ms，url 长度 %zu，头 %zu 条，start=%lld ms，"
+                "sub=%d aud=%d）",
+                elapsed, url.size(), headers.size(), static_cast<long long>(startMs),
+                subtitleStream, audioStream);
 
             // UI 线程只做了「入队」，必须远小于 5 ms。
             return true;
         }
 
-        void UiPlaybackBridge::DoOpen(std::string url, int64_t startMs)
+        void UiPlaybackBridge::DoOpen(uint64_t sessionId, std::string url, int64_t startMs,
+                                      ui::SubtitleStartMode subtitleMode, int subtitleStream,
+                                      int audioStream)
         {
             const unsigned long long t0 = NowMs();
             Log("bridge: open begin（worker 线程）");
+            // 先固定本次播放器代号：旧播放线程的迟到 AVStarted 仍带旧代号，UI 会丢弃。
+            m_playerSession.store(sessionId);
 
             // 每次 Open 都是新会话：倍速回到 1.0x，系统暂停记账一并清掉（上一部片的
             // 后台暂停不能算到下一部头上）。
@@ -795,6 +918,13 @@ namespace FnTv::KodiBridge
                 CPlayerOptions options;
                 options.fullscreen = true;
                 options.starttime = static_cast<double>(startMs) / 1000.0;   // 秒
+                options.subtitleStart = subtitleMode == ui::SubtitleStartMode::Disabled
+                                            ? PlayerSubtitleStart::Disabled
+                                        : subtitleMode == ui::SubtitleStartMode::Embedded
+                                            ? PlayerSubtitleStart::Embedded
+                                            : PlayerSubtitleStart::Default;
+                options.subtitleStream = subtitleStream;
+                options.audioStream = audioStream;
                 ok = m_player && m_player->OpenFile(url, options);
             }
             catch (winrt::hresult_error const& e)
@@ -830,26 +960,11 @@ namespace FnTv::KodiBridge
                 m_canRender.store(true);
                 Log("bridge: open done in %llu ms（video=%d audio=%d）",
                     elapsed, m_player->HasVideo() ? 1 : 0, m_player->HasAudio() ? 1 : 0);
-                // 【切档保留进度】OpenFile 的 starttime 只对「能在文件里 seek」的源生效；
-                // fnOS 的转码流（HLS）PTS 从 0 起、不看 start_timestamp，直连流同理，
-                // 实测重开后 srcPts 从 0 开始（C# 结论一致）。
-                // 所以打开之后再显式 seek 一次到目标位置（OpenFile 内部那次可能失败）。
-                // 不能用 GetTime() 判断是否已到位：Prepare 里 clock.Discontinuity()
-                // 会先把时钟设成目标值，一秒后才被流真实 PTS 拉回 0 —— 看起来「已到位」。
-                if (startMs > 1000)
-                {
-                    try
-                    {
-                        Log("bridge: 打开后补一次 seek 到 %.2fs（流从头出片）", startMs / 1000.0);
-                        m_player->SeekTimeEx(startMs, /*accurate*/ true, /*backward*/ false,
-                                             /*syncDemuxer*/ true);
-                    }
-                    catch (std::exception const& e)
-                    {
-                        Log("bridge: 补 seek 抛异常：%s", e.what());
-                    }
-                    catch (...) { Log("bridge: 补 seek 抛未知异常"); }
-                }
+                // 起点位置由 OpenFile → CVideoPlayer::Prepare 的 starttime 分支完成
+                // （SeekTime + FlushBuffers + clock.Discontinuity），这是上游 Kodi 的
+                // 原生续播/切档路径。不要在这里再补一次 seek：那会把 Prepare 已经
+                // 准备好的队列再冲掉一遍，且距片尾很近时（如 88s / 90s）第二次 seek
+                // 的 1 秒等待循环会把剩余包读空，直接 EOF 进结束页。
                 // 状态回调走 CVideoPlayer → BridgeCallback → SetState/Notify；
                 // 这里再显式通知一次，保证「OpenFile 返回但 OnPlayBackStarted 还没来」的窗口里
                 // UI 也能看到 Playing。
@@ -866,6 +981,8 @@ namespace FnTv::KodiBridge
         void UiPlaybackBridge::CloseAsync()
         {
             Log("bridge: close dispatch（UI 线程不等待）");
+            const uint64_t oldSession = m_currentSession.exchange(0);
+            if (m_player) m_player->EndSubtitleSession(oldSession);
             SetState(PlaybackState::Stopped);
             Post([this] { DoClose(); });
         }
@@ -1030,38 +1147,115 @@ namespace FnTv::KodiBridge
         // ==================================================================
         // 字幕（t115）：四个入口都只入队，真正调用 CVideoPlayer 在 worker 线程执行
         // ==================================================================
-        // 四个入口都投 worker（与 Pause/SetSpeed 同模式），与 Open/Close 天然串行。
-        void UiPlaybackBridge::SelectSubtitle(int index)
+        void UiPlaybackBridge::SupersedeSubtitle(uint64_t sessionId, uint64_t opId)
         {
-            // 投 worker：CVideoPlayer 的流状态不是多线程安全的（见文件头并发说明）。
-            // index 是 demux 流的 uniqueId（内嵌轨道号），-1 = 关。
-            Post([this, index] {
-                try
-                {
-                    if (!m_player) return;
-                    if (index < 0)
-                        m_player->SetSubtitleVisible(false);
-                    else if (m_player->SelectSubtitleStream(index))
-                        Log("bridge: SelectSubtitle(%d) 已切", index);
-                    else
-                        Log("bridge: SelectSubtitle(%d) 找不到该字幕流", index);
-                }
-                catch (...) { Log("bridge: SelectSubtitle 抛异常"); }
-            });
+            if (!m_player || sessionId == 0 || opId == 0) return;
+            if (sessionId != m_currentSession.load()) return;
+            m_player->SupersedeSubtitleIntent(sessionId, opId);
+            Log("bridge: 字幕意图栅栏 sid=%llu op=%llu",
+                static_cast<unsigned long long>(sessionId),
+                static_cast<unsigned long long>(opId));
         }
 
-        void UiPlaybackBridge::SetSubtitleVisible(bool visible)
+        void UiPlaybackBridge::ApplySubtitle(ui::SubtitleCommand const& command)
         {
-            Post([this, visible] {
+            const char* kind = "close";
+            if (command.kind == ui::SubtitleCommandKind::Embedded) kind = "embedded";
+            else if (command.kind == ui::SubtitleCommandKind::External) kind = "external";
+            else if (command.kind == ui::SubtitleCommandKind::Auto) kind = "auto";
+            Log("bridge: 字幕命令 sid=%llu seq=%llu op=%llu kind=%s stream=%d 入队",
+                static_cast<unsigned long long>(command.sessionId),
+                static_cast<unsigned long long>(command.seq),
+                static_cast<unsigned long long>(command.opId), kind, command.streamId);
+            if (!m_player || command.sessionId == 0 || command.opId == 0)
+            {
+                NotifySubtitleError(command.sessionId, command.opId, command.streamId,
+                                    "播放器未就绪");
+                return;
+            }
+            // Apply 自己也要推进栅栏：调用方可以只依赖这一条消息作为新意图。
+            m_player->SupersedeSubtitleIntent(command.sessionId, command.opId);
+
+            const int errorIndex = command.kind == ui::SubtitleCommandKind::External
+                                       ? -2
+                                       : (command.kind == ui::SubtitleCommandKind::Close ? -1
+                                                                                        : command.streamId);
+            const bool queued = PostTracked([this, command, errorIndex] {
+                if (!m_player ||
+                    !m_player->IsSubtitleIntentCurrent(command.sessionId, command.opId))
+                {
+                    Log("bridge: 字幕命令 sid=%llu op=%llu 在准备前已过期",
+                        static_cast<unsigned long long>(command.sessionId),
+                        static_cast<unsigned long long>(command.opId));
+                    return;
+                }
                 try
                 {
-                    if (!m_player) return;
-                    m_player->SetSubtitleVisible(visible);
-                    // 显隐是排查「选了字幕却没画面」的第一个判据，记一行。
-                    Log(visible ? "bridge: SetSubtitleVisible(1)" : "bridge: SetSubtitleVisible(0)");
+                    PlayerSubtitleCommand pc;
+                    pc.sessionId = command.sessionId;
+                    pc.opId = command.opId;
+                    pc.streamId = command.streamId;
+                    pc.path = command.path;
+                    switch (command.kind)
+                    {
+                    case ui::SubtitleCommandKind::Close:
+                        pc.kind = PlayerSubtitleCommandKind::Close;
+                        break;
+                    case ui::SubtitleCommandKind::Embedded:
+                        pc.kind = PlayerSubtitleCommandKind::Embedded;
+                        break;
+                    case ui::SubtitleCommandKind::Auto:
+                        pc.kind = PlayerSubtitleCommandKind::Auto;
+                        break;
+                    case ui::SubtitleCommandKind::External:
+                    {
+                        pc.kind = PlayerSubtitleCommandKind::External;
+                        // 解析是重活：在桥 worker 上做成独立对象，不碰正在播放的来源；
+                        // 成功后把结果交给播放线程安装。失败时旧轨完全没动。
+                        pc.prepared = CVideoPlayerSubtitle::PrepareFile(command.path);
+                        if (!pc.prepared)
+                        {
+                            NotifySubtitleError(command.sessionId, command.opId, -2,
+                                                "外挂字幕解析失败（格式不支持或文件不可读）");
+                            return;
+                        }
+                        break;
+                    }
+                    }
+                    // 外挂解析是这里唯一的重活；完成后意图可能已经被关闭/新轨作废，
+                    // 即使解析成功也只能销毁结果，绝不能装进播放层。
+                    if (!m_player->IsSubtitleIntentCurrent(command.sessionId, command.opId))
+                    {
+                        Log("bridge: 字幕命令 sid=%llu op=%llu 在准备后已过期，丢弃",
+                            static_cast<unsigned long long>(command.sessionId),
+                            static_cast<unsigned long long>(command.opId));
+                        return;
+                    }
+                    if (!m_player->SubmitSubtitleCommand(std::move(pc)))
+                    {
+                        NotifySubtitleError(command.sessionId, command.opId, errorIndex,
+                                            "播放线程未受理字幕命令");
+                        return;
+                    }
+                    Log("bridge: 字幕命令 op=%llu 已交播放线程（sid=%llu seq=%llu）",
+                        static_cast<unsigned long long>(command.opId),
+                        static_cast<unsigned long long>(command.sessionId),
+                        static_cast<unsigned long long>(command.seq));
                 }
-                catch (...) { Log("bridge: SetSubtitleVisible 抛异常"); }
+                catch (std::exception const& e)
+                {
+                    NotifySubtitleError(command.sessionId, command.opId, errorIndex,
+                                        std::string("字幕命令抛异常：") + e.what());
+                }
+                catch (...)
+                {
+                    NotifySubtitleError(command.sessionId, command.opId, errorIndex,
+                                        "字幕命令抛未知异常");
+                }
             });
+            if (!queued)
+                NotifySubtitleError(command.sessionId, command.opId, errorIndex,
+                                    "播放桥已停止，字幕命令未受理");
         }
 
         void UiPlaybackBridge::SetSubtitleStyle(int fontScale, int marginV, int offsetMs)
@@ -1109,23 +1303,6 @@ namespace FnTv::KodiBridge
                     fontScale, marginV, kodiMarginV, offsetMs);
             }
             catch (...) { Log("bridge: 应用字幕样式抛异常"); }
-        }
-
-        bool UiPlaybackBridge::LoadSubtitleFile(std::string const& path)
-        {
-            // 异步受理：真正解析在 worker 线程（CVideoPlayer 的流状态不是多线程安全的）。
-            // 返回 true 只表示「已入队」，与 OpenAsync 的语义一致。
-            Post([this, path] {
-                try
-                {
-                    if (!m_player) return;
-                    if (!m_player->LoadSubtitleFile(path))
-                        Log("bridge: LoadSubtitleFile 失败（格式不支持或文件不可读）：%s",
-                            path.c_str());
-                }
-                catch (...) { Log("bridge: LoadSubtitleFile 抛异常"); }
-            });
-            return true;
         }
 
         void UiPlaybackBridge::SelectAudio(int index)

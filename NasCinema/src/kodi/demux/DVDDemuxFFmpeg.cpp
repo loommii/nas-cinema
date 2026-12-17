@@ -42,6 +42,7 @@
 
 #include "kodi/demux/DemuxUtils.h"
 
+#include "kodi/input/MemoryInputStream.h"
 #include "kodi/input/Url.h"
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/StringUtils.h"
@@ -49,6 +50,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -77,19 +79,7 @@ static const struct StereoModeConversionMap WmvToInternalStereoModeMap[] = {
 
 namespace
 {
-// 对应上游 `CURL::GetRedacted` 的用途：日志里只留 scheme+host+path。
-// 我们的 URL 不带 userinfo，但 query 里可能有访问码，必须去掉。
-// 本地路径（没有 scheme://）原样返回：它不含凭据，去掉反而看不出是哪个文件。
-std::string RedactUrl(const std::string& url)
-{
-  if (url.find("://") == std::string::npos)
-    return url;
-
-  const KodiInput::ParsedUrl parsed = KodiInput::ParseUrl(url);
-  if (!parsed.valid)
-    return "<bad-url>";
-  return parsed.scheme + "://" + parsed.HostHeader() + parsed.path;
-}
+using KodiInput::RedactUrl;
 
 const char* SafeFormatName(const AVFormatContext* context)
 {
@@ -118,6 +108,14 @@ std::string CDemuxStreamVideoFFmpeg::GetStreamName()
   return CDemuxStream::GetStreamName();
 }
 
+static int interrupt_cb(void* ctx)
+{
+  auto* demuxer = static_cast<CDVDDemuxFFmpeg*>(ctx);
+  if (demuxer && demuxer->Aborted())
+    return 1;
+  return 0;
+}
+
 // 对应 DVDDemuxFFmpeg.cpp:139-148
 CDemuxParserFFmpeg::~CDemuxParserFFmpeg()
 {
@@ -130,15 +128,76 @@ CDemuxParserFFmpeg::~CDemuxParserFFmpeg()
   }
 }
 
-// 对应 DVDDemuxFFmpeg.cpp:150-196：AVIOContext 的三个回调。
-// 每次 read/seek 都经过 input 层，input 层在每次 Range 请求上重新签一次 Authx
-// （决策 R1）。
-static int interrupt_cb(void* ctx)
+// URL 路径是否以 .m3u8/.m3u 结尾（忽略 query），大小写不敏感。
+static bool LooksLikeHlsPlaylistUrl(const std::string& name)
 {
-  auto* demuxer = static_cast<CDVDDemuxFFmpeg*>(ctx);
-  if (demuxer && demuxer->Aborted())
-    return 1;
-  return 0;
+  const size_t q = name.find('?');
+  const std::string path = q == std::string::npos ? name : name.substr(0, q);
+  const size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos)
+    return false;
+  std::string ext = path.substr(dot);
+  for (char& c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == ".m3u8" || ext == ".m3u";
+}
+
+// 主清单预读：只在 HLS 主清单且带 SUBTITLES rendition 时才有意义。最多读 2 MB（防呆），
+// 读完回到起点。返回 false = 不是主清单或没有可剥的 rendition（输入流位置已复位）。
+// 【只对 .m3u8 做】直连 media/range 是大文件（GB 级 mp4），预读 2 MB 会让服务端多收
+// 一批 Range 请求；它本来就不是清单，按 URL 后缀先挡掉（本地夹具 / 服务端都是 preset.m3u8）。
+// 【不要求输入可 seek】服务端对 .m3u8 返回 200（不是 206），HttpInputStream 会因此
+// 把 m_rangeSupported 置 false（Seek(SEEK_POSSIBLE) 返回 0）。但 Open() 之后流位置就是 0、
+// 还没被读过，照样能预读；读完后 Seek(0) 对 200 流会「重开 + 丢弃到 0」重发一次请求。
+static bool ReadHlsPlaylistForStrip(const std::shared_ptr<IInputStream>& input,
+                                    std::string& original)
+{
+  if (!input)
+    return false;
+  const std::string name = input->GetFileName();
+  if (!LooksLikeHlsPlaylistUrl(name))
+    return false;
+  constexpr size_t kMaxPlaylistBytes = 2 * 1024 * 1024;
+  std::string data;
+  uint8_t buf[16 * 1024];
+  while (data.size() < kMaxPlaylistBytes)
+  {
+    const int want = static_cast<int>(
+        std::min<size_t>(sizeof(buf), kMaxPlaylistBytes - data.size()));
+    const int got = input->Read(buf, want);
+    if (got <= 0)
+      break;
+    data.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(got));
+  }
+  input->Seek(0, SEEK_SET);
+  if (!IsHlsMasterPlaylist(data))
+    return false;
+  // 快速过滤：不含 SUBTITLES 字样就不必扫行
+  if (data.find("SUBTITLES") == std::string::npos)
+    return false;
+  original = std::move(data);
+  return true;
+}
+
+static int memory_read(void* h, uint8_t* buf, int size)
+{
+  if (interrupt_cb(h))
+    return AVERROR_EXIT;
+  auto demuxer = static_cast<CDVDDemuxFFmpeg*>(h);
+  const int len = demuxer->m_playlistInput->Read(buf, size);
+  if (len == 0)
+    return AVERROR_EOF;
+  return len;
+}
+
+static int64_t memory_seek(void* h, int64_t pos, int whence)
+{
+  if (interrupt_cb(h))
+    return AVERROR_EXIT;
+  auto demuxer = static_cast<CDVDDemuxFFmpeg*>(h);
+  if (whence == AVSEEK_SIZE)
+    return demuxer->m_playlistInput->GetLength();
+  return demuxer->m_playlistInput->Seek(pos, whence & ~AVSEEK_FORCE);
 }
 
 static int dvd_file_read(void* h, uint8_t* buf, int size)
@@ -432,6 +491,51 @@ bool CDVDDemuxFFmpeg::Aborted()
   return false;
 }
 
+// 主清单剥离（issue #48）。转码档 HLS 的字幕 rendition 由服务端按转码进度懒生成：
+// 空分片/慢 404 会把 FFmpeg hls demuxer 的同步主读取循环拖到 eof（方案 A 在补丁里
+// 加特判已回退）。这里在交给 ffmpeg 之前把 `#EXT-X-MEDIA:TYPE=SUBTITLES` 和 variant 的
+// `SUBTITLES="..."` 属性剥掉，hls 就不会建字幕 rendition、不会去读 .vtt；被剥掉的
+// rendition 留给独立字幕旁路（按播放位置取片、不阻塞主流）。
+// 只在「输入是 HLS 主清单且带 SUBTITLES」时生效；其余路径零变化。
+void CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions()
+{
+  m_hlsSubtitleRenditions.clear();
+  m_playlistInput.reset();
+  if (!m_pInput)
+    return;
+
+  std::string original;
+  if (!ReadHlsPlaylistForStrip(m_pInput, original))
+    return;
+
+  const std::string stripped = StripSubtitleRenditions(original);
+  if (stripped == original)
+    return;
+
+  std::vector<HlsSubtitleRendition> renditions;
+  ParseSubtitleRenditions(original, m_pInput->GetFileName(), renditions);
+  if (renditions.empty())
+  {
+    // 有 SUBTITLES 字样但没有可解析的 rendition（比如大小写/畸形清单）：不冒险改写，
+    // 保持原清单交给 ffmpeg（旧行为，至多像以前一样慢）。
+    CLog::Log(LOGWARNING,
+              "CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions - playlist has SUBTITLES text but "
+              "no parsable rendition, keeping original ({})",
+              RedactUrl(m_pInput->GetFileName()));
+    return;
+  }
+
+  m_hlsSubtitleRenditions = std::move(renditions);
+  m_playlistInput =
+      std::make_shared<KodiInput::CMemoryInputStream>(stripped, m_pInput->GetFileName());
+  m_playlistInput->Open();
+  CLog::LogF(LOGINFO,
+             "CDVDDemuxFFmpeg::Open - HLS: stripped {} subtitle rendition(s) from master playlist "
+             "({})",
+             static_cast<int>(m_hlsSubtitleRenditions.size()),
+             RedactUrl(m_pInput->GetFileName()));
+}
+
 // 对应 DVDDemuxFFmpeg.cpp:236-674
 bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fileinfo)
 {
@@ -475,18 +579,25 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
 
   std::string content;
   {
+    // HLS 主清单带字幕 rendition 时：剥离后走内存输入，主读取逻辑不变。
+    // v0 先只做剥离；被剥掉的字幕流由字幕旁路负责（阶段 2 起在 GetStreams 里补合成流）。
+    TryStripHlsSubtitleRenditions();
+    const std::shared_ptr<IInputStream>& sourceInput =
+        m_playlistInput ? m_playlistInput : m_pInput;
+
     bool seekable = true;
-    if (m_pInput->Seek(0, SEEK_POSSIBLE) == 0)
+    if (sourceInput->Seek(0, SEEK_POSSIBLE) == 0)
       seekable = false;
 
     int bufferSize = 4096;
-    const int blockSize = m_pInput->GetBlockSize();
+    const int blockSize = sourceInput->GetBlockSize();
     if (blockSize > 1 && seekable)
       bufferSize = blockSize;
 
     auto* buffer = static_cast<unsigned char*>(av_malloc(static_cast<size_t>(bufferSize)));
-    m_ioContext = avio_alloc_context(buffer, bufferSize, 0, this, dvd_file_read, nullptr,
-                                     dvd_file_seek);
+    m_ioContext = avio_alloc_context(buffer, bufferSize, 0, this,
+                                     m_playlistInput ? memory_read : dvd_file_read, nullptr,
+                                     m_playlistInput ? memory_seek : dvd_file_seek);
 
     if (blockSize > 1 && seekable)
       m_ioContext->max_packet_size = bufferSize;
@@ -795,6 +906,8 @@ void CDVDDemuxFFmpeg::Dispose()
 
   DisposeStreams();
 
+  m_playlistInput.reset();
+  m_hlsSubtitleRenditions.clear();
   m_pInput = nullptr;
 }
 

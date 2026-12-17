@@ -487,9 +487,12 @@ private:
     ScreenHost* host = &Host();
     IWatchedState* watched = &Host().Context().watched;
     const std::string guid = m_detail.guid;
+    const int progressBefore = watched->Progress(guid);
     Host().Context().vod.SetWatchedAsync(
-        guid, want, [this, queue, token, epoch, host, watched, guid, want](ApiResult result) {
-          queue->Post(0, [this, token, epoch, host, watched, guid, want, result]() {
+        guid, want,
+        [this, queue, token, epoch, host, watched, guid, want, progressBefore](ApiResult result) {
+          queue->Post(0, [this, token, epoch, host, watched, guid, want, progressBefore,
+                          result]() {
             if (!result.transportOk || result.code != 0 || !result.dataTrue)
             {
               if (token->alive && epoch == m_epoch) m_detail.watched = !want;
@@ -498,6 +501,8 @@ private:
               return;
             }
             watched->Set(guid, want);
+            if (want && watched->Progress(guid) == progressBefore)
+              watched->SetProgress(guid, 0);
             host->ShowToast(want ? kToastMarkWatched : kToastMarkUnwatched);
           });
         });

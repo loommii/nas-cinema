@@ -195,6 +195,10 @@ struct MediaDetail
   int localNumberOfEpisodes = 0;         // local_number_of_episodes
   int seasonNumber = -1;
   int episodeNumber = -1;
+  // 已看进度（秒，`watched_ts`）与总时长（秒，`duration`）：详情页主按钮的
+  // 「播放 / 继续播放」判据（官方 `C2638wb0.e()` 的 `z`，见 `BuildPlayLabel`）。
+  int watchedSec = 0;
+  int durationSec = 0;
   std::string playItemGuid;
   bool canPlay = false;
   std::string playError;
@@ -245,6 +249,10 @@ struct StreamOption
   // 用独立布尔而不是往 `detail` 里拼后缀：`detail` 是纯格式名，播放页要拿它拼文件名。
   bool isExternal = false;
   bool isDefault = false;
+  // 位图字幕（官方 `is_bitmap`）：与 `codecName=="hdmv_pgs_subtitle"` 一起推出 `isPgs()`。
+  // 播放页要拿它区分图像轨与文本轨（调整页/偏移/长按删除的门控都用 `SubtitleTrack.isPgs`），
+  // 少这一位屏内 `isPgs` 恒 false，门控全部失效。
+  bool isBitmap = false;
   // ---- 详情页下拉的原始字段（官方 `VZ.java` 用它们拼行文本，别拿 `label`/`detail` 顶替）----
   std::string languageName;   // ISO639 码的原始 `language`（chi/vie/tur…），屏按语言表转中文名
   std::string codecName;      // 音频 `codec_name`（eac3/ac3…），官方副标题里大写显示
@@ -265,6 +273,10 @@ struct MediaStreams
   std::string colorRangeType;  // 视频 `color_range_type`，如 HDR10 / SDR / DolbyVision
   int videoBps = 0;            // 视频码率（bps）
   int videoBitDepth = 0;       // 视频位深（10 = 10bit）
+  // 视频流时长（秒，`video_streams[].duration`）。详情接口 `item/{guid}` 的 `duration` 是 0，
+  // 官方详情页用这里覆盖它（`C2107qN.java:408`：`duration = selectVideo.getDuration()`），
+  // 「继续播放」判据才拿得到总时长。
+  int videoDurationSec = 0;
   // t108 追加：进度上报的 `resolution` 档位串（官方 `VideoDataController.getResolution()` 拿的是
   // `play/quality` 的档位，直连时就是原画档）。服务端档位是 `2160` / `1080` / `720`…，
   // 与上面的 `resolution_type`（`4k`）不是同一套词表，别混用。

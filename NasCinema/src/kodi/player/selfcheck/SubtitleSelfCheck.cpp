@@ -4,6 +4,7 @@
 //
 // 覆盖什么：DemuxPacket(SRT) → CVideoPlayerSubtitle 线程 → CDVDOverlayCodecText →
 //           CSubtitlesAdapter → CDVDSubtitlesLibass 事件表，断言事件数与时间戳。
+//           WebVTT：处理器解析（时间/标签/textRaw）与外挂 .vtt 接线。
 // 不覆盖什么：「与 Kodi 一致」的字形/位置由 ass_render_frame + OverlayRenderer 决定，
 //           本自测不渲染 D3D，只验事件表与 ASS_Image 链表。判据分开写第七步。
 //
@@ -21,21 +22,27 @@
 #include "kodi/contracts/Demuxer.h"
 #include "kodi/contracts/Platform.h"
 #include "kodi/contracts/PlaybackTypes.h"
+#include "kodi/input/FileInputStream.h"
 #include "kodi/player/ProcessInfo.h"
+#include "kodi/player/SubtitleIntentGate.h"
 #include "kodi/player/VideoPlayerSubtitle.h"
 #include "kodi/player/overlay/DVDOverlayContainer.h"
 #include "kodi/player/overlay/DVDOverlaySSA.h"
 #include "kodi/player/overlay/DVDOverlayText.h"
 #include "kodi/player/subtitles/DVDSubtitlesLibass.h"
+#include "kodi/player/subtitles/hls/HlsSubtitleSource.h"
 #include "kodi/player/subtitles/SubtitlesStyle.h"
+#include "kodi/player/subtitles/webvtt/WebVTTHandler.h"
 #include "kodi/platform/KodiLog.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 
 // 桌面自测：Log.cpp（UWP 版）不能编（用 winrt 拿 LocalState），给同名桩打到 stdout。
 namespace FnTv
@@ -479,23 +486,493 @@ int main()
       std::remove(c.file);
     }
 
-    // 不支持的格式仍返回 nullptr（WebVTT）且不崩
+    // WebVTT（外挂 .vtt）：工厂应返回解析器，OpenFile 成功；解析出的 cue 交给 libass 事件表。
     const char* vttPath = "subtitle-selfcheck-tmp.vtt";
     {
       FILE* f = std::fopen(vttPath, "wb");
-      std::fputs("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n", f);
+      std::fputs(
+          "WEBVTT\n\n"
+          "00:00:01.000 --> 00:00:02.500 align:start position:10%\n"
+          "Hello <b>world</b>\n\n",
+          f);
       std::fclose(f);
     }
     CDVDOverlayContainer container;
     CProcessInfo* processInfo = CProcessInfo::CreateInstance();
     CVideoPlayerSubtitle subtitle(&container, *processInfo);
-    Check(!subtitle.OpenFile(vttPath), "WebVTT 仍未支持：返回 false");
+    Check(subtitle.OpenFile(vttPath), "WebVTT 外挂：解析器已接通（OpenFile 成功）");
     subtitle.CloseStream(true);
     delete processInfo;
     std::remove(vttPath);
   }
 
-  // ---- 图像类（PGS）解码器接线（S4：CDVDOverlayCodecFFmpeg）----
+  // WebVTT 数据包（HLS 转码档的实际形态）：ffmpeg webvtt demuxer 只给 cue 文本，
+  // 没有 WEBVTT 签名也没有时间行；时间在包的 dts/duration 上。
+  // 走 FLAG_WEBVTT_DATA_PACKETS → InitDecoderCue，文本包（无该标志）仍按签名校验。
+  {
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+
+    CDVDStreamInfo hint;
+    hint.codec = AV_CODEC_ID_WEBVTT;
+    hint.type = STREAM_SUBTITLE;
+    hint.uniqueId = 6;
+    hint.demuxerId = 0;
+    hint.source = STREAM_SOURCE_DEMUX;
+    hint.flags = static_cast<int>(FLAG_WEBVTT_DATA_PACKETS);
+    Check(subtitle.OpenStream(hint), "OpenStream(WEBVTT data packet)");
+
+    // 两个 cue：1.0s 起 1.5s；3.0s 起 2.0s（文本不带时间行）
+    {
+      DemuxPacket* pkt = MakeTextPacket("转码字幕一", 1.0 * DVD_TIME_BASE, 1.5 * DVD_TIME_BASE);
+      subtitle.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pkt, false));
+      DemuxPacket* pkt2 = MakeTextPacket("转码字幕二", 3.0 * DVD_TIME_BASE, 2.0 * DVD_TIME_BASE);
+      subtitle.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pkt2, false));
+    }
+
+    VecOverlays* overlays = container.GetOverlays();
+    std::shared_ptr<CDVDOverlayText> textOverlay;
+    if (overlays && !overlays->empty())
+      textOverlay = std::dynamic_pointer_cast<CDVDOverlayText>((*overlays)[0]);
+    Check(textOverlay && textOverlay->GetLibassHandler(), "WebVTT 数据包：overlay 持有 libass 句柄");
+
+    if (textOverlay && textOverlay->GetLibassHandler())
+    {
+      auto libass = textOverlay->GetLibassHandler();
+      Check(libass->GetNrOfEvents() == 2, "WebVTT 数据包：libass 事件表 2 条",
+            "实际 " + std::to_string(libass->GetNrOfEvents()));
+      ASS_Event* events = libass->GetEvents();
+      if (events && libass->GetNrOfEvents() == 2)
+      {
+        bool timeOk = events[0].Start == 1000 && events[0].Duration == 1500 &&
+                      events[1].Start == 3000 && events[1].Duration == 2000;
+        Check(timeOk, "WebVTT 数据包：时间取包 dts/duration（1000+1500 / 3000+2000）");
+        Check(events[0].Text && std::strstr(events[0].Text, "转码字幕一") != nullptr,
+              "WebVTT 数据包：文本进事件");
+      }
+
+      // 同一时刻（1.5s）应能渲染出字形
+      KODI::SUBTITLES::STYLE::renderOpts rOpts{};
+      rOpts.sourceWidth = rOpts.videoWidth = rOpts.frameWidth = 1920.0f;
+      rOpts.sourceHeight = rOpts.videoHeight = rOpts.frameHeight = 1080.0f;
+      rOpts.m_par = 1.0f;
+      rOpts.marginsMode = KODI::SUBTITLES::STYLE::MarginsMode::DEFAULT;
+      rOpts.horizontalAlignment = KODI::SUBTITLES::STYLE::HorizontalAlign::CENTER;
+      auto defaultStyle = std::make_shared<KODI::SUBTITLES::STYLE::style>();
+      defaultStyle->fontName = "Arial";
+      defaultStyle->fontSize = 48.0;
+      defaultStyle->fontColor = 0xFFFFFFFF;
+      defaultStyle->borderStyle = KODI::SUBTITLES::STYLE::BorderType::OUTLINE;
+      defaultStyle->alignment = KODI::SUBTITLES::STYLE::FontAlign::SUB_CENTER;
+      int changes = 0;
+      ASS_Image* imgs = libass->RenderImage(1.5 * DVD_TIME_BASE, rOpts, true, defaultStyle, &changes);
+      int visible = 0;
+      for (ASS_Image* p = imgs; p; p = p->next)
+        if (p->w > 0 && p->h > 0 && (p->color & 0xff) != 0xff)
+          visible++;
+      Check(visible > 0, "WebVTT 数据包：1.5s 渲染出可见字形",
+            "实际 " + std::to_string(visible));
+    }
+
+    subtitle.Flush();
+    subtitle.CloseStream(true);
+    delete processInfo;
+  }
+
+  // 无 FLAG_WEBVTT_DATA_PACKETS 的包仍按文本签名校验：无签名应被拒（O_C_OVERLAY 不产生事件）
+  {
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+    CDVDStreamInfo hint;
+    hint.codec = AV_CODEC_ID_WEBVTT;
+    hint.type = STREAM_SUBTITLE;
+    hint.uniqueId = 7;
+    hint.demuxerId = 0;
+    hint.source = STREAM_SOURCE_DEMUX;
+    Check(subtitle.OpenStream(hint), "OpenStream(WEBVTT 文本包)");
+    DemuxPacket* pkt = MakeTextPacket("no-signature", 1.0 * DVD_TIME_BASE, 1.0 * DVD_TIME_BASE);
+    subtitle.SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pkt, false));
+    Check(container.GetSize() == 0, "文本包无签名被拒（不生成 overlay）",
+          "实际 " + std::to_string(container.GetSize()));
+    subtitle.CloseStream(true);
+    delete processInfo;
+  }
+
+  // ---- HLS 字幕旁路（issue #48）：subtitle.m3u8 的 .vtt 按播放位置取片 → 事件表 ----
+  // 夹具写两份 .vtt 分片到临时目录，subtitle.m3u8 指向它们；按位置 0 只应请求第 0 片。
+  // 片内 X-TIMESTAMP-MAP=MPEGTS:126000 即 1.4 s 偏移，cue 3.5s → 4.9s（容器 start=0）。
+  {
+    auto writeText = [](const std::string& path, const char* text) {
+      FILE* f = std::fopen(path.c_str(), "wb");
+      if (!f) return false;
+      std::fputs(text, f);
+      std::fclose(f);
+      return true;
+    };
+    const std::string seg0Path = "hls-sub-selfcheck-000.vtt";
+    const std::string seg1Path = "hls-sub-selfcheck-001.vtt";
+    const std::string playlistPath = "hls-sub-selfcheck-subtitle.m3u8";
+    writeText(seg0Path,
+              "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000\n\n"
+              "00:00:03.500 --> 00:00:04.200\n第一条字幕\n\n"
+              "00:00:04.500 --> 00:00:05.700\n第二条字幕\n\n");
+    writeText(seg1Path,
+              "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000\n\n"
+              "00:00:06.500 --> 00:00:07.000\n第三片字幕\n\n");
+    writeText(playlistPath,
+              "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n"
+              "#EXTINF:6.000000,\n" "hls-sub-selfcheck-000.vtt\n"
+              "#EXTINF:6.000000,\n" "hls-sub-selfcheck-001.vtt\n"
+              "#EXT-X-ENDLIST\n");
+
+    CDVDOverlayContainer container;
+    CProcessInfo* processInfo = CProcessInfo::CreateInstance();
+    CVideoPlayerSubtitle subtitle(&container, *processInfo);
+    int fetchCount = 0;
+    Check(subtitle.OpenHlsSubtitle(playlistPath, [&fetchCount](const std::string& url) {
+            ++fetchCount;
+            return std::make_shared<KodiInput::CFileInputStream>(url);
+          }),
+          "HLS 旁路：OpenHlsSubtitle 受理");
+    Check(subtitle.GetHlsPlaylistState() ==
+              static_cast<int>(KodiSubtitles::HlsPlaylistState::Ready) ||
+              subtitle.GetHlsPlaylistState() ==
+                  static_cast<int>(KodiSubtitles::HlsPlaylistState::Loading),
+          "HLS 旁路：OpenHlsSubtitle 返回时清单仍在加载或已可用（不是未初始化）");
+    // 等后台线程拉清单 + 第 0 片；Process 由播放线程调（这里手动驱动）。
+    for (int i = 0; i < 200 && container.GetSize() == 0; ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      subtitle.Process(0.0, 0.0);
+    }
+    Check(container.GetSize() >= 1, "HLS 旁路：空壳 overlay 进容器",
+          "实际 " + std::to_string(container.GetSize()));
+    Check(subtitle.GetHlsPlaylistState() ==
+              static_cast<int>(KodiSubtitles::HlsPlaylistState::Ready),
+          "HLS 旁路：新清单解析成功后才进入 Ready");
+    std::shared_ptr<CDVDOverlayText> ov;
+    VecOverlays* overlays = container.GetOverlays();
+    if (overlays && !overlays->empty())
+      ov = std::dynamic_pointer_cast<CDVDOverlayText>((*overlays)[0]);
+    Check(ov && ov->GetLibassHandler(), "HLS 旁路：overlay 持有 libass 句柄");
+    if (ov && ov->GetLibassHandler())
+    {
+      auto libass = ov->GetLibassHandler();
+      Check(libass->GetNrOfEvents() == 2, "HLS 旁路：事件表 2 条（第 0 片 2 条 cue）",
+            "实际 " + std::to_string(libass->GetNrOfEvents()));
+      ASS_Event* events = libass->GetEvents();
+      if (events && libass->GetNrOfEvents() == 2)
+      {
+        Check(events[0].Start == 4900 && events[0].Duration == 700,
+              "HLS 旁路：第 0 条事件 4.9s +0.7s（X-TIMESTAMP-MAP 1.4s 偏移）",
+              "start=" + std::to_string(events[0].Start) +
+                  " dur=" + std::to_string(events[0].Duration));
+        Check(events[1].Start == 5900 && events[1].Duration == 1200,
+              "HLS 旁路：第 1 条事件 5.9s +1.2s");
+        Check(events[0].Text && std::strstr(events[0].Text, "第一条字幕") != nullptr,
+              "HLS 旁路：文本进事件");
+      }
+    }
+    Check(fetchCount == 2, "HLS 旁路：只请求了 subtitle.m3u8 + 第 0 片（不扫全片）",
+          "实际 " + std::to_string(fetchCount));
+    // 位置跳到第 1 片：应再请求 1 片（总 3 次）、事件表 3 条。
+    subtitle.Process(6.5 * DVD_TIME_BASE, 0.0);
+    for (int i = 0; i < 200 && fetchCount < 3; ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      subtitle.Process(6.5 * DVD_TIME_BASE, 0.0);
+    }
+    for (int i = 0; i < 200 && ov && ov->GetLibassHandler() &&
+                    ov->GetLibassHandler()->GetNrOfEvents() < 3;
+         ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      subtitle.Process(6.5 * DVD_TIME_BASE, 0.0);
+    }
+    Check(fetchCount == 3, "HLS 旁路：位置进入第 1 片后只多请求 1 片",
+          "实际 " + std::to_string(fetchCount));
+    if (ov && ov->GetLibassHandler())
+      Check(ov->GetLibassHandler()->GetNrOfEvents() == 3,
+            "HLS 旁路：第 1 片 cue 进入事件表（累计 3 条）",
+            "实际 " + std::to_string(ov->GetLibassHandler()->GetNrOfEvents()));
+
+    // ---- 评审 #4：Flush 后同段重拉 ----
+    // 在当前段（第 1 片）内 Flush：事件表清空，旁路必须作废已标记的 loadedSeq 并重拉
+    // 当前分片——旧实现在同段 Flush/seek 后字幕消失到下一段才恢复。
+    {
+      const int beforeFlushFetch = fetchCount;
+      subtitle.Flush();
+      const int afterFlushSize = static_cast<int>(container.GetSize());
+      Check(afterFlushSize == 0, "HLS 旁路：Flush 清空 overlay 容器",
+            "实际 " + std::to_string(afterFlushSize));
+      // 位置不动（仍在第 1 片）：重拉同一段，事件表恢复 1 条（第 1 片只有 1 条 cue）。
+      for (int i = 0; i < 200; ++i)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        subtitle.Process(6.5 * DVD_TIME_BASE, 0.0);
+        if (container.GetSize() > 0)
+          break;
+      }
+      Check(fetchCount == beforeFlushFetch + 1,
+            "HLS 旁路：同段 Flush 后重拉当前分片（多 1 次请求）",
+            "before=" + std::to_string(beforeFlushFetch) + " now=" + std::to_string(fetchCount));
+      if (container.GetSize() > 0)
+      {
+        std::shared_ptr<CDVDOverlayText> ov2 =
+            std::dynamic_pointer_cast<CDVDOverlayText>((*container.GetOverlays())[0]);
+        Check(ov2 && ov2->GetLibassHandler() && ov2->GetLibassHandler()->GetNrOfEvents() == 1,
+              "HLS 旁路：同段 Flush 后事件表恢复（1 条）",
+              ov2 && ov2->GetLibassHandler()
+                  ? ("实际 " + std::to_string(ov2->GetLibassHandler()->GetNrOfEvents()))
+                  : std::string("无 libass"));
+      }
+      else
+      {
+        Check(false, "HLS 旁路：同段 Flush 后 overlay 重新进容器");
+      }
+    }
+
+    // ---- 评审 #6 的非零容器起始 PTS 用例（容器起始 1.4 s，与 MPEGTS 同基） ----
+    // 首包 PTS 1.4 s 被 ConvertTimestamp 减掉 start_time 归零；旁路的 X-TIMESTAMP-MAP
+    // 同样要减：MPEGTS:126000 对应片内 1.4 s，cue 3.5 s 的绝对时钟是 4.9 s，
+    // 减去容器起始 1.4 s 后应落在片内 3.5 s（旧实现生成 4.9 s，整条晚一个起始 PTS）。
+    {
+      const std::string segPath = "hls-sub-selfcheck-offset.vtt";
+      const std::string plPath = "hls-sub-selfcheck-offset.m3u8";
+      writeText(segPath,
+                "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:126000\n\n"
+                "00:00:03.500 --> 00:00:04.200\n非零起始\n\n");
+      writeText(plPath,
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000000,\n"
+                "hls-sub-selfcheck-offset.vtt\n#EXT-X-ENDLIST\n");
+      CDVDOverlayContainer c2;
+      CProcessInfo* pi2 = CProcessInfo::CreateInstance();
+      CVideoPlayerSubtitle sub2(&c2, *pi2);
+      // 容器起始 PTS = 1.4 s（MPEGTS 同基）
+      Check(sub2.OpenHlsSubtitle(plPath,
+                                 [](const std::string& url) {
+                                   return std::make_shared<KodiInput::CFileInputStream>(url);
+                                 },
+                                 1.4 * DVD_TIME_BASE),
+            "HLS 旁路（非零起始）：OpenHlsSubtitle 受理");
+      for (int i = 0; i < 200 && c2.GetSize() == 0; ++i)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sub2.Process(0.0, 0.0); // 片内 0s = 原始 1.4s
+      }
+      if (c2.GetSize() > 0)
+      {
+        std::shared_ptr<CDVDOverlayText> ov2 =
+            std::dynamic_pointer_cast<CDVDOverlayText>((*c2.GetOverlays())[0]);
+        ASS_Event* ev = ov2 && ov2->GetLibassHandler() ? ov2->GetLibassHandler()->GetEvents()
+                                                       : nullptr;
+        const int n = ov2 && ov2->GetLibassHandler()
+                          ? ov2->GetLibassHandler()->GetNrOfEvents()
+                          : 0;
+        Check(n == 1 && ev && ev[0].Start == 3500 && ev[0].Duration == 700,
+              "HLS 旁路（非零起始）：MPEGTS 1.4s 映射 → 片内 3.5s（不是 4.9s）",
+              n == 1 && ev ? ("start=" + std::to_string(ev[0].Start) + " dur=" +
+                              std::to_string(ev[0].Duration))
+                           : ("事件数=" + std::to_string(n)));
+      }
+      else
+      {
+        Check(false, "HLS 旁路（非零起始）：overlay 进容器");
+      }
+      sub2.CloseStream(true);
+      delete pi2;
+      std::remove(segPath.c_str());
+      std::remove(plPath.c_str());
+    }
+
+    // ---- 评审 #7：非法响应不标记已加载，按失败退避；清单失败重试 ----
+    {
+      const std::string badPath = "hls-sub-selfcheck-bad.vtt";
+      const std::string badPl = "hls-sub-selfcheck-bad.m3u8";
+      writeText(badPath, "{\"error\":\"not ready\"}"); // 不是 WebVTT
+      writeText(badPl,
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000000,\n"
+                "hls-sub-selfcheck-bad.vtt\n#EXT-X-ENDLIST\n");
+      CDVDOverlayContainer c3;
+      CProcessInfo* pi3 = CProcessInfo::CreateInstance();
+      CVideoPlayerSubtitle sub3(&c3, *pi3);
+      int badFetches = 0;
+      Check(sub3.OpenHlsSubtitle(badPl, [&badFetches](const std::string& url) {
+              ++badFetches;
+              return std::make_shared<KodiInput::CFileInputStream>(url);
+            }),
+            "HLS 旁路（非 WebVTT）：OpenHlsSubtitle 受理");
+      // 等清单（1 次）+ 分片重试（至少 2 次，说明非法响应没有标记为已加载）。
+      const auto t0 = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2600))
+      {
+        sub3.Process(0.0, 0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      Check(c3.GetSize() == 0, "HLS 旁路（非 WebVTT）：不产生 overlay");
+      Check(badFetches >= 3,
+            "HLS 旁路（非 WebVTT）：非法响应按失败重试（清单 1 次 + 分片至少 2 次）",
+            "实际 " + std::to_string(badFetches));
+      sub3.CloseStream(true);
+      delete pi3;
+      std::remove(badPath.c_str());
+      std::remove(badPl.c_str());
+    }
+    {
+      // 清单首次失败（文件不存在）后重试成功：先给空目录清单路径，2s 后再写入。
+      const std::string segPath = "hls-sub-selfcheck-retry.vtt";
+      const std::string plPath = "hls-sub-selfcheck-retry.m3u8";
+      writeText(segPath,
+                "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n重试成功\n\n");
+      std::remove(plPath.c_str()); // 确保首次拉取失败
+      CDVDOverlayContainer c4;
+      CProcessInfo* pi4 = CProcessInfo::CreateInstance();
+      CVideoPlayerSubtitle sub4(&c4, *pi4);
+      int plFetches = 0;
+      Check(sub4.OpenHlsSubtitle(plPath, [&plFetches](const std::string& url) {
+              ++plFetches;
+              return std::make_shared<KodiInput::CFileInputStream>(url);
+            }),
+            "HLS 旁路（清单重试）：OpenHlsSubtitle 受理");
+      // 等第一次失败 + 第一次退避（2s）…在退避期间写入真实清单。
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      writeText(plPath,
+                "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000000,\n"
+                "hls-sub-selfcheck-retry.vtt\n#EXT-X-ENDLIST\n");
+      for (int i = 0; i < 250 && c4.GetSize() == 0; ++i)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sub4.Process(0.0, 0.0);
+      }
+      Check(c4.GetSize() > 0 && plFetches >= 2,
+            "HLS 旁路（清单重试）：首次失败后重试成功拿到清单",
+            "fetches=" + std::to_string(plFetches));
+      Check(sub4.GetHlsPlaylistState() ==
+                static_cast<int>(KodiSubtitles::HlsPlaylistState::Ready),
+            "HLS 旁路（清单重试）：重试成功后源状态才变 Ready");
+      sub4.CloseStream(true);
+      delete pi4;
+      std::remove(segPath.c_str());
+      std::remove(plPath.c_str());
+    }
+
+    subtitle.CloseStream(true);
+    delete processInfo;
+    std::remove(seg0Path.c_str());
+    std::remove(seg1Path.c_str());
+    std::remove(playlistPath.c_str());
+  }
+
+  // ---- WebVTT 处理器单测（不依赖 libass 像素，只验解析结果）----
+  {
+    CWebVTTHandler handler;
+    Check(handler.Initialize(), "WebVTT Initialize：正则全部编译成功");
+    Check(handler.CheckSignature("WEBVTT\n"), "WebVTT 签名校验通过");
+    Check(!handler.CheckSignature("NOTVTT\n"), "WebVTT 非法签名被拒绝");
+
+    std::vector<subtitleData> subs;
+    handler.Reset();
+    const char* lines[] = {
+        "WEBVTT", "",
+        "00:00:01.000 --> 00:00:02.500 align:start position:10%",
+        "Hello <b>world</b>", "",
+        "02:03:04.500 --> 02:03:06.000",
+        "second", ""};
+    for (char const* l : lines)
+      handler.DecodeLine(l, &subs);
+
+    Check(subs.size() == 2, "WebVTT 解析出 2 条 cue");
+    if (subs.size() == 2)
+    {
+      // DVD_TIME_BASE = 1e6 微秒
+      Check(std::fabs(subs[0].startTime - 1.0 * DVD_TIME_BASE) < 1.0, "WebVTT 第一条 start=1.000s");
+      Check(std::fabs(subs[0].stopTime - 2.5 * DVD_TIME_BASE) < 1.0, "WebVTT 第一条 stop=2.500s");
+      Check(subs[0].text.find("{\\b1}") != std::string::npos, "WebVTT <b> 转成 {\\b1}");
+      Check(subs[0].text.find("Hello") != std::string::npos, "WebVTT 文本保留");
+      // 02:03:04.500 = 7384.5s
+      Check(std::fabs(subs[1].startTime - 7384.5 * DVD_TIME_BASE) < 1.0,
+            "WebVTT 带小时的 start=7384.5s");
+      Check(subs[1].textRaw == "second", "WebVTT textRaw 去标签");
+    }
+  }
+
+  // ---- 评审 #5：WebVTT STYLE CSS 选择器（::cue(.red) / ::cue(b) / ::cue(#id)）----
+  {
+    auto decode = [](const char* doc, std::vector<subtitleData>& subs) {
+      CWebVTTHandler h;
+      h.Initialize();
+      h.Reset();
+      std::string text(doc);
+      size_t start = 0;
+      while (start <= text.size())
+      {
+        size_t pos = start;
+        while (pos < text.size() && text[pos] != '\n' && text[pos] != '\r') ++pos;
+        std::string line = text.substr(start, pos - start);
+        if (pos >= text.size()) start = text.size() + 1;
+        else
+        {
+          start = pos + 1;
+          if (text[pos] == '\r' && start < text.size() && text[start] == '\n') ++start;
+        }
+        h.DecodeLine(line, &subs);
+      }
+      h.DecodeLine("", &subs);
+    };
+    std::vector<subtitleData> s1;
+    decode("WEBVTT\n\nSTYLE\n::cue(.red) { color: yellow; }\n\n"
+           "00:00:01.000 --> 00:00:02.000\n<c.red>class cue</c>\n\n", s1);
+    Check(s1.size() == 1 && s1[0].text.find("\\c&H00ffff&") != std::string::npos,
+          "WebVTT CSS ::cue(.red)：class 选择器生效（不落到空捕获组）",
+          s1.empty() ? std::string("无 cue") : s1[0].text);
+
+    std::vector<subtitleData> s2;
+    decode("WEBVTT\n\nSTYLE\n::cue(b) { color: lime; }\n\n"
+           "00:00:01.000 --> 00:00:02.000\n<b>type cue</b>\n\n", s2);
+    Check(s2.size() == 1 && s2[0].text.find("\\c&H00ff00&") != std::string::npos,
+          "WebVTT CSS ::cue(b)：TYPE 选择器生效（空 class 列表不误判为 CLASS）",
+          s2.empty() ? std::string("无 cue") : s2[0].text);
+
+    std::vector<subtitleData> s3;
+    decode("WEBVTT\n\nSTYLE\n::cue(#chapter1) { color: cyan; }\n\n"
+           "chapter1\n00:00:01.000 --> 00:00:02.000\nid cue\n\n", s3);
+    Check(s3.size() == 1 && s3[0].text.find("\\c&Hffff00&") != std::string::npos,
+          "WebVTT CSS ::cue(#id)：ID 选择器生效",
+          s3.empty() ? std::string("无 cue") : s3[0].text);
+
+    // 畸形设置值/时间行不应抛异常（std::stoi/stod 异常不能逃出播放线程）
+    std::vector<subtitleData> s4;
+    decode("WEBVTT\n\n00:00:01.000 --> 00:00:02.000 line:1e999 position:abc\nbad\n\n", s4);
+    Check(s4.size() == 1, "WebVTT 畸形 cue 设置：不崩且仍解析出 cue", std::to_string(s4.size()));
+  }
+
+  // ---- WebVTT X-TIMESTAMP-MAP 33 位时钟回绕（评审 #6）----
+  {
+    CWebVTTHandler h;
+    h.Initialize();
+    h.Reset();
+    // 参照点在第 2^33 周期结束前 3 s；MPEGTS 在回绕后 1 s → 展开后应比参照点晚 4 s。
+    const int64_t kPeriodTicks = 1LL << 33;
+    const double refUs = static_cast<double>(kPeriodTicks - 90000LL * 3) * 1000000.0 / 90000.0;
+    h.SetTimestampMapAlignment(0.0, refUs);
+    std::vector<subtitleData> subs;
+    h.DecodeLine("WEBVTT", &subs);
+    h.DecodeLine("X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:90000", &subs);
+    h.DecodeLine("", &subs);
+    h.DecodeLine("00:00:01.000 --> 00:00:02.000", &subs);
+    h.DecodeLine("wrap", &subs);
+    h.DecodeLine("", &subs);
+    const double expected = refUs + 4.0 * DVD_TIME_BASE + 1.0 * DVD_TIME_BASE;
+    Check(subs.size() == 1 && std::fabs(subs[0].startTime - expected) < 100.0,
+          "WebVTT X-TIMESTAMP-MAP：MPEGTS 33 位回绕按最近周期展开",
+          subs.empty() ? std::string("无 cue")
+                       : ("start=" + std::to_string(subs[0].startTime) +
+                          " expected=" + std::to_string(expected)));
+  }
+
+  // ---- 图像类（PGS）解码器接线（S4：CDVDOverlayCodecFFmpeg）----  // ---- 图像类（PGS）解码器接线（S4：CDVDOverlayCodecFFmpeg）----
   // 无编码器可生成 PGS 样本，这里验证「选了 ffmpeg 解码器 + 脏包不崩」；
   // 真实 PGS 片源的上屏验收在 PC/Xbox 实机做（没有可脚本化的 PGS 生成工具）。
   {
@@ -518,6 +995,32 @@ int main()
 
     subtitle.CloseStream(true);
     delete processInfo;
+  }
+
+  // ---- 字幕意图栅栏：会话归属、最新优先、重复 Begin 不倒退 ----
+  {
+    CSubtitleIntentGate gate;
+    gate.Begin(7);
+    gate.Supersede(7, 10);
+    Check(gate.IsCurrent(7, 10), "栅栏：当前会话的最新 opId 可执行");
+    Check(!gate.IsCurrent(7, 9), "栅栏：同一会话的旧 opId 被拒绝");
+    gate.Supersede(7, 8);
+    Check(gate.IsCurrent(7, 10), "栅栏：迟到的较小 opId 不能倒退栅栏");
+    gate.Begin(7);
+    Check(gate.IsCurrent(7, 10), "栅栏：重复登记同一会话不重置最新意图");
+    gate.Begin(8);
+    Check(!gate.IsCurrent(7, 10) && !gate.IsCurrent(8, 10) && gate.Session() == 8,
+          "栅栏：新会话立即作废旧会话，且从无意图开始");
+    gate.Supersede(7, 11);
+    Check(!gate.IsCurrent(7, 11), "栅栏：旧会话不能被推进，也不能执行");
+    gate.Supersede(8, 12);
+    Check(gate.IsCurrent(8, 12), "栅栏：新会话自己的意图正常受理");
+    gate.End(8);
+    Check(!gate.IsCurrent(8, 12) && gate.Session() == 0,
+          "栅栏：结束会话后迟到结果不能通过");
+    gate.Begin(9);
+    Check(gate.Session() == 9 && !gate.IsCurrent(8, 12),
+          "栅栏：下一个会话重新建立归属");
   }
 
   std::printf("=== %s（%d 个失败）===\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

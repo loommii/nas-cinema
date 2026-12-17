@@ -25,15 +25,24 @@ class PlayerEventRelay final : public IPlayerCallback
 public:
     using StateFn = std::function<void(State)>;
     using SimpleFn = std::function<void()>;
+    using SubtitleFn = std::function<void(uint64_t, uint64_t, int)>;
+    using SubtitleErrorFn = std::function<void(uint64_t, uint64_t, int, std::string const&)>;
+    using SubtitleEffectiveFn = std::function<void(uint64_t, int)>;
 
     PlayerEventRelay(State playing, State paused, State stopped, State error,
-                     StateFn onState, SimpleFn onEnded)
+                     StateFn onState, SimpleFn onEnded, SimpleFn onAVStarted = {},
+                     SubtitleFn onSubtitleApplied = {}, SubtitleErrorFn onSubtitleError = {},
+                     SubtitleEffectiveFn onSubtitleEffective = {})
         : m_playing(playing)
         , m_paused(paused)
         , m_stopped(stopped)
         , m_error(error)
         , m_onState(std::move(onState))
         , m_onEnded(std::move(onEnded))
+        , m_onAVStarted(std::move(onAVStarted))
+        , m_onSubtitleApplied(std::move(onSubtitleApplied))
+        , m_onSubtitleError(std::move(onSubtitleError))
+        , m_onSubtitleEffective(std::move(onSubtitleEffective))
     {
     }
 
@@ -51,6 +60,39 @@ public:
     void OnPlayBackError() override { Emit(m_error); }
     void OnPlayBackPaused() override { Emit(m_paused); }
     void OnPlayBackResumed() override { Emit(m_playing); }
+    void OnAVStarted() override
+    {
+        if (m_onAVStarted)
+        {
+            try { m_onAVStarted(); }
+            catch (...) { /* 与桥一致：回调异常不外溢到播放线程 */ }
+        }
+    }
+    void OnSubtitleApplied(uint64_t sessionId, uint64_t opId, int index) override
+    {
+        if (m_onSubtitleApplied)
+        {
+            try { m_onSubtitleApplied(sessionId, opId, index); }
+            catch (...) { /* 与桥一致：回调异常不外溢到播放线程 */ }
+        }
+    }
+    void OnSubtitleError(uint64_t sessionId, uint64_t opId, int index,
+                         std::string const& message) override
+    {
+        if (m_onSubtitleError)
+        {
+            try { m_onSubtitleError(sessionId, opId, index, message); }
+            catch (...) { /* 与桥一致：回调异常不外溢到播放线程 */ }
+        }
+    }
+    void OnSubtitleEffectiveChanged(uint64_t sessionId, int index) override
+    {
+        if (m_onSubtitleEffective)
+        {
+            try { m_onSubtitleEffective(sessionId, index); }
+            catch (...) { /* 与桥一致：回调异常不外溢到播放线程 */ }
+        }
+    }
 
 private:
     void Emit(State state)
@@ -64,5 +106,9 @@ private:
     State m_error;
     StateFn m_onState;
     SimpleFn m_onEnded;
+    SimpleFn m_onAVStarted;
+    SubtitleFn m_onSubtitleApplied;
+    SubtitleErrorFn m_onSubtitleError;
+    SubtitleEffectiveFn m_onSubtitleEffective;
 };
 } // namespace FnTv::KodiBridge

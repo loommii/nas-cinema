@@ -3,6 +3,29 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-16（字幕回执）`OnSubtitleApplied` 覆盖运行中内嵌切轨（无签名变化）**
+  - `SelectSubtitle(index, token)` 成功入队不再等同生效：播放线程真正 `OpenStream` 成功后经
+    `OnSubtitleApplied(token, index)` 回执，打不开则经 `OnSubtitleErrorWithToken`。早于 demux
+    就绪的请求在首次打开目标流后回执；计划起播仍走 `OpenAsync`，不产生切轨回执。
+  - UI 在收到 Applied 前保持 pending 且不把新轨标为可见；失败必须回滚到原选择并重新应用旧轨。
+    实现方（`UiPlaybackBridge`）须把播放层回调接到观察者，自测桩应模拟真实成功/失败回执。
+
+- **2026-12-16（字幕）`OpenAsync` 用类型化 `SubtitleStartMode` 替代轨号加 visible（破坏性迁移，已同步仓内实现）**
+  - 新增 `Default`（无明确选择，采用默认规则）、`Disabled`（关闭或外挂，内置流完全不参与）、
+    `Embedded`（只打开给定的那一条）。删除 6 参 bool 重载，原 5 参入口改为带默认模式的同一纯虚接口。
+  - `IPlaybackObserver` 新增带默认实现的 `OnSubtitleApplied(token, index)`，只在流真正打开或外挂
+    解析成功后回报；`LoadSubtitleFile` 返回 true 仍只表示受理。实现方须迁移调用与自测桩，
+    不能在收到 Applied 以前把字幕标成正在显示。
+  - 同次新增默认空实现的 `OnAVStarted()`：`Playing` 只表示 `OpenFile` 返回，早于解封装与
+    首组流就绪；重开后的外挂/显示恢复须等 `OnAVStarted()`，否则缓存文件会被随后建流复位。
+
+- **2026-12-15（已看）明确 `IWatchedState` 进度覆盖的三态（语义补充，无签名变化）**
+  - `Progress`：`-1` = 无覆盖，`0` = 明确无可续播进度，`>0` = 进度秒数。
+    `SetProgress(guid, 0)` 是已看确认后的墓碑值，不删除条目 —— 否则迟到的详情回包会把
+    服务端旧 `watched_ts` 重新填回来。
+  - 实现方影响：`WatchedState` 原有 `>= 0` 的写入即可表达，无签名改动；各屏在已看成功时
+    先写会话覆盖，更新本屏模型，不能只在离屏时依赖 `OnResume` 一次校正。
+
 - **2026-12-13（字幕）新增 `IVodApi::ListServerPathAsync`（additive，纯虚）**
   - `ListServerPathAsync(path, cb)`：`POST /v/api/v1/server/path {path}`（官方 `VB.a`），
     回包是该目录的条目集合 `ServerDirEntry{path, filename, isDir}`。
@@ -592,3 +615,96 @@
     （对齐官方 `Handler.postDelayed(1000)`）。
   - 实现方影响：`ui/services/VodApi.*`；两个 fake（`ScreensSelfCheck.cpp` 的 `FakeVod`、
     `FrameworkSelfCheck.cpp` 的 `StubVodApi`）无需改动（fake 自己管会话，不模拟收尾）。
+
+- **2026-12-14 `StreamOption` 追加 `isBitmap`（additive）**
+  - 官方 `SubtitleStream.isPgs()` 是两个条件任一：`codec_name == "hdmv_pgs_subtitle"` 或 `is_bitmap==1`。
+    `stream/list` 的字幕列此前只带了 `codecName`，没有 `is_bitmap`，播放页因此推不出图像轨，
+    `SubtitleTrack.isPgs` 恒 false（调整页/偏移/长按删除的门控全部失效）。
+  - 新增 `bool isBitmap = false`，`VodApi` 在 `stream/list` 的 subtitleOptions 映射里填；
+    播放页按与 `MapSubtitleTrack` 同一式子派生 `SubtitleTrack.isPgs`。
+  - 实现方影响：`ui/services/VodApi.*`、`ui/screens/PlayerScreen.*`；自测桩用默认值即可，不用改。
+
+- **2026-12-14 `IPlaybackObserver` 追加 `OnSubtitleError(int, std::string const&)`（additive，默认空实现）**
+  - 字幕轨打不开（`SelectSubtitle` 找不到 uniqueId、`LoadSubtitleFile` 解析失败、播放线程里
+    `OpenStream` 失败）此前只写 `playback.log`，UI 无从得知，于是「勾选态亮着、画面没有字幕」。
+    Kodi 上游 `SetSubtitle` 是 void、失败完全静默，没有可借用的失败语义 —— 这个回执是移植加项。
+  - 默认空实现，`NullPlaybackBridge` 与各自测桩不需要改；`UiPlaybackBridge` 在失败路径上调用。
+  - 调用方（`PlayerScreen`）收到后回滚选中态与进度上报 guid，并 toast。
+
+- **2026-12-14 `MediaDetail` 追加 `watchedSec` / `durationSec`（additive）**
+  - 详情页主按钮的「播放 / 继续播放」文案要判进度（官方 `C2638wb0.e()`），而 `MediaDetail`
+    只有 `watched`（布尔）没有进度秒数；此前电影一律显示「播放」。
+  - 字段来自同一次 `GET /item/{guid}` 的 `watched_ts` / `duration`，不新增请求。
+    `MediaItem` 同步加 `watchedTs`（`ModelMapper` 负责填）。
+  - 判据是**百分比严格落在 1%~99%**，不是 `watched_ts > 0`：刚开头几个镜头与已看完都不算续播。
+  - 返回详情页时按官方 `T9.y → e0` 重拉一次 `item/{guid}`，只覆盖这两个字段与 `watched`，
+    轨列表/演职员/滚动位置不动。
+  - 实现方影响：`ui/services/VodApi.*`、`ui/screens/DetailScreen.*`、`ui/screens/DetailCommon.h`；
+    自测桩用默认值即可。
+
+- **2026-12-14 `MediaStreams` 追加 `videoDurationSec`（additive）**
+  - 详情接口 `GET /item/{guid}` 的 `duration` 恒为 0（实测《蜘蛛侠》`watched_ts=682, duration=0`），
+    总时长只在 `stream/list` 的 `video_streams[].duration` 里。官方详情页用视频流时长覆盖
+    `ItemDetailModel.duration`（`C2107qN.java:408`：`duration = selectVideo.getDuration()`），
+    「继续播放」判据才拿得到总时长。
+  - 我们的 #46 实现原样用了详情接口的 0，导致判据恒 false、按钮一直显示「播放」。
+    现在 `VodApi` 映射 `videoDurationSec`，详情页在 `LoadStreams` 回包时补 `durationSec`。
+  - `RefreshResumeProgress` 不再无条件用详情回包的 `durationSec` 覆盖（会把补好的时长冲回 0），
+    只在回包非 0 时覆盖。
+  - 实现方影响：`ui/services/VodApi.*`、`ui/screens/DetailScreen.*`；自测桩填 `videoDurationSec`。
+
+- **2026-12-14 字幕失败回执补请求序号；`SelectSubtitle` / `LoadSubtitleFile` 增带 token 重载（additive）**
+  - 问题：`OnSubtitleError(int index, ...)` 里的 `index` 是 demux uniqueId（内嵌轨号）或固定 `-2`（外挂轨），
+    而调用方 `PlayerScreen` 的选中态是列表下标，两者不是同一编号；拿 `index` 判「回执是否过期」
+    既会丢弃内置轨的失败回滚，也会让迟到的外挂 `-2` 覆盖用户已改选的新轨。
+  - 新增 `IPlaybackObserver::OnSubtitleErrorWithToken(int token, int index, std::string const&)`
+    （默认实现转发到旧的 `OnSubtitleError`，旧实现方不用改）；`SelectSubtitle(int, int token)` 与
+    `LoadSubtitleFile(path, int token)` 带 token 重载（默认实现忽略 token 调旧版）。
+    `UiPlaybackBridge` 实现带 token 版本并原样回传；`PlayerScreen` 用自增序号 `m_subtitlePendingToken`
+    丢弃过期回执，不再拿 `index` 与列表下标比较。
+  - 实现方影响：仅 `kodi/bridge/UiPlaybackBridge.cpp` 需要实现带 token 重载；`NullPlaybackBridge` 与
+    自测假桥沿用默认实现即可（假桥实现了带 token 版本以锁定回执路径）。
+- 2026-12-15 | **`IPlaybackBridge::OpenAsync` 追加带 `subtitleVisible` 的 6 参重载**（additive、默认转发到旧的 5 参纯虚实现，旧实现方无需改动）；**`IWatchedState` 追加 `SetProgress(guid, watchedSec)` / `Progress(guid)`**（additive、带默认实现，默认 no-op / -1）。前者让「关闭字幕」与「选外挂轨重开」能显式传隐藏语义（旧实现把两者都编码成 `subtitleStream=-1` + 默认显示，重开后默认内嵌字幕会重新出现）；后者让播放页退出时把最终进度乐观写入本次会话覆盖，详情页返回刷新以覆盖为准、GET 回包只作校正（旧实现在最后一次 `play/record` 落库前返回的 GET 会用旧 `watched_ts` 覆盖按钮文案） | ui / bridge / screens | 兼容（新增带默认实现的重载/方法）
+
+- **2026-12-16 字幕控制面统一命令入口（additive，默认转发旧接口）**
+  - 新增 `SubtitleCommandKind` / `SubtitleCommand` 与 `IPlaybackBridge::ApplySubtitle(const SubtitleCommand&)`：
+    一次命令表达完整的关闭、内嵌选轨、外挂加载或 Auto 兜底，带 `(sessionId, seq, token)`。
+    播放层把一次命令当作整体执行并在实际生效/失败后经 `OnSubtitleApplied` / `OnSubtitleErrorWithToken`
+    回报 token；UI 不再把「先 SelectSubtitle(-1) 再 LoadSubtitleFile」拆成两条可被重排的命令。
+  - 新增 `IPlaybackBridge::SetPlaybackSession(uint64_t)` 与 `IPlaybackObserver::OnPlaybackReady(uint64_t)`：
+    每次实际 OpenFile 都有新的播放会话代号；AVStarted 就绪回执带代号，旧会话的迟到就绪不会让新会话
+    提前开字幕。`OnPlaybackReady` 默认转发旧 `OnAVStarted`，旧自测桩无需改动。
+  - `ApplySubtitle` 默认实现按旧接口逐项转发，供旧假桥/Null 桥过渡；生产桥 `UiPlaybackBridge` 覆写为
+    外挂先在 worker 上准备解析器、再投播放线程安装，所有流状态仍只在播放线程修改。
+  - 实现方影响：`ui/contracts/IPlaybackBridge.h`、`kodi/bridge/UiPlaybackBridge.cpp`、
+    `kodi/player/VideoPlayer.*`、`kodi/player/VideoPlayerSubtitle.*`、`ui/screens/PlayerScreen.cpp`。
+
+- **2026-12-16 字幕控制面改为会话所有权 + 最新意图栅栏（破坏性：只保留新入口）**
+  - `IPlaybackBridge::BeginPlaybackSession()` 由桥分配并立即激活全进程唯一的会话号，
+    `OpenAsync` 接收该会话号。旧的 `SetPlaybackSession` 与 `SelectSubtitle` /
+    `SetSubtitleVisible` / `LoadSubtitleFile` 接口删除：字幕只能走 `SupersedeSubtitle`
+    与 `ApplySubtitle`，不能再绕过会话/意图校验。
+  - `SubtitleCommand::token` 改为 64 位 `opId`，`OnSubtitleApplied` /
+    `OnSubtitleErrorWithToken` 带 `(sessionId, opId)`；新增
+    `OnSubtitleEffectiveChanged(sessionId, index)` 报告操作尚未终结时的真实来源变化
+    （重建 HLS 源先撤下旧源）。`OnPlaybackReady` 保持不变。
+  - 当前意图撤销旧 pending；桥 worker 准备完旧外挂后若已过期只能丢弃，播放线程只保留
+    一条最新暂存命令并再次校验栅栏；被取代的旧操作若已真实生效，成功后只同步 actual
+    applied 供当前操作失败时回退，不能完成新操作。
+  - `Applied` 语义：播放层已真正采用请求来源。HLS 每次显式选轨重建源，必须等后台新
+    `subtitle.m3u8` 解析成功才回执；加载失败回错误。`OpenHlsSubtitle` 返回不代表完成。
+  - 实现方影响：`ui/contracts/IPlaybackBridge.h`、`ui/services/SubtitleCoordinator.*`、
+    `kodi/bridge/UiPlaybackBridge.cpp`、`kodi/bridge/PlayerEventRelay.h`、
+    `kodi/player/IVideoPlayer.h`、`kodi/player/SubtitleIntentGate.h`、
+    `kodi/player/VideoPlayer.*`、`kodi/player/VideoPlayerSubtitle.*`、
+    `kodi/player/subtitles/hls/HlsSubtitleSource.*`、`ui/screens/PlayerScreen.cpp` 及自测桥。
+
+- **2026-12-16 字幕回执语义补充：pending 先行显示、Auto 不写合成流轨号（无签名变化）**
+  - 界面勾选与显隐按 `pendingTarget` 先行显示（`SubtitleDisplayIndex` / `SubtitleDisplayVisible`），
+    失败回执或迟到的 Applied 再回滚/提交到 `applied`；`applied` 与播放记录仍只在
+    `OnSubtitleApplied` 之后更新。上文「收到 Applied 前不把新轨标为可见」的表述按此更正。
+  - Auto 兜底命中 HLS 合成旁路流时，`OnSubtitleApplied` 带回的 index 是 demux 内部号
+    （`9000+`），不是服务端轨号：UI 找不到同号列表轨时保持 `Auto`，不把它写成
+    `Embedded{guid="", streamId=9000}`，重开/换档继续由 Auto 动态兜底。
+  - 实现方影响：仅 `ui/screens/PlayerScreen.cpp`（`ResolveActualSubtitleTarget`）与屏幕自检；
+    契约签名不变。

@@ -12,6 +12,7 @@
 
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/StringUtils.h"
+#include "kodi/input/Url.h"
 
 #include <algorithm>
 #include <cmath>
@@ -185,6 +186,53 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
     for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
       AddStream(static_cast<int>(i));
   }
+
+  // 主清单剥离后的字幕 rendition（issue #48）：ffmpeg 已经看不到它们，这里按 rendition
+  // 顺序合成 STREAM_SUBTITLE 流占位。流本身不产生包（包来自独立的 HLS 字幕旁路），
+  // 但 UI 选轨（uniqueId）与播放层 OpenDefaultStreams/SelectSubtitleStream 都按流找，
+  // 缺了它们就会一直报「找不到该字幕流」。
+  for (size_t i = 0; i < m_hlsSubtitleRenditions.size(); ++i)
+  {
+    const HlsSubtitleRendition& rend = m_hlsSubtitleRenditions[i];
+    const int uniqueId = kHlsSubtitleStreamBase + static_cast<int>(i);
+    auto* st = new CDemuxStream();
+    st->type = STREAM_SUBTITLE;
+    st->codec = AV_CODEC_ID_WEBVTT;
+    st->uniqueId = uniqueId;
+    st->demuxerId = m_demuxerId;
+    st->source = STREAM_SOURCE_DEMUX;
+    // ffmpeg webvtt demuxer 的包只有 cue 文本、无时间行，需要该标志驱动 InitDecoderCue；
+    // 旁路里的 .vtt 是完整文本（走时间行 + X-TIMESTAMP-MAP），但置位无副作用，
+    // 与 AddStream 对 WEBVTT 的处理保持一致。
+    st->flags = static_cast<StreamFlags>(static_cast<int>(st->flags) |
+                                         static_cast<int>(FLAG_WEBVTT_DATA_PACKETS));
+    st->language = rend.language.empty() ? "und" : rend.language;
+    st->name = rend.name;
+    st->codecName = "webvtt";
+    m_streams[uniqueId] = st;
+    CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::CreateStreams - synthetic HLS subtitle stream {} ({})",
+              uniqueId, KodiInput::RedactUrl(rend.uri));
+  }
+}
+
+std::string CDVDDemuxFFmpeg::GetHlsSubtitlePlaylistUrl(int uniqueId) const
+{
+  const int index = uniqueId - kHlsSubtitleStreamBase;
+  if (index < 0 || static_cast<size_t>(index) >= m_hlsSubtitleRenditions.size())
+    return std::string();
+  return m_hlsSubtitleRenditions[static_cast<size_t>(index)].uri;
+}
+
+double CDVDDemuxFFmpeg::GetStartTimeUs() const
+{
+  // 与 ConvertTimestamp 里的 starttime 同式：mpegts 走 m_startTime（秒），
+  // 其余容器走 AVFormatContext::start_time（AV_TIME_BASE 单位）；都没有就是 0。
+  if (m_checkTransportStream)
+    return m_startTime * DVD_TIME_BASE;
+  if (m_pFormatContext &&
+      m_pFormatContext->start_time != static_cast<int64_t>(AV_NOPTS_VALUE))
+    return static_cast<double>(m_pFormatContext->start_time);
+  return 0.0;
 }
 
 // 对应 DVDDemuxFFmpeg.cpp:1589-1596
@@ -338,6 +386,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
       // 字幕流要列出来（player 的选流逻辑要看到它）；解码与渲染在 player/render 一侧
       stream = new CDemuxStream();
       stream->type = STREAM_SUBTITLE;
+      // ffmpeg webvtt demuxer 的包只有 cue 文本（无签名、无时间行），
+      // 解码器要靠包的 dts/duration 取时间（Kodi e902da5fb0）
+      if (pStream->codecpar->codec_id == AV_CODEC_ID_WEBVTT)
+      {
+        stream->flags = static_cast<StreamFlags>(static_cast<int>(stream->flags) |
+                                                 FLAG_WEBVTT_DATA_PACKETS);
+      }
       break;
     }
     case AVMEDIA_TYPE_ATTACHMENT:
@@ -375,6 +430,9 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
   stream->source = STREAM_SOURCE_DEMUX;
   stream->pPrivate = pStream;
   stream->demuxerId = m_demuxerId;
+  // disposition 与 Upper-level 置的标志按位或，不能整体覆盖（会清掉 FLAG_WEBVTT_DATA_PACKETS）
+  stream->flags = static_cast<StreamFlags>(static_cast<int>(stream->flags) |
+                                           static_cast<int>(pStream->disposition));
 
   AVDictionaryEntry* langTag = av_dict_get(pStream->metadata, "language", nullptr, 0);
   if (!langTag)

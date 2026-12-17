@@ -41,4 +41,12 @@ int Replace(std::string& str, const std::string& oldStr, const std::string& newS
 // CDVDOverlayCodecSSA 用它把 ASS 包按行切开。返回值写入 tokens，函数无返回。
 void Tokenize(const std::string& input, std::vector<std::string>& tokens,
               const std::string& delimiters);
+
+// Kodi StringUtils::Split：按「整串分隔符」切分，连续分隔符产出空串（与 Tokenize 不同）；
+// 空输入返回空 vector（Kodi SplitTo 同语义）。
+// WebVTT 处理器切 CSS 选择器 / class 列表要用。
+std::vector<std::string> Split(const std::string& input, const std::string& delimiter);
+
+// Kodi StringUtils::CompareNoCase：<0 / 0 / >0（WebVTT 颜色名匹配用）。
+int CompareNoCase(const std::string& str1, const std::string& str2);
 } // namespace StringUtils

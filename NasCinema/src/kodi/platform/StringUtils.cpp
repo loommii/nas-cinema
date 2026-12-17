@@ -97,4 +97,47 @@ void Tokenize(const std::string& input, std::vector<std::string>& tokens,
     dataPos = input.find_first_not_of(delimiters, nextDelimPos);
   }
 }
+
+// Kodi StringUtils::Split：按「单个分隔符串」切分，与 Tokenize 的字符集合语义不同 ——
+// 连续分隔符会产出空串（WebVTT 用 `Split(line, ',')` 切 CSS 选择器与 `Split(x, ".")` 切 class）。
+std::vector<std::string> Split(const std::string& input, const std::string& delimiter)
+{
+  std::vector<std::string> tokens;
+  if (input.empty())
+    return tokens; // 与 Kodi SplitTo 一致：空输入返回空结果，不是 {""}
+  if (delimiter.empty())
+  {
+    tokens.push_back(input);
+    return tokens;
+  }
+  std::string::size_type start = 0;
+  for (;;)
+  {
+    const std::string::size_type pos = input.find(delimiter, start);
+    if (pos == std::string::npos)
+    {
+      tokens.push_back(input.substr(start));
+      break;
+    }
+    tokens.push_back(input.substr(start, pos - start));
+    start = pos + delimiter.size();
+  }
+  return tokens;
+}
+
+// Kodi StringUtils::CompareNoCase：返回 <0 / 0 / >0（这里按字节小写比较，足够 WebVTT 颜色名用）。
+int CompareNoCase(const std::string& str1, const std::string& str2)
+{
+  const std::string::size_type len = std::min(str1.size(), str2.size());
+  for (std::string::size_type i = 0; i < len; ++i)
+  {
+    const int c1 = std::tolower(static_cast<unsigned char>(str1[i]));
+    const int c2 = std::tolower(static_cast<unsigned char>(str2[i]));
+    if (c1 != c2)
+      return c1 < c2 ? -1 : 1;
+  }
+  if (str1.size() == str2.size())
+    return 0;
+  return str1.size() < str2.size() ? -1 : 1;
+}
 } // namespace StringUtils
