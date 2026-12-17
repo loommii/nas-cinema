@@ -70,9 +70,7 @@ public:
     m_langNames.clear();
     m_selectedAudio = -1;
     m_userPickedAudio = false;
-    m_rememberedMediaGuid.clear();
-    m_rememberedAudioGuid.clear();
-    m_rememberedSubtitleGuid.clear();
+    ResetRememberedTrackGuids();
     // 字幕选择不在这里复位：唯一来源是会话字幕覆盖（`watched.SubtitleChoice(guid)`），
     // 跨屏存活，只有 `WatchedState::Clear()`（退出登录/换服务器）才清。
     m_subtitleChoice = ctx.watched.SubtitleChoice(m_guid);
@@ -161,16 +159,26 @@ public:
 
   // 生效字幕选择（单一判定：标签、面板勾选、打开焦点、起播参数全部走这里）。
   // 输入是原始会话覆盖（可能为空/未知 guid），输出归一成两种形态：
-  //   · `_no_display_`      = 关闭（覆盖是关闭哨兵，或根本没有字幕轨）；
-  //   · 轨列表里某条的 guid = 覆盖命中该轨；覆盖为空或未知 guid 时回落第一条真实轨
+  //   · `_no_display_`      = 关闭（覆盖是关闭哨兵，或没有任何带 guid 的字幕轨）；
+  //   · 轨列表里某条的 guid = 覆盖命中该轨；覆盖为空或未知 guid 时回落第一条带 guid 的真实轨
   //                            （与 `EffectiveOption` 的回落一致，避免面板零勾选）。
+  // 空 guid 的畸形轨不参与回落（跳过取第一条有 guid 的轨；全空 guid 按关闭处理），
+  // 否则会出现「面板勾选为 -1、标签却取到 front() 语言名」的各视图不一致。
   std::string EffectiveSubtitleChoice(std::string const& raw) const
   {
-    if (m_streams.subtitleOptions.empty()) return kCloseSubtitleGuid;
+    const std::string* firstReal = nullptr;
+    for (const auto& option : m_streams.subtitleOptions)
+    {
+      if (!option.guid.empty())
+      {
+        firstReal = &option.guid;
+        break;
+      }
+    }
+    if (!firstReal) return kCloseSubtitleGuid;
     if (raw == kCloseSubtitleGuid) return raw;
     if (SubtitleIndexForGuid(raw) >= 0) return raw;
-    const std::string& first = m_streams.subtitleOptions.front().guid;
-    return first.empty() ? std::string() : first;
+    return *firstReal;
   }
 
   // 作为当前显示/勾选/起播依据的选择：覆盖（本屏镜像）或详情条目覆盖（剧集回落的来源）。
@@ -848,6 +856,7 @@ public:
            " loading=" + (m_loading ? "1" : "0") + " picker=" + std::to_string(m_picker) +
            " pickerChecks=" + std::to_string(pickerChecks) +
            " subclosed=" + (SubtitleClosed() ? "1" : "0") +
+           " subsummary=" + Narrow(SubtitleSummary()) +
            // 主按钮文案（「播放 / 继续播放 / 第 N 集」）：自测据此断言续播判据。
            " playLabel=" + Narrow(BuildPlayLabel(m_detail));
   }
@@ -1117,6 +1126,10 @@ private:
 
   std::wstring SubtitleSummary() const
   {
+    // 关闭字幕时编码名已无意义（用户看不到字幕），不再拼首轨 codec；完全没有字幕轨
+    // 时保持原来的「无」。
+    if (SubtitleClosed() && (!m_streams.subtitleOptions.empty() || !m_streams.subtitleCodec.empty()))
+      return L"关闭字幕";
     // 编码名也取生效项：否则换轨后会出现「荷兰语 · subrip」这种半新半旧的组合。
     StreamOption const* option =
         EffectiveOption(m_streams.subtitleOptions, SubtitleSelectedIndex());
@@ -1283,6 +1296,14 @@ private:
     }
   }
 
+  // 服务端记忆的轨 guid（`play/info` 回包）：进页与重试都清掉，两处共用一份复位。
+  void ResetRememberedTrackGuids()
+  {
+    m_rememberedMediaGuid.clear();
+    m_rememberedAudioGuid.clear();
+    m_rememberedSubtitleGuid.clear();
+  }
+
   // 官方详情页的错误态「重试」：清空本轮数据后重新拉 item（电影页还会补 person/stream）。
   void Reload()
   {
@@ -1293,6 +1314,13 @@ private:
     m_actors.clear();
     m_episodes.clear();
     m_streams = MediaStreams{};
+    // 与 `OnEnter` 同口径复位服务端记忆与音频选择（共用同一个函数，避免以后一边加字段
+    // 另一边漏掉）：`Reload` 现在只从首屏加载失败的错误态进入（此时这些字段必为空），
+    // 但留旧值会让以后新加的调用点在 `LoadStreams` 回包时把旧记忆当作字幕覆盖的种子
+    // （`SeedSubtitleChoiceFromMemory`）。
+    m_selectedAudio = -1;
+    m_userPickedAudio = false;
+    ResetRememberedTrackGuids();
     // epoch 已自增，旧回调会在存活检查处丢弃；序号从 0 重起是安全的。
     m_streamsSeq = 0;
     m_streamsAcceptedSeq = 0;
@@ -1511,15 +1539,17 @@ private:
     const IWatchedState& watched = Host().Context().watched;
     std::string raw = watched.SubtitleChoice(params.guid);
     if (raw.empty()) raw = m_subtitleChoice;
-    if (m_streams.subtitleOptions.empty())
+    const std::string choice = EffectiveSubtitleChoice(raw);
+    if (choice == kCloseSubtitleGuid)
     {
-      // 轨列表还没到或确实没有字幕轨：只有明确的关闭才上报哨兵；其余不传，
-      // 交给 `play/info` 回落到服务端记忆（不能把未知旧 guid 当有效轨发出去，
-      // 也不能把「还没加载完」误判成关闭）。
-      if (raw == kCloseSubtitleGuid) params.extra.push_back({"subtitle", kCloseSubtitleGuid});
+      // 归一结果是关闭：显式选了关闭，或轨列表有轨但全是无 guid 的畸形轨（详情页显示
+      // 关闭，起播也用哨兵，两边一致）。轨列表为空（还没到或确实没有字幕轨）时只有
+      // 明确的关闭才上报哨兵，其余不传，交给 `play/info` 回落到服务端记忆（不能把
+      // 未知旧 guid 当有效轨发出去，也不能把「还没加载完」误判成关闭）。
+      if (raw == kCloseSubtitleGuid || !m_streams.subtitleOptions.empty())
+        params.extra.push_back({"subtitle", kCloseSubtitleGuid});
       return;
     }
-    const std::string choice = EffectiveSubtitleChoice(raw);
     if (!choice.empty()) params.extra.push_back({"subtitle", choice});
   }
 

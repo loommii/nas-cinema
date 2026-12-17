@@ -371,7 +371,7 @@ int RunHlsPlaylistStripSelfTest()
     CFakePlaylistInput seekFail("http://h:1/preset.m3u8", serverMaster, -1, 4096, true);
     Check(!ReadHlsPlaylistForStrip(seekFail, out) && out.empty(),
           "preread: Seek back failure rejects the playlist");
-    // Seek 失败时流位置停在预读推进到的位置：调用方不应再把它当真清单读（已知限制）。
+    // Seek 失败时流位置停在预读推进到的位置：调用方会退回原输入继续使用（已知限制）。
     Check(seekFail.Seek(0, SEEK_CUR) > 0,
           "preread: Seek back failure leaves position advanced (documented limitation)");
 

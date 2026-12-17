@@ -221,13 +221,21 @@ public:
     m_prefVideoGuid = params.Get("video");
     m_prefAudioGuid = params.Get("audio");
     m_prefSubtitleGuid = params.Get("subtitle");
+    m_sessionSubtitleChoice.clear();
     // 会话内字幕覆盖（播放页退出时写入）作为缺省：TV/季详情等入口不经过
     // DetailScreen::AttachStreamChoice，不能把旧选择带回来（issue #56）。
     // 入口参数已带字幕时不再覆盖 —— 那是详情页刚手选或已换算过的会话选择。
+    // 关闭哨兵本身有效、直接进 play/info；其余 guid 可能是已失效的旧轨（如外挂轨被
+    // 服务端删除），入口阶段没有轨列表可校验，先存候选、等 stream/list 回来在
+    // `MaybeResolveInitialSubtitle` 按列表匹配后再生效，不把未知 guid 发进 play/info
+    // （issue #58 第 3 条）。
     if (m_prefSubtitleGuid.empty() && !m_guid.empty())
     {
       const std::string sessionChoice = ctx.watched.SubtitleChoice(m_guid);
-      if (!sessionChoice.empty()) m_prefSubtitleGuid = sessionChoice;
+      if (sessionChoice == kCloseSubtitleGuid)
+        m_prefSubtitleGuid = sessionChoice;
+      else if (!sessionChoice.empty())
+        m_sessionSubtitleChoice = sessionChoice;
     }
     m_endPanel = false;
     m_endHasNext = false;
@@ -1227,13 +1235,33 @@ public:
     bool notifyBadMemory = false;
     if (m_subtitleLoadFailed || !listCurrent)
     {
+      // 轨列表不可用：候选无法校验，一并丢弃（避免残留在下一次重试规划时被采用）。
+      m_sessionSubtitleChoice.clear();
       chosen = ui::SubtitleTarget::Auto();
       FnTv::Log("UI 播放：字幕信息不可用（wanted=%s）→ Auto 兜底",
                 m_subtitleGuidFromServer.c_str());
     }
     else
     {
-      const std::string& wanted = m_subtitleGuidFromServer;
+      // 会话字幕覆盖候选（入口只存了非哨兵 guid）：按当前轨列表校验，命中才作为
+      // 起播期望，否则忽略并回到服务端记忆/默认规则（issue #58 第 3 条）。
+      std::string wanted = m_subtitleGuidFromServer;
+      if (!m_sessionSubtitleChoice.empty())
+      {
+        bool known = false;
+        for (const auto& track : m_subtitleTracks)
+          if (track.guid == m_sessionSubtitleChoice)
+          {
+            known = true;
+            break;
+          }
+        if (known)
+          wanted = m_sessionSubtitleChoice;
+        else
+          FnTv::Log("UI 播放：会话字幕覆盖 %s 不在当前轨列表，忽略",
+                    m_sessionSubtitleChoice.c_str());
+      }
+      m_sessionSubtitleChoice.clear();
       if (wanted == kCloseSubtitleGuid)
       {
         chosen = ui::SubtitleTarget::Closed();
@@ -6253,6 +6281,9 @@ private:
   std::string m_prefVideoGuid;
   std::string m_prefAudioGuid;
   std::string m_prefSubtitleGuid;
+  // 会话字幕覆盖里的非哨兵 guid（入口 params 未带字幕时读取）：入口阶段没有轨列表，
+  // 先存这里，等 `MaybeResolveInitialSubtitle` 用当前轨列表校验后再决定是否采用。
+  std::string m_sessionSubtitleChoice;
   // ---- 字幕----
   // 字幕轨列表 = 服务端 `subtitle_streams` + 我们补的「关闭」项。`m_subtitleTracks` 里
   // 只放真实轨（guid 非空），关闭项用 `kCloseSubtitleGuid` 这个哨兵表示（官方

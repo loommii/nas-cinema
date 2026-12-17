@@ -347,9 +347,9 @@ bool LooksLikeHlsPlaylistUrl(const std::string& name)
 // 读完回到起点。返回 false = 不是主清单、没有可剥的 rendition，或预读失败
 // （读错误 / 超过上限 / Seek 复位失败）。
 // 【限制】Seek(0) 失败时回不到起点（流位置停在预读推进到的位置，且拿不到可靠的原位置
-// 可用于恢复），调用方不应再继续使用该输入流。`CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions`
-// 此时只是退回原清单交给 ffmpeg —— 对可 seek 流（如 206）说明服务端异常，ffmpeg 探测大概率
-// 失败；200 流本来 seek 就是「重开 + 丢弃到 0」，重开失败才走到这里。
+// 可用于恢复），流从当前位置继续读并不是清单开头。当前调用方 `CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions`
+// 在此情况下只是退回原输入交给 ffmpeg —— 对可 seek 流（如 206）说明服务端异常，ffmpeg 探测
+// 大概率失败；200 流本来 seek 就是「重开 + 丢弃到 0」，重开失败才走到这里。
 // 【只对 .m3u8 做】直连 media/range 是大文件（GB 级 mp4），预读 2 MB 会让服务端多收
 // 一批 Range 请求；它本来就不是清单，按 URL 后缀先挡掉（本地夹具 / 服务端都是 preset.m3u8）。
 // 【不要求输入可 seek】服务端对 .m3u8 返回 200（不是 206），HttpInputStream 会因此
@@ -401,10 +401,11 @@ bool ReadHlsPlaylistForStrip(IInputStream& input, std::string& original)
   }
   if (input.Seek(0, SEEK_SET) < 0)
   {
-    // 位置回不到 0 了：调用方不能把这份输入当「原清单从头读」，这里明确记下来。
+    // 位置回不到 0 了：调用方拿到 false 后会按原输入继续，流位置已前进（已知限制，
+    // 见 `TryStripHlsSubtitleRenditions` 注释）。这里明确记下来便于排障。
     CLog::Log(LOGWARNING,
               "CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions - seek back after pre-read failed "
-              "({}), input left at an advanced position (caller must not reuse it)",
+              "({}), input position left advanced (caller falls back to original input)",
               KodiInput::RedactUrl(name));
     return false;
   }
