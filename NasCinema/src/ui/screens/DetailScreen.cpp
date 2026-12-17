@@ -39,6 +39,10 @@ namespace
 // （44+36+上下 12）也是 92。
 constexpr float kPickerRowH = 92.0f;
 
+// 「关闭字幕」的哨兵 guid（官方 `CLOSE_SUBTITLE_RECORD_GUID`）：详情页手选关闭与播放页
+// 退出同步都往会话字幕覆盖写它，详情页再从这里推导勾选态/标签/起播参数。
+constexpr char const* kCloseSubtitleGuid = "_no_display_";
+
 class DetailScreen final : public Screen, public ScreenProbe
 {
 public:
@@ -64,14 +68,14 @@ public:
     m_poster.reset();
     m_lastFocus.clear();
     m_langNames.clear();
-    m_selectedSubtitle = -1;
     m_selectedAudio = -1;
-    m_subtitleClosed = false;
-    m_userPickedSubtitle = false;
     m_userPickedAudio = false;
     m_rememberedMediaGuid.clear();
     m_rememberedAudioGuid.clear();
     m_rememberedSubtitleGuid.clear();
+    // 字幕选择不在这里复位：唯一来源是会话字幕覆盖（`watched.SubtitleChoice(guid)`），
+    // 跨屏存活，只有 `WatchedState::Clear()`（退出登录/换服务器）才清。
+    m_subtitleChoice = ctx.watched.SubtitleChoice(m_guid);
     // 轨列表的加载序号随会话复位（与 epoch 同步）：重进页面时若沿用上一轮的已接受序号，
     // 新一轮的 1 号请求会被旧的高水位挡住。
     m_streamsSeq = 0;
@@ -114,6 +118,9 @@ public:
   // 事件同职责）。不重新请求，避免丢失滚动位置与已选的音轨/字幕。
   void OnResume(ScreenContext& ctx) override
   {
+    // 字幕选择跟详情回包无关（键是 m_guid），先同步，避免回包还没到时返回丢了选择。
+    SyncSubtitleChoiceFromSession(ctx);
+    m_watchedRevision = ctx.watched.Revision();
     if (m_detail.guid.empty()) return;
     const bool watched = ctx.watched.Resolve(m_detail.guid, m_detail.watched);
     if (watched != m_detail.watched)
@@ -126,8 +133,66 @@ public:
     // 先用播放页留下的进度覆盖立刻更新按钮文案（不等网络回包，也不怕回包抢在最后
     // 一次 play/record 落库前返回）；GET 回来后只作校正（评审 #8）。
     ApplyProgressOverlay(ctx);
-    m_watchedRevision = ctx.watched.Revision();
     RefreshResumeProgress();
+  }
+
+  // 字幕选择的唯一权威是会话字幕覆盖：详情页手选与播放页退出同步都写它（
+  // `IWatchedState::SetSubtitleChoice`），本屏只读不另存，避免旧内存盖回会话里的新选择
+  // （issue #56 评审 Blocker：从人物页/全部剧集返回也会走 OnResume，不能在这里复位手选）。
+  // 每次 `OnResume` 与每帧 `Frame` 各对齐一次。键用 `m_guid`（OnEnter 就已知，不依赖
+  // 详情回包 `m_detail` 是否已到）。
+  void SyncSubtitleChoiceFromSession(ScreenContext& ctx)
+  {
+    if (m_guid.empty())
+    {
+      m_subtitleChoice.clear();
+      return;
+    }
+    m_subtitleChoice = ctx.watched.SubtitleChoice(m_guid);
+  }
+
+  void CommitSubtitleChoice(ScreenContext& ctx, std::string const& subtitleGuid)
+  {
+    if (m_guid.empty() || subtitleGuid.empty()) return;
+    ctx.watched.SetSubtitleChoice(m_guid, subtitleGuid);
+    SyncSubtitleChoiceFromSession(ctx);
+    FnTv::Log("UI 详情：手选字幕写入会话覆盖 %s", subtitleGuid.c_str());
+  }
+
+  // 生效字幕选择（单一判定：标签、面板勾选、打开焦点、起播参数全部走这里）。
+  // 输入是原始会话覆盖（可能为空/未知 guid），输出归一成两种形态：
+  //   · `_no_display_`      = 关闭（覆盖是关闭哨兵，或根本没有字幕轨）；
+  //   · 轨列表里某条的 guid = 覆盖命中该轨；覆盖为空或未知 guid 时回落第一条真实轨
+  //                            （与 `EffectiveOption` 的回落一致，避免面板零勾选）。
+  std::string EffectiveSubtitleChoice(std::string const& raw) const
+  {
+    if (m_streams.subtitleOptions.empty()) return kCloseSubtitleGuid;
+    if (raw == kCloseSubtitleGuid) return raw;
+    if (SubtitleIndexForGuid(raw) >= 0) return raw;
+    const std::string& first = m_streams.subtitleOptions.front().guid;
+    return first.empty() ? std::string() : first;
+  }
+
+  // 作为当前显示/勾选/起播依据的选择：覆盖（本屏镜像）或详情条目覆盖（剧集回落的来源）。
+  std::string EffectiveSubtitleChoice() const
+  {
+    return EffectiveSubtitleChoice(m_subtitleChoice);
+  }
+
+  bool SubtitleClosed() const { return EffectiveSubtitleChoice() == kCloseSubtitleGuid; }
+
+  int SubtitleIndexForGuid(std::string const& guid) const
+  {
+    if (guid.empty() || guid == kCloseSubtitleGuid) return -1;
+    for (size_t i = 0; i < m_streams.subtitleOptions.size(); ++i)
+      if (m_streams.subtitleOptions[i].guid == guid) return static_cast<int>(i);
+    return -1;
+  }
+
+  int SubtitleSelectedIndex() const
+  {
+    const std::string choice = EffectiveSubtitleChoice();
+    return choice.empty() ? -1 : SubtitleIndexForGuid(choice);
   }
 
   // 本次会话内的进度覆盖：播放页退出/上报时写入，优先级高于服务端 `item/{guid}`。
@@ -198,6 +263,9 @@ public:
         if (overlay >= 0) m_detail.watchedSec = overlay;
       }
     }
+    // 字幕选择是会话覆盖层里的另一条状态（不推进 watched revision）：每帧对齐一次，
+    // 别处（播放页退出/另一屏）写入后下一帧立即反映。
+    SyncSubtitleChoiceFromSession(ctx);
     m_clock += dtSeconds;
     m_page.Begin(dtSeconds, Metrics());
     m_pickerScroll.Update(dtSeconds);
@@ -394,15 +462,19 @@ public:
                         {
                           // 「关闭字幕」= 用哨兵 `_no_display_` 上报（官方
                           // `VideoDataController.CLOSE_SUBTITLE_RECORD_GUID`）。
-                          m_subtitleClosed = true;
-                          m_selectedSubtitle = -1;
-                          m_userPickedSubtitle = true;
+                          CommitSubtitleChoice(Host().Context(), kCloseSubtitleGuid);
                         }
                         else if (m_picker == 1)
                         {
-                          m_subtitleClosed = false;
-                          m_selectedSubtitle = static_cast<int>(index) - (hasCloseItem ? 1 : 0);
-                          m_userPickedSubtitle = true;
+                          const int optionIndex =
+                              static_cast<int>(index) - (hasCloseItem ? 1 : 0);
+                          if (optionIndex >= 0 &&
+                              optionIndex < static_cast<int>(m_streams.subtitleOptions.size()) &&
+                              !m_streams.subtitleOptions[static_cast<size_t>(optionIndex)]
+                                   .guid.empty())
+                            CommitSubtitleChoice(
+                                Host().Context(),
+                                m_streams.subtitleOptions[static_cast<size_t>(optionIndex)].guid);
                         }
                         else
                         {
@@ -687,11 +759,12 @@ public:
                   Rect{m_pickerRect.x + 107.0f, m_pickerRect.y, 346.0f, 59.0f}, title);
       const auto& options =
           (m_picker == 1) ? m_streams.subtitleOptions : m_streams.audioOptions;
-      const int selectedIndex = (m_picker == 1) ? m_selectedSubtitle : m_selectedAudio;
+      const int selectedIndex = (m_picker == 1) ? SubtitleSelectedIndex() : m_selectedAudio;
       // 列表超出面板时内部滚动（官方 `TrBoxListRecyclerView`），必须裁剪，
       // 否则行会画到面板外、盖住标题和背景。
       dc.PushClip(m_pickerListRect);
       const bool hasCloseItem = (m_picker == 1);
+      const bool subtitleClosed = SubtitleClosed();
       // 「关闭字幕」固定第一行（官方 `h0()` 同）。有真实轨时也照画。
       if (hasCloseItem)
       {
@@ -699,7 +772,7 @@ public:
         const bool focused = Host().Focus().IsFocused("detail-pick-0");
         if (focused) dc.FillRoundedRect(row, 12.0f, style::bgTabFocus);
         const Color ink = focused ? style::textTitleFix : style::textTitle;
-        if (m_subtitleClosed)
+        if (subtitleClosed)
         {
           IconStyle check;
           check.size = 32.0f;
@@ -721,7 +794,7 @@ public:
         // 「关闭字幕」标志只属于字幕面板：音频面板共用这段渲染，若也受它门控，
         // 关过字幕再开音频面板就一条勾都没有（看不出当前音轨）。
         const bool active =
-            (m_picker != 1 || !m_subtitleClosed) && (static_cast<int>(i) == selectedIndex);
+            (m_picker != 1 || !subtitleClosed) && (static_cast<int>(i) == selectedIndex);
         if (active)
         {
           IconStyle check;
@@ -758,13 +831,13 @@ public:
     {
       const auto& options =
           (m_picker == 1) ? m_streams.subtitleOptions : m_streams.audioOptions;
-      const int selectedIndex = (m_picker == 1) ? m_selectedSubtitle : m_selectedAudio;
-      const bool closeChecked = (m_picker == 1) && m_subtitleClosed;
+      const int selectedIndex = (m_picker == 1) ? SubtitleSelectedIndex() : m_selectedAudio;
+      const bool closeChecked = (m_picker == 1) && SubtitleClosed();
       if (closeChecked) ++pickerChecks;
       for (size_t i = 0; i < options.size(); ++i)
       {
         const bool active =
-            (m_picker != 1 || !m_subtitleClosed) && (static_cast<int>(i) == selectedIndex);
+            (m_picker != 1 || !SubtitleClosed()) && (static_cast<int>(i) == selectedIndex);
         if (active) ++pickerChecks;
       }
     }
@@ -774,7 +847,7 @@ public:
            (m_detail.watched ? "1" : "0") +
            " loading=" + (m_loading ? "1" : "0") + " picker=" + std::to_string(m_picker) +
            " pickerChecks=" + std::to_string(pickerChecks) +
-           " subclosed=" + (m_subtitleClosed ? "1" : "0") +
+           " subclosed=" + (SubtitleClosed() ? "1" : "0") +
            // 主按钮文案（「播放 / 继续播放 / 第 N 集」）：自测据此断言续播判据。
            " playLabel=" + Narrow(BuildPlayLabel(m_detail));
   }
@@ -823,8 +896,9 @@ private:
     // 所以真实轨下标要 +1。选项还没注册时由 pending 在下一帧落下。
     if (kind == 1)
     {
-      Host().Focus().SetFocusById(m_subtitleClosed ? "detail-pick-0"
-                                                   : "detail-pick-" + std::to_string(m_selectedSubtitle + 1));
+      const int selected = SubtitleSelectedIndex();
+      Host().Focus().SetFocusById(SubtitleClosed() ? "detail-pick-0"
+                                                   : "detail-pick-" + std::to_string(selected + 1));
     }
     else
     {
@@ -990,8 +1064,9 @@ private:
   // 用户换轨后框上要立刻反映，不能一直显示服务端默认轨的 `m_streams.*Language`。
   std::wstring SubtitleLabel() const
   {
-    if (m_subtitleClosed || m_streams.subtitleOptions.empty()) return L"关闭字幕";
-    StreamOption const* option = EffectiveOption(m_streams.subtitleOptions, m_selectedSubtitle);
+    if (SubtitleClosed()) return L"关闭字幕";
+    StreamOption const* option =
+        EffectiveOption(m_streams.subtitleOptions, SubtitleSelectedIndex());
     const std::string code = option ? option->languageName : std::string();
     if (code.empty()) return L"关闭字幕";
     if (IsUnknownLanguage(code)) return L"未知字幕";
@@ -1043,7 +1118,8 @@ private:
   std::wstring SubtitleSummary() const
   {
     // 编码名也取生效项：否则换轨后会出现「荷兰语 · subrip」这种半新半旧的组合。
-    StreamOption const* option = EffectiveOption(m_streams.subtitleOptions, m_selectedSubtitle);
+    StreamOption const* option =
+        EffectiveOption(m_streams.subtitleOptions, SubtitleSelectedIndex());
     const std::string codec = option ? option->codecName : m_streams.subtitleCodec;
     if (codec.empty()) return L"无";
     return SubtitleLabel() + L" " + Wide(UpperAscii(codec));
@@ -1098,13 +1174,16 @@ private:
             FnTv::Log("UI 详情：流信息 视频=%s 音频=%d 字幕=%d（seq=%u media=%s）",
                       m_streams.videoCodec.c_str(), m_streams.audioCount,
                       m_streams.subtitleCount, seq, m_streams.mediaGuid.c_str());
+            // 轨列表可能晚于 play/info 到达：到了再尝试用记忆值种覆盖（未知 guid 不种）。
+            SeedSubtitleChoiceFromMemory(Host().Context(), m_rememberedSubtitleGuid);
             ApplyRememberedSelection();
           });
         });
   }
 
-  // 把 `play/info` 记住的 guid 落成面板下标。两条异步线（play/info 与 stream/list）
-  // 到齐才执行一次；用户手动选过（`m_userPicked*`）就不再覆盖。
+  // 把 `play/info` 记住的音轨 guid 落成面板下标。两条异步线（play/info 与 stream/list）
+  // 到齐才执行一次；用户手动选过（`m_userPickedAudio`）就不再覆盖。
+  // 字幕不走这里：字幕选择由会话覆盖层统一承载（见 `SyncSubtitleChoiceFromSession`）。
   void ApplyRememberedSelection()
   {
     if (!m_userPickedAudio && m_selectedAudio < 0 && !m_rememberedAudioGuid.empty())
@@ -1113,22 +1192,6 @@ private:
         if (m_streams.audioOptions[i].guid == m_rememberedAudioGuid)
         {
           m_selectedAudio = static_cast<int>(i);
-          break;
-        }
-    }
-    if (!m_userPickedSubtitle && m_selectedSubtitle < 0 && !m_subtitleClosed &&
-        !m_rememberedSubtitleGuid.empty())
-    {
-      // 服务端记住的是 `_no_display_` = 上次是「关闭字幕」。
-      if (m_rememberedSubtitleGuid == "_no_display_")
-      {
-        m_subtitleClosed = true;
-        return;
-      }
-      for (size_t i = 0; i < m_streams.subtitleOptions.size(); ++i)
-        if (m_streams.subtitleOptions[i].guid == m_rememberedSubtitleGuid)
-        {
-          m_selectedSubtitle = static_cast<int>(i);
           break;
         }
     }
@@ -1159,16 +1222,36 @@ private:
             if (!token->alive || epoch != m_epoch || guid != m_guid) return;
             if (!result.transportOk || result.code != 0) return;
             m_rememberedAudioGuid = play.audioGuid;
+            // 会话字幕覆盖为空时才用服务端记忆做种子：覆盖（播放页退出写入 / 本页手选）
+            // 已经存在时它才是权威，旧记忆不能盖回去（issue #56）。记忆值先存下，
+            // 轨列表若还没到，等 `LoadStreams` 回包后再试（见 `SeedSubtitleChoiceFromMemory`）。
             m_rememberedSubtitleGuid = play.subtitleGuid;
+            SeedSubtitleChoiceFromMemory(Host().Context(), m_rememberedSubtitleGuid);
             m_rememberedMediaGuid = play.mediaGuid;
             // 记忆的媒体文件可能与预拉时假设的不同：重拉一次按该文件过滤的轨列表。
             if (!play.mediaGuid.empty() && play.mediaGuid != m_streams.mediaGuid)
               LoadStreams(play.mediaGuid);
             ApplyRememberedSelection();
             FnTv::Log("UI 详情：play/info 记住的轨 音频=%s 字幕=%s",
-                      m_rememberedAudioGuid.c_str(), m_rememberedSubtitleGuid.c_str());
+                      m_rememberedAudioGuid.c_str(),
+                      Host().Context().watched.SubtitleChoice(guid).c_str());
           });
         });
+  }
+
+  void SeedSubtitleChoiceFromMemory(ScreenContext& ctx, std::string const& remembered)
+  {
+    if (remembered.empty() || m_guid.empty()) return;
+    if (!ctx.watched.SubtitleChoice(m_guid).empty()) return;
+    // 只种「能落到当前轨上」的值：关闭哨兵，或轨列表里存在的 guid。列表还没到（或
+    // 条目不完整）时先不种，等 `LoadStreams` 回包后再试一次 —— 否则未知旧 guid
+    // 会占住覆盖，详情页显示关闭（空轨）而起播参数却把它原样发出去。
+    if (m_streams.subtitleOptions.empty()) return;
+    const bool valid = remembered == kCloseSubtitleGuid || SubtitleIndexForGuid(remembered) >= 0;
+    if (!valid) return;
+    ctx.watched.SetSubtitleChoice(m_guid, remembered);
+    SyncSubtitleChoiceFromSession(ctx);
+    FnTv::Log("UI 详情：会话字幕覆盖为空，采用 play/info 记忆 %s", remembered.c_str());
   }
 
   void DrawEpisodeCard(IDrawContext& dc, EpisodeItem const& episode, Rect const& rect)
@@ -1404,11 +1487,12 @@ private:
   // 详情页当前生效的流带到播放页（官方 `Yh0.x`：`MoviesViewModel.A/y/z` 就是详情页
   // 解析出的 video/audio/subtitle 三个流，`C2107qN.h0()` 里定的；`PlayerActivity.C()`
   // 原样填进 `PlayInfoRequest`）。
-  // 优先级：用户在本页下拉里点过 → 服务端记住的那条（`play/info` 回包）→ 第一条。
+  // 字幕选择只有一个来源：会话字幕覆盖（播放页退出写入 / 本页手选 / 覆盖为空时由
+  // `play/info` 记忆做种子）。覆盖为空才回落到轨列表第一条。
   // 不拿 `stream/list` 的 `is_default` 当默认：那是文件内默认轨（实测是 eng），
   // 与用户选择无关（见 `LoadRememberedStreams` 的实测记录）。
   // media/video 恒定带上（官方取解析出的那个视频流）。
-  void AttachStreamChoice(ScreenParams& params) const
+  void AttachStreamChoice(ScreenParams& params)
   {
     // media_guid 必须带上：服务端只有在请求里同时有 media_guid 时才采纳
     // audio_guid / subtitle_guid（实测，见 `LoadRememberedStreams` 的注释）。
@@ -1421,17 +1505,22 @@ private:
     if (audio && !audio->guid.empty()) params.extra.push_back({"audio", audio->guid});
     // 「关闭字幕」用哨兵 `_no_display_` 上报（官方 `CLOSE_SUBTITLE_RECORD_GUID`）。
     // 实测：带齐 media_guid 时服务端会回 `_no_display_`（本次不出字幕），但不写库。
-    if (m_subtitleClosed)
+    // 字幕选择只有一个来源：会话字幕覆盖；剧集条目（params.guid 是集 guid）优先用
+    // 本集覆盖，没有再回落到详情条目的覆盖。原始覆盖经 `EffectiveSubtitleChoice`
+    // 归一：关闭 → 哨兵；命中 → 该轨；为空/未知 guid → 第一条真实轨（与详情页显示一致）。
+    const IWatchedState& watched = Host().Context().watched;
+    std::string raw = watched.SubtitleChoice(params.guid);
+    if (raw.empty()) raw = m_subtitleChoice;
+    if (m_streams.subtitleOptions.empty())
     {
-      params.extra.push_back({"subtitle", "_no_display_"});
+      // 轨列表还没到或确实没有字幕轨：只有明确的关闭才上报哨兵；其余不传，
+      // 交给 `play/info` 回落到服务端记忆（不能把未知旧 guid 当有效轨发出去，
+      // 也不能把「还没加载完」误判成关闭）。
+      if (raw == kCloseSubtitleGuid) params.extra.push_back({"subtitle", kCloseSubtitleGuid});
+      return;
     }
-    else
-    {
-      const StreamOption* subtitle =
-          EffectiveOption(m_streams.subtitleOptions, m_selectedSubtitle);
-      if (subtitle && !subtitle->guid.empty())
-        params.extra.push_back({"subtitle", subtitle->guid});
-    }
+    const std::string choice = EffectiveSubtitleChoice(raw);
+    if (!choice.empty()) params.extra.push_back({"subtitle", choice});
   }
 
   // 生效项：下标已定（用户点过，或 `play/info` 记住的 guid 已对上）就用它，
@@ -1562,18 +1651,16 @@ private:
   std::vector<Rect> m_pickerRects;
   // 面板列表的内部滚动（官方 `TrBoxListRecyclerView`）；行数少时不产生偏移。
   ScrollModel m_pickerScroll;
-  int m_selectedSubtitle = -1;
   int m_selectedAudio = -1;
-  // 用户选了列表第一项「关闭字幕」（官方 `close_subtitle` 项）：上报 `_no_display_`。
-  // 服务端实测：带齐 media_guid 时 `play/info` 会回 `_no_display_`（本次不出字幕），
-  // 但不写库 —— 「关闭」不是持久偏好，与官方行为一致。
-  bool m_subtitleClosed = false;
-  // 用户在本页下拉里点过（含点「关闭」语义的项）：之后到达的 `play/info` 不再覆盖。
-  bool m_userPickedSubtitle = false;
+  // 字幕选择的本地镜像：唯一权威是 `IWatchedState::SubtitleChoice(m_guid)`，
+  // 这里只是每帧/OnResume 从覆盖层同步过来供渲染与 B 键回调读取，不单独增删改。
+  // 空串 = 未定（覆盖为空且 `play/info` 记忆还没到），`_no_display_` = 关闭字幕。
+  std::string m_subtitleChoice;
   bool m_userPickedAudio = false;
   // `play/info` 回包里的服务端记忆值（官方 `MoviesViewModel.A/y/z` 的来源）。空 = 还没到。
   std::string m_rememberedMediaGuid;
   std::string m_rememberedAudioGuid;
+  // play/info 回来的字幕记忆：只作「覆盖为空时」的种子候选，轨列表到了才校验并写入。
   std::string m_rememberedSubtitleGuid;
   // ISO639 码 → 中文名（服务端语言表，官方同源）；空 = 还没拉到，退回内置兜底。
   std::map<std::string, std::string> m_langNames;

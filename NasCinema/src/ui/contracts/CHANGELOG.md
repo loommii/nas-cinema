@@ -3,6 +3,25 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-17（字幕，修订上一条语义）`SubtitleChoice` 收敛为字幕选择唯一权威**
+  - 上一条（同日）把 `SetSubtitleChoice` 定位为「播放页离开时记录」；现修订为：它是字幕选择的
+    **唯一权威**（含关闭哨兵 `_no_display_`）。写方有两处 —— 播放页 `OnLeave` 写入本会话实际
+    生效的选择，详情页手选立即写入；覆盖为空时 `play/info` 的服务端记忆作为种子写入一次。
+    详情页不再另存选中的下标/关闭标记，标签、面板勾选、打开焦点、起播参数都由它推导；
+    `OnResume` 不再复位手选（从人物页/全部剧集返回也保持手选）。修复审查 Blocker：
+    `ApplySessionSubtitleChoice` 在任意 `OnResume` 把手选字幕复位回旧覆盖。
+  - 实现方影响：`host/WatchedState::SetSubtitleChoice` 不推进 `Revision()`（那是「已看」过滤
+    条件用的），`Clear()` 一并清理；默认实现不变（no-op/空串），fake 无需改动。
+
+- **2026-12-17（字幕）`IWatchedState` 新增会话内字幕选择覆盖（additive、带默认实现）**
+  - `SetSubtitleChoice(guid, subtitleGuid)` / `SubtitleChoice(guid)`：播放页离开时按条目
+    guid 记录本会话实际生效的字幕选择（关闭 = `_no_display_`），详情页返回/再起播时优先于
+    `play/info` 的旧记忆。修复 issue #56（关闭字幕后退出播放页，详情再起播恢复旧内嵌字幕）：
+    详情屏常驻实例的旧值此前会作为 `play/info` 请求参数把关闭状态盖回去，且播完不补发
+    `play/record` 时服务端可能仍是旧值；此覆盖不依赖服务端落库。
+  - 实现方影响：`host/WatchedState` 已实现并在 `Clear()` 时一并清理；两个 fake（
+    `ScreensSelfCheck` 等）无需改动（默认 no-op/空串）。
+
 - **2026-12-16（字幕回执）`OnSubtitleApplied` 覆盖运行中内嵌切轨（无签名变化）**
   - `SelectSubtitle(index, token)` 成功入队不再等同生效：播放线程真正 `OpenStream` 成功后经
     `OnSubtitleApplied(token, index)` 回执，打不开则经 `OnSubtitleErrorWithToken`。早于 demux

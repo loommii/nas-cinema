@@ -35,9 +35,10 @@ public:
 
   void Clear() override
   {
-    if (m_values.empty() && m_progress.empty()) return;
+    if (m_values.empty() && m_progress.empty() && m_subtitleChoice.empty()) return;
     m_values.clear();
     m_progress.clear();
+    m_subtitleChoice.clear();
     ++m_revision;
   }
 
@@ -57,9 +58,23 @@ public:
     return found == m_progress.end() ? -1 : found->second;
   }
 
+  void SetSubtitleChoice(std::string_view guid, std::string_view subtitleGuid) override
+  {
+    if (guid.empty() || subtitleGuid.empty()) return;
+    m_subtitleChoice[std::string(guid)] = std::string(subtitleGuid);
+  }
+
+  std::string SubtitleChoice(std::string_view guid) const override
+  {
+    if (guid.empty()) return {};
+    auto found = m_subtitleChoice.find(std::string(guid));
+    return found == m_subtitleChoice.end() ? std::string() : found->second;
+  }
+
 private:
   std::map<std::string, bool, std::less<>> m_values;
   std::map<std::string, int, std::less<>> m_progress;
+  std::map<std::string, std::string, std::less<>> m_subtitleChoice;
   std::uint64_t m_revision = 0;
 };
 

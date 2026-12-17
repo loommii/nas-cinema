@@ -3,6 +3,10 @@
 
 #include "kodi/demux/HlsPlaylistStrip.h"
 
+#include "kodi/contracts/Demuxer.h"
+#include "kodi/input/Url.h"
+#include "kodi/platform/KodiLog.h"
+
 #include <cctype>
 #include <utility>
 
@@ -320,4 +324,95 @@ std::string ResolveHlsUri(const std::string& baseUrl, const std::string& relativ
   if (slash == std::string::npos)
     return relative;
   return baseClean.substr(0, slash + 1) + relative;
+}
+
+namespace
+{
+// URL 路径是否以 .m3u8/.m3u 结尾（忽略 query），大小写不敏感。
+bool LooksLikeHlsPlaylistUrl(const std::string& name)
+{
+  const size_t q = name.find('?');
+  const std::string path = q == std::string::npos ? name : name.substr(0, q);
+  const size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos)
+    return false;
+  std::string ext = path.substr(dot);
+  for (char& c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == ".m3u8" || ext == ".m3u";
+}
+} // namespace
+
+// 主清单预读：只在 HLS 主清单且带 SUBTITLES rendition 时才有意义。最多读 2 MB（防呆），
+// 读完回到起点。返回 false = 不是主清单、没有可剥的 rendition，或预读失败
+// （读错误 / 超过上限 / Seek 复位失败）。
+// 【限制】Seek(0) 失败时回不到起点（流位置停在预读推进到的位置，且拿不到可靠的原位置
+// 可用于恢复），调用方不应再继续使用该输入流。`CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions`
+// 此时只是退回原清单交给 ffmpeg —— 对可 seek 流（如 206）说明服务端异常，ffmpeg 探测大概率
+// 失败；200 流本来 seek 就是「重开 + 丢弃到 0」，重开失败才走到这里。
+// 【只对 .m3u8 做】直连 media/range 是大文件（GB 级 mp4），预读 2 MB 会让服务端多收
+// 一批 Range 请求；它本来就不是清单，按 URL 后缀先挡掉（本地夹具 / 服务端都是 preset.m3u8）。
+// 【不要求输入可 seek】服务端对 .m3u8 返回 200（不是 206），HttpInputStream 会因此
+// 把 m_rangeSupported 置 false（Seek(SEEK_POSSIBLE) 返回 0）。但 Open() 之后流位置就是 0、
+// 还没被读过，照样能预读；读完后 Seek(0) 对 200 流会「重开 + 丢弃到 0」重发一次请求。
+bool ReadHlsPlaylistForStrip(IInputStream& input, std::string& original)
+{
+  const std::string name = input.GetFileName();
+  if (!LooksLikeHlsPlaylistUrl(name))
+    return false;
+  constexpr size_t kMaxPlaylistBytes = 2 * 1024 * 1024;
+  std::string data;
+  uint8_t buf[16 * 1024];
+  bool readError = false;
+  bool tooLarge = false;
+  while (true)
+  {
+    const int got = input.Read(buf, static_cast<int>(sizeof(buf)));
+    if (got < 0)
+    {
+      // <0 是读错误（网络/超时/中止），与 0=正常 EOF 分开记；错误内容可能是截断的清单，
+      // 不能拿去剥离或交给后续解析（issue #55 第 4 条）。
+      readError = true;
+      break;
+    }
+    if (got == 0)
+      break;
+    if (data.size() + static_cast<size_t>(got) > kMaxPlaylistBytes)
+    {
+      tooLarge = true;
+      break;
+    }
+    data.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(got));
+  }
+  if (readError || tooLarge)
+  {
+    // 被 Close/Abort 打断时 HttpInputStream 已置 EOF，这类正常关闭只留 DEBUG。
+    const int level = (readError && input.IsEOF()) ? LOGDEBUG : LOGWARNING;
+    CLog::Log(level,
+              "CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions - master playlist pre-read failed "
+              "({}): {}",
+              KodiInput::RedactUrl(name), readError ? "read error" : "exceeds 2 MB limit");
+    if (input.Seek(0, SEEK_SET) < 0)
+      CLog::Log(LOGWARNING,
+                "CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions - seek back after pre-read "
+                "failure failed ({})",
+                KodiInput::RedactUrl(name));
+    return false;
+  }
+  if (input.Seek(0, SEEK_SET) < 0)
+  {
+    // 位置回不到 0 了：调用方不能把这份输入当「原清单从头读」，这里明确记下来。
+    CLog::Log(LOGWARNING,
+              "CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions - seek back after pre-read failed "
+              "({}), input left at an advanced position (caller must not reuse it)",
+              KodiInput::RedactUrl(name));
+    return false;
+  }
+  if (!IsHlsMasterPlaylist(data))
+    return false;
+  // 快速过滤：不含 SUBTITLES 字样就不必扫行
+  if (data.find("SUBTITLES") == std::string::npos)
+    return false;
+  original = std::move(data);
+  return true;
 }

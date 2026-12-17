@@ -221,6 +221,14 @@ public:
     m_prefVideoGuid = params.Get("video");
     m_prefAudioGuid = params.Get("audio");
     m_prefSubtitleGuid = params.Get("subtitle");
+    // 会话内字幕覆盖（播放页退出时写入）作为缺省：TV/季详情等入口不经过
+    // DetailScreen::AttachStreamChoice，不能把旧选择带回来（issue #56）。
+    // 入口参数已带字幕时不再覆盖 —— 那是详情页刚手选或已换算过的会话选择。
+    if (m_prefSubtitleGuid.empty() && !m_guid.empty())
+    {
+      const std::string sessionChoice = ctx.watched.SubtitleChoice(m_guid);
+      if (!sessionChoice.empty()) m_prefSubtitleGuid = sessionChoice;
+    }
     m_endPanel = false;
     m_endHasNext = false;
     m_endAutoNextRemain = 0.0;
@@ -1330,16 +1338,21 @@ public:
                          ApiResult result, std::vector<uint8_t> bytes) {
           queue->Post(0, [this, token, epoch, guid, op, target, fileName, result,
                           bytes = std::move(bytes)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
-            if (!m_subtitle.IsCurrent(op))
-            {
-              FnTv::Log("UI 播放：丢弃过期外挂下载回包 op=%llu（当前 %llu）",
-                        static_cast<unsigned long long>(op),
-                        static_cast<unsigned long long>(m_subtitle.CurrentOp()));
-              return;
-            }
+            if (!token->alive || epoch != m_epoch) return;
+            // 跨视频/切集（guid 已变）：迟到回包直接丢弃，不落盘也不提示 —— 那是别的
+            // 视频的字幕，缓存下来只会占空间。同一视频里选择已变时才只落盘缓存（下次
+            // 选中即命中），失败静默丢弃，不弹提示也不回滚当前新的选择（issue #53）。
+            if (guid != m_guid) return;
+            const bool stale = !m_subtitle.IsCurrent(op);
             if (!result.transportOk || result.code != 0 || bytes.empty())
             {
+              if (stale)
+              {
+                FnTv::Log("UI 播放：丢弃过期外挂下载失败回包 op=%llu（当前 %llu）",
+                          static_cast<unsigned long long>(op),
+                          static_cast<unsigned long long>(m_subtitle.CurrentOp()));
+                return;
+              }
               FnTv::Log("UI 播放：外挂字幕下载失败（op=%llu code=%d，%zu 字节）",
                         static_cast<unsigned long long>(op), result.code, bytes.size());
               Host().ShowToast(L"字幕下载失败，请重试");
@@ -1348,8 +1361,15 @@ public:
             }
             if (!Host().Context().services.Storage().WriteFileBinary(fileName, bytes))
             {
+              if (stale) return;
               Host().ShowToast(L"字幕写入失败");
               HandleSubtitleFailure(op, "外挂字幕写入失败", L"");
+              return;
+            }
+            if (stale)
+            {
+              FnTv::Log("UI 播放：外挂字幕已落盘但选择已变，仅缓存 op=%llu file=%s",
+                        static_cast<unsigned long long>(op), fileName.c_str());
               return;
             }
             const std::string folder = Host().Context().services.Storage().LocalFolderPath();
@@ -1360,7 +1380,6 @@ public:
             }
             FnTv::Log("UI 播放：外挂字幕已落盘 op=%llu file=%s，交播放层安装",
                       static_cast<unsigned long long>(op), fileName.c_str());
-            if (!m_subtitle.IsCurrent(op)) return;
             DispatchSubtitleApply(target, op, folder + "\\" + fileName);
           });
         });
@@ -1552,6 +1571,17 @@ public:
       // 乐观更新本次会话的进度覆盖：回详情页的 `item/{guid}` 刷新可能抢在最后的
       // `play/record` 落库之前返回，拿旧 `watched_ts` 覆盖按钮文案（评审 #8）。
       ctx.watched.SetProgress(m_guid, finalTs);
+    }
+    // 会话内记住本次实际生效的字幕选择：播完退出时 FinalTick 不补发 play/record，
+    // 服务端可能仍是旧值；详情页返回时用它覆盖旧记忆，避免重新起播把字幕带回来（issue #56）。
+    // 只在有确认过的字幕状态（sessionHasSuccess）时记录，取址失败/未起播退出不能写成关闭；
+    // 播完时 OnEnded 已 EndPlayback（sessionId 归零），所以按成功标记判，不按 sessionId。
+    const ui::SubtitleSnapshot subtitleSnap = m_subtitle.Snapshot();
+    if (subtitleSnap.sessionHasSuccess)
+    {
+      SyncSubtitleRecordFromCoordinator();
+      if (!m_guid.empty() && !m_record.subtitleGuid.empty())
+        ctx.watched.SetSubtitleChoice(m_guid, m_record.subtitleGuid);
     }
     SendRecord(ctx, finalTs);
     m_reporter.Begin(std::string());  // 防止同一屏实例再次离开时重复补发

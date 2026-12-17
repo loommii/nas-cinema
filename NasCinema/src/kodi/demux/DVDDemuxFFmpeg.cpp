@@ -128,57 +128,6 @@ CDemuxParserFFmpeg::~CDemuxParserFFmpeg()
   }
 }
 
-// URL 路径是否以 .m3u8/.m3u 结尾（忽略 query），大小写不敏感。
-static bool LooksLikeHlsPlaylistUrl(const std::string& name)
-{
-  const size_t q = name.find('?');
-  const std::string path = q == std::string::npos ? name : name.substr(0, q);
-  const size_t dot = path.find_last_of('.');
-  if (dot == std::string::npos)
-    return false;
-  std::string ext = path.substr(dot);
-  for (char& c : ext)
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return ext == ".m3u8" || ext == ".m3u";
-}
-
-// 主清单预读：只在 HLS 主清单且带 SUBTITLES rendition 时才有意义。最多读 2 MB（防呆），
-// 读完回到起点。返回 false = 不是主清单或没有可剥的 rendition（输入流位置已复位）。
-// 【只对 .m3u8 做】直连 media/range 是大文件（GB 级 mp4），预读 2 MB 会让服务端多收
-// 一批 Range 请求；它本来就不是清单，按 URL 后缀先挡掉（本地夹具 / 服务端都是 preset.m3u8）。
-// 【不要求输入可 seek】服务端对 .m3u8 返回 200（不是 206），HttpInputStream 会因此
-// 把 m_rangeSupported 置 false（Seek(SEEK_POSSIBLE) 返回 0）。但 Open() 之后流位置就是 0、
-// 还没被读过，照样能预读；读完后 Seek(0) 对 200 流会「重开 + 丢弃到 0」重发一次请求。
-static bool ReadHlsPlaylistForStrip(const std::shared_ptr<IInputStream>& input,
-                                    std::string& original)
-{
-  if (!input)
-    return false;
-  const std::string name = input->GetFileName();
-  if (!LooksLikeHlsPlaylistUrl(name))
-    return false;
-  constexpr size_t kMaxPlaylistBytes = 2 * 1024 * 1024;
-  std::string data;
-  uint8_t buf[16 * 1024];
-  while (data.size() < kMaxPlaylistBytes)
-  {
-    const int want = static_cast<int>(
-        std::min<size_t>(sizeof(buf), kMaxPlaylistBytes - data.size()));
-    const int got = input->Read(buf, want);
-    if (got <= 0)
-      break;
-    data.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(got));
-  }
-  input->Seek(0, SEEK_SET);
-  if (!IsHlsMasterPlaylist(data))
-    return false;
-  // 快速过滤：不含 SUBTITLES 字样就不必扫行
-  if (data.find("SUBTITLES") == std::string::npos)
-    return false;
-  original = std::move(data);
-  return true;
-}
-
 static int memory_read(void* h, uint8_t* buf, int size)
 {
   if (interrupt_cb(h))
@@ -497,6 +446,8 @@ bool CDVDDemuxFFmpeg::Aborted()
 // `SUBTITLES="..."` 属性剥掉，hls 就不会建字幕 rendition、不会去读 .vtt；被剥掉的
 // rendition 留给独立字幕旁路（按播放位置取片、不阻塞主流）。
 // 只在「输入是 HLS 主清单且带 SUBTITLES」时生效；其余路径零变化。
+// 已知限制：主清单预读在 Seek(0) 失败后无法把流复位到起点（`ReadHlsPlaylistForStrip`
+// 返回 false），此时这里只能退回原输入交给 ffmpeg，位置可能已不在 0；见其注释。
 void CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions()
 {
   m_hlsSubtitleRenditions.clear();
@@ -505,7 +456,7 @@ void CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions()
     return;
 
   std::string original;
-  if (!ReadHlsPlaylistForStrip(m_pInput, original))
+  if (!ReadHlsPlaylistForStrip(*m_pInput, original))
     return;
 
   const std::string stripped = StripSubtitleRenditions(original);
