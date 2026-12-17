@@ -447,7 +447,7 @@ bool CDVDDemuxFFmpeg::Aborted()
 // rendition 留给独立字幕旁路（按播放位置取片、不阻塞主流）。
 // 只在「输入是 HLS 主清单且带 SUBTITLES」时生效；其余路径零变化。
 // 已知限制：主清单预读在 Seek(0) 失败后无法把流复位到起点（`ReadHlsPlaylistForStrip`
-// 返回 false），此时这里只能退回原输入交给 ffmpeg，位置可能已不在 0；见其注释。
+// 返回 false），此时这里退回原输入继续交给 ffmpeg，流位置已前进（探测多半失败）；见其注释。
 void CDVDDemuxFFmpeg::TryStripHlsSubtitleRenditions()
 {
   m_hlsSubtitleRenditions.clear();

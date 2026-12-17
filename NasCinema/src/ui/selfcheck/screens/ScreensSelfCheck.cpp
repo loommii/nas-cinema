@@ -80,6 +80,8 @@ bool g_holdLibRows = false;
 int g_libRowRequests = 0;
 // B 档：让下一次 play/info 失败（错误页/重试用）。
 bool g_failPlayUrl = false;
+// 让下一次 item/{guid} 详情请求失败（详情错误态「重试」用）。
+bool g_failNextDetail = false;
 // 片头/片尾跳过：下一次 play/info 带上的 play_config（秒；-1 = 不带）。
 struct PlayConfigStub
 {
@@ -185,6 +187,9 @@ bool g_audioStreamsForTest = false;
 bool g_subtitleStreamsForTest = false;
 // 只给一条外挂轨（删掉它后列表变空，用来验证空态下「添加字幕」行仍可聚焦）。
 bool g_subtitleExternalOnlyForTest = false;
+// 字幕轨畸形夹具（issue #58 第 2 条）：0 = 不插；1 = 在最前面插一条 guid 为空的畸形轨
+// （后面跟正常的真实轨）；2 = 只给一条 guid 为空的畸形轨（全空 guid 按关闭处理）。
+int g_subtitleMalformedMode = 0;
 // 让桥的字幕加载失败（验证失败回执回滚 + 提示）。
 bool g_subtitleLoadFails = false;
 bool g_subtitleFetchFails = false;
@@ -1226,6 +1231,12 @@ public:
   {
     ++g_detailCalls;
     if (g_holdVod) return;
+    if (g_failNextDetail)
+    {
+      g_failNextDetail = false;
+      if (cb) cb(ApiResult{false, 0, "stub transport", false}, MediaDetail{});
+      return;
+    }
     MediaDetail detail;
     detail.guid = guid;
     const bool tv = guid == "test-show" || guid.rfind("test-season", 0) == 0;
@@ -1539,12 +1550,31 @@ public:
     // 桩只造一组轨，不看 mediaGuid；过滤规则由服务层自测覆盖。
     if (g_subtitleStreamsForTest)
     {
+      if (g_subtitleMalformedMode != 0)
+      {
+        // 畸形轨（guid 为空）：选择框/面板回落必须跳过它，取后面那条有 guid 的真实轨。
+        StreamOption malformed;
+        malformed.label = "畸形轨";
+        malformed.detail = "subrip";
+        malformed.guid.clear();
+        malformed.index = 9;
+        malformed.languageName = "jpn";
+        malformed.codecName = "subrip";
+        streams.subtitleOptions.push_back(malformed);
+      }
+      if (g_subtitleMalformedMode == 2)
+      {
+        if (cb) cb(ApiResult{true, 0, {}, false}, streams);
+        return;
+      }
       if (!g_subtitleExternalOnlyForTest)
       {
         StreamOption builtIn;
         builtIn.label = "中文";
         builtIn.detail = "subrip";
         builtIn.title = "简体";
+        builtIn.languageName = "chi";
+        builtIn.codecName = "subrip";
         // 多文件场景只返回当前媒体文件自己的轨：旧文件的轨即使残留也不能拿来规划。
         builtIn.guid = g_splitMediaSubtitlesForTest ? "sub-" + streams.mediaGuid : "sub-builtin";
         builtIn.index = streams.mediaGuid == "media-file-1" ? 6 : 2;  // 内嵌轨道号（切轨用）
@@ -5317,6 +5347,203 @@ int main()
     watched.Clear();
     g_subtitleStreamsForTest = false;
     g_audioStreamsForTest = false;
+  }
+
+  // ---------------- #58：字幕选择边界收口（复审遗留低优先级 5 条） ----------------
+  {
+    auto& watched = host.Context().watched;
+
+    // ① 详情页「重试」与 OnEnter 同口径清服务端记忆（issue #58 第 1 条）。
+    //    进页 item 失败 → 错误态 → 重试成功 → stream/list 回包：旧的 remembered 字段
+    //    （若有）不能在 LoadStreams 回包时把旧记忆种进会话覆盖。
+    watched.Clear();
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    g_playInfoSubtitleGuidOverride = "sub-unknown-guid";
+    g_failNextDetail = true;
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-retry";
+      p.title = "重试清记忆";
+      EnterScreen("detail", std::move(p));
+      host.Focus().SetFocusById("detail-retry");
+      Settle(host, input, drawContext, context.Get(), target);
+      auto* probe = Probe(host);
+      Check(probe && host.Focus().FocusedId() == "detail-retry",
+            "#58：详情加载失败进入错误态（可重试）");
+      // 重试：item 成功 → 链式拉 play/info（未知记忆 guid）与 stream/list。
+      host.Focus().SetFocusById("detail-retry");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(watched.SubtitleChoice("test-issue58-retry").empty(),
+            "#58：重试后未知 play/info 记忆不种进会话覆盖（与 OnEnter 同口径）");
+      Check(g_detailCalls >= 2, "#58：重试重新请求了 item 详情");
+      ResetToHome();
+    }
+    g_playInfoSubtitleGuidOverride.clear();
+
+    // ② 畸形首轨（guid 为空）：回落取第一条有 guid 的真实轨，标签/面板/起播一致
+    //    （issue #58 第 2 条）。
+    watched.Clear();
+    g_playInfoSubtitleGuidOverride.clear();
+    g_subtitleMalformedMode = 1;
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-malformed";
+      p.title = "畸形首轨";
+      EnterScreen("detail", std::move(p));
+      auto* probe = Probe(host);
+      std::printf("  #58 malformed: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(probe && probe->DebugState().find("subclosed=0") != std::string::npos,
+            "#58：畸形首轨时按第一条真实轨生效（不是关闭）");
+      Check(probe && probe->DebugState().find("subsummary=中文") != std::string::npos,
+            "#58：畸形首轨时选择框/摘要标签取真实轨语言名（不是畸形轨的日语）");
+      host.Focus().SetFocusById("detail-subtitle");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Settle(host, input, drawContext, context.Get(), target);
+      // 行布局：0 关闭、1 畸形轨（空 guid）、2 中文内置轨、3 外挂 —— 应落在 2。
+      Check(host.Focus().FocusedId() == "detail-pick-2",
+            "#58：畸形首轨时字幕面板焦点落在第一条真实轨（跳过空 guid 行）");
+      Check(probe && probe->DebugState().find("pickerChecks=1") != std::string::npos,
+            "#58：畸形首轨时面板有且仅有一条勾");
+      TapKey(host, input, Key::B);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      host.Focus().SetFocusById("detail-play");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(g_lastPlayInfoRequest.itemGuid == "test-issue58-malformed" &&
+                g_lastPlayInfoRequest.subtitleGuid == "sub-builtin",
+            "#58：畸形首轨起播带第一条真实轨（不发空 guid）");
+      ResetToHome();
+    }
+
+    // ③ 全是空 guid 的畸形轨：按关闭处理，标签/面板/起播一致（issue #58 第 2 条）。
+    watched.Clear();
+    g_subtitleMalformedMode = 2;
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-allmalformed";
+      p.title = "全畸形轨";
+      EnterScreen("detail", std::move(p));
+      auto* probe = Probe(host);
+      std::printf("  #58 all-malformed: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(probe && probe->DebugState().find("subclosed=1") != std::string::npos,
+            "#58：全空 guid 轨按关闭处理");
+      Check(probe && probe->DebugState().find("subsummary=关闭字幕") != std::string::npos,
+            "#58：关闭时摘要只显示「关闭字幕」（不拼首轨 codec，issue #58 第 5 条）");
+      host.Focus().SetFocusById("detail-play");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(g_lastPlayInfoRequest.itemGuid == "test-issue58-allmalformed" &&
+                g_lastPlayInfoRequest.subtitleGuid == "_no_display_",
+            "#58：全畸形轨起播上报关闭哨兵（与详情页显示一致）");
+      ResetToHome();
+    }
+    g_subtitleMalformedMode = 0;
+
+    // ④ 空轨 + 会话覆盖残留未知非哨兵 guid：播放页入口不把它塞进 play/info
+    //    （issue #58 第 3 条；覆盖只可能是此前某条轨的真实 guid、后来被服务端删掉）。
+    watched.Clear();
+    g_subtitleStreamsForTest = false;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    watched.SetSubtitleChoice("test-issue58-stale", "sub-deleted-guid");
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-stale";
+      p.title = "残留未知覆盖";
+      EnterScreen("player", std::move(p));
+      auto* probe = Probe(host);
+      std::printf("  #58 stale overlay: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(g_lastPlayInfoRequest.itemGuid == "test-issue58-stale" &&
+                g_lastPlayInfoRequest.subtitleGuid.empty(),
+            "#58：播放页入口不把残留未知覆盖 guid 发进 play/info");
+      // 轨列表为空：按服务端记忆回包（sub-builtin 不在列表 → 回退默认；无轨则关闭）。
+      Check(probe && probe->DebugState().find("err=0") != std::string::npos,
+            "#58：残留未知覆盖不影响起播");
+      ResetToHome();
+    }
+
+    // ⑤ 有轨 + 会话覆盖残留未知 guid：入口不发未知 guid；等轨列表回来后按列表忽略，
+    //    回落到服务端记忆/默认（issue #58 第 3 条）。
+    watched.Clear();
+    g_subtitleStreamsForTest = true;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    watched.SetSubtitleChoice("test-issue58-stale-tracked", "sub-deleted-guid");
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-stale-tracked";
+      p.title = "残留未知覆盖（有轨）";
+      EnterScreen("player", std::move(p));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      auto* probe = Probe(host);
+      std::printf("  #58 stale overlay tracked: %s\n",
+                  probe ? probe->DebugState().c_str() : "(null)");
+      Check(g_lastPlayInfoRequest.itemGuid == "test-issue58-stale-tracked" &&
+                g_lastPlayInfoRequest.subtitleGuid.empty(),
+            "#58：有轨时不把残留未知覆盖 guid 发进 play/info");
+      Check(probe && probe->DebugState().find("applied=embedded:sub-builtin/2") !=
+                         std::string::npos,
+            "#58：轨列表回来后忽略未知覆盖，按服务端记忆回落到真实轨");
+      ResetToHome();
+    }
+
+    // ⑥ 会话覆盖是当前列表里的真实 guid（非哨兵）：入口延迟到轨列表校验后生效
+    //    （issue #58 第 3 条改动不能弄坏 #56：TV/季详情等入口仍要用会话覆盖）。
+    watched.Clear();
+    g_subtitleStreamsForTest = true;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    watched.SetSubtitleChoice("test-issue58-valid", "sub-external");
+    {
+      ScreenParams p;
+      p.guid = "test-issue58-valid";
+      p.title = "有效会话覆盖";
+      EnterScreen("player", std::move(p));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      auto* probe = Probe(host);
+      std::printf("  #58 valid overlay: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(g_lastPlayInfoRequest.itemGuid == "test-issue58-valid" &&
+                g_lastPlayInfoRequest.subtitleGuid.empty(),
+            "#58：入口阶段不预判、不发非哨兵覆盖（由轨列表校验后生效）");
+      Check(probe && probe->DebugState().find("applied=external:sub-external") !=
+                         std::string::npos,
+            "#58：轨列表命中会话覆盖 → 起播生效该轨（#56 行为保留）");
+      ResetToHome();
+    }
+
+    // ⑦ 关闭哨兵不受入口延迟校验影响：TV 详情（不走 AttachStreamChoice）起播，
+    //    会话覆盖是 `_no_display_` → play/info 直接带哨兵（#56 原测试路径保持）。
+    watched.Clear();
+    g_subtitleStreamsForTest = true;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    watched.SetSubtitleChoice("test-season-1-ep2", "_no_display_");
+    {
+      ScreenParams p;
+      p.guid = "test-season-1-ep2";
+      p.title = "测试剧 · 测试剧集 2";
+      p.index = 1;
+      p.extra.push_back({"series", "测试剧"});
+      EnterScreen("player", std::move(p));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      auto* probe = Probe(host);
+      std::printf("  #58 closed overlay: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(g_lastPlayInfoRequest.itemGuid == "test-season-1-ep2" &&
+                g_lastPlayInfoRequest.subtitleGuid == "_no_display_",
+            "#58：关闭哨兵覆盖入口直接进 play/info（不等轨列表校验，#56 行为保留）");
+      Check(probe && probe->DebugState().find("applied=closed:/-1") != std::string::npos,
+            "#58：关闭哨兵覆盖起播生效关闭");
+      ResetToHome();
+    }
+
+    watched.Clear();
+    g_subtitleStreamsForTest = false;
+    g_audioStreamsForTest = false;
+    g_playInfoSubtitleGuidOverride.clear();
+    g_playInfoStaleSubtitleGuid.clear();
   }
 
   // ---------------- #51：播完 / 手动标记已看后清理进度覆盖 ----------------
