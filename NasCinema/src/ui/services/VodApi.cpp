@@ -384,7 +384,8 @@ void VodApiImpl::NotifyTokenIfChanged()
 
 void VodApiImpl::SendWith(std::string baseUrl, std::string method, std::string path,
                           std::string body, bool withToken,
-                          std::function<void(ApiResult)> cb, bool suppressAuthFailed)
+                          std::function<void(ApiResult)> cb, bool suppressAuthFailed,
+                          std::optional<std::string> explicitToken)
 {
   if (baseUrl.empty())
   {
@@ -397,7 +398,10 @@ void VodApiImpl::SendWith(std::string baseUrl, std::string method, std::string p
 
   ApiSession api;
   api.host = std::move(baseUrl);
-  api.token = withToken ? CurrentToken() : std::string();
+  if (explicitToken.has_value())
+    api.token = std::move(*explicitToken);
+  else
+    api.token = withToken ? CurrentToken() : std::string();
   api.authx = Authx(AuthxCredentials{m_apiKey, m_apiSecret});
   const std::string requestToken = api.token;
 
@@ -744,6 +748,35 @@ void VodApiImpl::LogoutAsync(ResultCallback cb)
     if (!user.empty()) AccountStore(self->m_services.Storage()).Remove(host, user);
     cb(ToUiResult(response));
   });
+}
+
+void VodApiImpl::CheckTokenAsync(std::string const& host, std::string const& token,
+                                 ResultCallback cb)
+{
+  // 候选 token 为空不是「用当前会话 token」：这是调用方漏传凭据，直接判无效（不发请求）。
+  // 否则 SendWith 会退回 CurrentToken()，把「校验候选」变成「校验当前会话」，结果毫无意义。
+  if (token.empty())
+  {
+    ui::ApiResult out;
+    out.transportOk = true;
+    out.code = 0;
+    out.dataTrue = false;
+    cb(std::move(out));
+    return;
+  }
+  // 官方 VB.l：POST /v/api/v1/user/status/check，无 body，Authorization 带候选 token。
+  // suppressAuthFailed=true：候选可能是别的账号的簿记 token，-2 不能经 AuthFailureGate
+  // 清掉当前会话（调用方按三态自行处理）。
+  SendWith(ToBaseUrl(host), "POST", "/v/api/v1/user/status/check", std::string(), true,
+           [cb](ApiResult response) mutable {
+             ui::ApiResult out = ToUiResult(response);
+             // data 是 LoginModel 对象（status/token/valid），ToUiResult 的 dataTrue 只认
+             // data 自身为 bool；这里显式取 data.valid（官方 C0644Ym 唯一消费的字段）。
+             if (response.Ok() && response.Data())
+               out.dataTrue = json::Flag(response.Data(), "valid");
+             cb(std::move(out));
+           },
+           true, token);
 }
 
 // ---------------- 浏览 ----------------

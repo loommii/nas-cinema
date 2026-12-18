@@ -2201,6 +2201,153 @@ void TestLoginFinish()
   }
 }
 
+// ---------------- 4d) status/check（issue #61） ----------------
+
+void TestTokenCheck()
+{
+  Section("status/check 三态 + 显式候选 token + 抑制 authFailed（issue #61）");
+  const std::string host = "192.168.1.10:45346";
+  MemoryStorage storage;
+  TestServices services(storage);
+  auto session = ui::CreateSession(services);
+  ui::services::AuthxCredentials credentials{"key-0123456789", "secret-abcdef"};
+  auto api = ui::services::CreateVodApiWithCredentials(services, *session, credentials);
+
+  std::atomic<int> authFailedCount{0};
+  api->SetAuthFailedHandler([&authFailedCount]() { ++authFailedCount; });
+
+  // 记录最近一次 status/check 请求，断言方法/路径/无 body/显式 Authorization。
+  ui::HttpRequest lastRequest;
+  services.http.handler = [&](ui::HttpRequest const& request) -> ui::HttpResponse {
+    lastRequest = request;
+    if (request.url.find("/v/api/v1/user/status/check") == std::string::npos)
+      return JsonResponse(0, "null");
+    const std::string auth = ExtractHeader(request, "Authorization");
+    if (auth == "tok-valid") return JsonResponse(0, R"({"status":"Success","valid":true})");
+    if (auth == "tok-invalid") return JsonResponse(0, R"({"status":"Invalid","valid":false})");
+    if (auth == "tok-missing-valid") return JsonResponse(0, R"({"status":"Success"})");
+    if (auth == "tok-expired") return JsonResponse(-2, "null", "Auth Failed");
+    // 传输层失败由单独用例构造（handler 改 transportOk=false），默认给 valid。
+    return JsonResponse(0, R"({"valid":true})");
+  };
+
+  // 1) valid=true → Valid；请求形态正确（POST、路径、空 body、候选 token 作 Authorization）。
+  {
+    ui::ApiResult out;
+    bool done = false;
+    api->CheckTokenAsync(host, "tok-valid", [&](ui::ApiResult r) {
+      out = r;
+      done = true;
+    });
+    Check(done && out.transportOk && out.code == 0 && out.dataTrue, "valid=true 映射 dataTrue");
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Valid, "分类 = Valid");
+    Check(lastRequest.method == "POST", "status/check 是 POST");
+    Check(lastRequest.url.find("/v/api/v1/user/status/check") != std::string::npos,
+          "路径 /v/api/v1/user/status/check");
+    Check(lastRequest.body.empty(), "status/check 无请求体");
+    Check(ExtractHeader(lastRequest, "Authorization") == "tok-valid",
+          "Authorization 用显式候选 token（不依赖当前会话）");
+  }
+
+  // 2) valid=false / 缺 valid 字段 → Invalid（code=0 但 dataTrue=false）。
+  for (const char* token : {"tok-invalid", "tok-missing-valid"})
+  {
+    ui::ApiResult out;
+    api->CheckTokenAsync(host, token, [&](ui::ApiResult r) { out = r; });
+    Check(out.code == 0 && !out.dataTrue, "valid!=true（含缺失）→ dataTrue=false", token);
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Invalid, "分类 = Invalid", token);
+  }
+
+  // 3) code=-2 → Invalid；且因 suppressAuthFailed，即使候选 token == 当前会话 token，
+  //    也不触发全局 AuthFailedHandler（切别的账号校验不能踢掉当前会话）。
+  {
+    session->Set(host, "alice", "tok-expired");
+    const int before = authFailedCount.load();
+    ui::ApiResult out;
+    api->CheckTokenAsync(host, "tok-expired", [&](ui::ApiResult r) { out = r; });
+    Check(out.authExpired && out.code == -2, "候选 token -2 仍回调 authExpired");
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Invalid, "-2 分类 = Invalid");
+    Check(authFailedCount.load() == before, "status/check 的 -2 不触发全局 authFailed");
+  }
+
+  // 4) 传输失败 → Unavailable（保留 token，不清登录态）。
+  {
+    services.http.handler = [](ui::HttpRequest const&) -> ui::HttpResponse {
+      ui::HttpResponse response;
+      response.transportOk = false;
+      response.status = 0;
+      response.error = "connection refused";
+      return response;
+    };
+    const int before = authFailedCount.load();
+    ui::ApiResult out;
+    api->CheckTokenAsync(host, "tok-valid", [&](ui::ApiResult r) { out = r; });
+    Check(!out.transportOk, "传输失败 transportOk=false");
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Unavailable, "传输失败分类 = Unavailable");
+    Check(authFailedCount.load() == before, "传输失败不触发 authFailed");
+    Check(session->HasToken() && session->Token() == "tok-expired",
+          "Unavailable 不清当前会话 token");
+  }
+
+  // 5) HTTP 500（transportOk=true 但 status 非 2xx、code 保持 -1）→ Unavailable，
+  //    不当 token 失效（服务端临时错误不该清登录态）。
+  {
+    services.http.handler = [](ui::HttpRequest const&) -> ui::HttpResponse {
+      ui::HttpResponse response;
+      response.transportOk = true;
+      response.status = 500;
+      response.body = "<html>500</html>";
+      return response;
+    };
+    ui::ApiResult out;
+    api->CheckTokenAsync(host, "tok-valid", [&](ui::ApiResult r) { out = r; });
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Unavailable, "HTTP 500 分类 = Unavailable");
+  }
+
+  // 5b) 候选 token 为空：直接判 Invalid（不发请求），不能静默退回当前会话 token。
+  {
+    session->Set(host, "alice", "tok-valid");
+    bool requested = false;
+    auto const savedHandler = services.http.handler;
+    services.http.handler = [&](ui::HttpRequest const&) -> ui::HttpResponse {
+      requested = true;
+      return JsonResponse(0, R"({"status":"Success","valid":true})");
+    };
+    ui::ApiResult out;
+    api->CheckTokenAsync(host, "", [&](ui::ApiResult r) { out = r; });
+    Check(!requested, "空候选 token 不发 status/check 请求");
+    Check(ui::ClassifyTokenCheck(out) == ui::TokenCheck::Invalid,
+          "空候选 token 直接 Invalid（不回退当前会话 token）");
+    services.http.handler = savedHandler;
+  }
+
+  // ---- IAccountBook：FirstCredential 取第一条带 token；ClearToken 留卡清 token ----
+  {
+    MemoryStorage store2;
+    TestServices services2(store2);
+    auto accounts = ui::CreateAccountBook(services2);
+    // Add 是「先删后插到最前」：按 旧→新 顺序 Add，最后插入的 carol 排在最前。
+    accounts->Add(host, "bob", "tok-bob");
+    accounts->Add(host, "alice", "tok-alice");
+    auto first = accounts->FirstCredential(host);
+    Check(first.user == "alice" && first.token == "tok-alice",
+          "FirstCredential 取最近登录（插最前）的带 token 账号", first.user);
+
+    // 清掉最前账号的 token：卡片仍在 List，但 FirstCredential 落到下一条。
+    accounts->ClearToken(host, "alice");
+    auto users = accounts->List(host);
+    Check(users.size() == 2, "ClearToken 保留账号卡（不删条目）");
+    Check(accounts->TokenFor(host, "alice").empty(), "ClearToken 后该账号 token 为空");
+    auto next = accounts->FirstCredential(host);
+    Check(next.user == "bob" && next.token == "tok-bob",
+          "FirstCredential 跳过空 token 取下一条", next.user);
+
+    // 全部无 token 时返回空凭据（调用方回落登录页）。
+    accounts->ClearToken(host, "bob");
+    Check(accounts->FirstCredential(host).token.empty(), "无带 token 账号 → 空凭据");
+  }
+}
+
 // ---------------- 包内静态资源（t94） ----------------
 
 void TestAssetLoader()
@@ -2358,6 +2505,7 @@ int main(int argc, char** argv)
   TestStores();
   TestAccountBookToken();
   TestLoginFinish();
+  TestTokenCheck();
   TestPosterLoader();
   TestAssetLoader();
   TestImages(lossyPath, losslessPath);

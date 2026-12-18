@@ -317,6 +317,7 @@ public:
   std::string Host() const override { return m_host; }
   std::string User() const override { return m_user; }
   bool HasToken() const override { return !m_token.empty(); }
+  std::string Token() const override { return m_token; }
   void Set(std::string host, std::string user, std::string token) override
   {
     m_host = std::move(host);
@@ -396,6 +397,10 @@ public:
   void LogoutAsync(ResultCallback cb) override
   {
     if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void CheckTokenAsync(std::string const&, std::string const&, ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false, true});
   }
   void GetHomeSectionsAsync(SectionsCallback cb) override
   {

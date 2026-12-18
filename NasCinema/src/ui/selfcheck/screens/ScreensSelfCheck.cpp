@@ -72,6 +72,18 @@ namespace
 int g_checks = 0;
 int g_failures = 0;
 bool g_failNextVod = false;
+// issue #61：status/check 夹具（0=valid，1=valid=false，2=transport 失败，3=code=-2）与调用记录。
+int g_checkTokenMode = 0;
+struct CheckTokenCall
+{
+  std::string host;
+  std::string token;
+};
+std::vector<CheckTokenCall> g_checkTokenCalls;
+// 第二个 UiHostImpl 启动前种入 FakeSession 的初始会话（模拟冷启动已存 token）。
+std::string g_seedSessionHost;
+std::string g_seedSessionUser;
+std::string g_seedSessionToken;
 // 挂起数据源：模拟「慢网络」，让屏停在 loading 态以便截骨架屏快照。
 bool g_holdVod = false;
 // 只挂起首页的「每个库一行」请求（库列表照常回包）：用来造「离开首页时这一轮还在飞」的场景。
@@ -681,6 +693,7 @@ public:
   std::string Host() const override { return m_host; }
   std::string User() const override { return m_user; }
   bool HasToken() const override { return !m_token.empty(); }
+  std::string Token() const override { return m_token; }
   void Set(std::string host, std::string user, std::string token) override
   {
     m_host = std::move(host);
@@ -725,26 +738,103 @@ private:
 class FakeAccountBook final : public IAccountBook
 {
 public:
-  std::vector<std::string> List(std::string const&) const override { return m_users; }
-  void Add(std::string const&, std::string const& user) override
+  struct Row
+  {
+    std::string host;
+    std::string user;
+    std::string token;
+  };
+
+  // 与旧夹具一致：默认两个账号但都不带 token（旧自测选服务器应回落登录页）。
+  FakeAccountBook()
+  {
+    m_rows.push_back(Row{"stub-host:5667", "tester", {}});
+    m_rows.push_back(Row{"stub-host:5667", "guest", {}});
+  }
+
+  std::vector<std::string> List(std::string const& host) const override
+  {
+    std::vector<std::string> users;
+    for (auto const& row : m_rows)
+      if (SameHost(row.host, host)) users.push_back(row.user);
+    return users;
+  }
+  void Add(std::string const& host, std::string const& user) override
   {
     if (user.empty()) return;
-    for (auto const& item : m_users)
-      if (item == user) return;
-    m_users.push_back(user);
+    for (auto& row : m_rows)
+      if (SameHost(row.host, host) && row.user == user) return;
+    m_rows.insert(m_rows.begin(), Row{Normalize(host), user, {}});
   }
-  void Remove(std::string const&, std::string const& user) override
+  void Add(std::string const& host, std::string const& user,
+           std::string const& token) override
   {
-    for (auto it = m_users.begin(); it != m_users.end(); ++it)
-      if (*it == user)
+    if (host.empty() || user.empty() || token.empty()) return;
+    for (auto& row : m_rows)
+      if (SameHost(row.host, host) && row.user == user)
       {
-        m_users.erase(it);
+        row.token = token;
+        return;
+      }
+    m_rows.insert(m_rows.begin(), Row{Normalize(host), user, token});
+  }
+  std::string TokenFor(std::string const& host, std::string const& user) const override
+  {
+    for (auto const& row : m_rows)
+      if (SameHost(row.host, host) && row.user == user) return row.token;
+    return {};
+  }
+  Credential FirstCredential(std::string const& host) const override
+  {
+    for (auto const& row : m_rows)
+      if (SameHost(row.host, host) && !row.token.empty())
+        return Credential{row.user, row.token};
+    return {};
+  }
+  void ClearToken(std::string const& host, std::string const& user) override
+  {
+    for (auto& row : m_rows)
+      if (SameHost(row.host, host) && row.user == user) row.token.clear();
+  }
+  void Remove(std::string const& host, std::string const& user) override
+  {
+    for (auto it = m_rows.begin(); it != m_rows.end(); ++it)
+      if (SameHost(it->host, host) && it->user == user)
+      {
+        m_rows.erase(it);
         return;
       }
   }
 
+  // 测试辅助：直接给某账号种 token（模拟 AccountStore 里已保存的凭据）。
+  void SeedToken(std::string const& host, std::string const& user, std::string token)
+  {
+    for (auto& row : m_rows)
+      if (SameHost(row.host, host) && row.user == user)
+      {
+        row.token = std::move(token);
+        return;
+      }
+    m_rows.insert(m_rows.begin(), Row{Normalize(host), user, std::move(token)});
+  }
+  std::vector<Row> const& Rows() const { return m_rows; }
+
 private:
-  std::vector<std::string> m_users{"tester", "guest"};
+  static std::string Normalize(std::string host)
+  {
+    const std::string p1 = "http://";
+    const std::string p2 = "https://";
+    if (host.rfind(p1, 0) == 0) host.erase(0, p1.size());
+    else if (host.rfind(p2, 0) == 0) host.erase(0, p2.size());
+    while (!host.empty() && host.back() == '/') host.pop_back();
+    return host;
+  }
+  static bool SameHost(std::string const& a, std::string const& b)
+  {
+    return Normalize(a) == Normalize(b);
+  }
+
+  std::vector<Row> m_rows;
 };
 
 class FakeSearchHistory final : public ISearchHistory
@@ -1155,6 +1245,31 @@ public:
   void LogoutAsync(ResultCallback cb) override
   {
     if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void CheckTokenAsync(std::string const& host, std::string const& token,
+                       ResultCallback cb) override
+  {
+    g_checkTokenCalls.push_back(CheckTokenCall{host, token});
+    if (!cb) return;
+    switch (g_checkTokenMode)
+    {
+    case 1:
+      // code=0 但 valid=false（服务端明确判定无效）。
+      cb(ApiResult{true, 0, {}, false});
+      break;
+    case 2:
+      // 传输失败：调用方应保留 token 留屏重试。
+      cb(ApiResult{false, 0, "stub transport down", false});
+      break;
+    case 3:
+      // code=-2：按无效处理（且 FakeVod 不接 AuthFailedHandler，等价于抑制全局跳转）。
+      cb(ApiResult{true, -2, {}, true});
+      break;
+    default:
+      // 第 5 个字段 dataTrue 对应 data.valid==true。
+      cb(ApiResult{true, 0, {}, false, true});
+      break;
+    }
   }
   void GetHomeSectionsAsync(SectionsCallback cb) override
   {
@@ -2048,7 +2163,14 @@ ui::screens::ScreenProbe* Probe(UiHostImpl& host)
 // ---------------- 契约工厂（自检替身；不链接 services 的 UWP 实现） ----------------
 namespace ui
 {
-std::unique_ptr<ISession> CreateSession(IUiServices&) { return std::make_unique<FakeSession>(); }
+std::unique_ptr<ISession> CreateSession(IUiServices&)
+{
+  auto session = std::make_unique<FakeSession>();
+  // issue #61 启动校验用例：host Init 前种入已保存会话（等价冷启动读到 fn_token）。
+  if (!g_seedSessionToken.empty())
+    session->Set(g_seedSessionHost, g_seedSessionUser, g_seedSessionToken);
+  return session;
+}
 std::unique_ptr<IServerBook> CreateServerBook(IUiServices&) { return std::make_unique<FakeServerBook>(); }
 std::unique_ptr<IAccountBook> CreateAccountBook(IUiServices&) { return std::make_unique<FakeAccountBook>(); }
 std::unique_ptr<ISearchHistory> CreateSearchHistory(IUiServices&) { return std::make_unique<FakeSearchHistory>(); }
@@ -7095,6 +7217,302 @@ int main()
   PushKey(input, Key::B);
   Step(host, input);
   Check(host.ExitRequested(), "B 在根屏（home）请求退出");
+
+  // ================= issue #61：status/check 启动校验 / 切账号 / 选服务器复用 =================
+  // 每个用例用独立 UiHostImpl（各自的 session/accountBook/vod 都由工厂新建，读上面的全局夹具），
+  // 共享 D2D factory 与 InputSource；不调 TryRestorePendingPlay，避免与启动校验时序耦合。
+  auto initHost = [&](UiHostImpl& h) {
+    input.Flush();
+    return h.InitForTest(factory, services, bridge, input, textInput);
+  };
+  const std::string kSeedHost = "stub-host:5667";
+
+  // A) 冷启动有 token + valid=true → startup → home，且请求带的是会话候选 token。
+  g_checkTokenMode = 0;
+  g_checkTokenCalls.clear();
+  g_seedSessionHost = kSeedHost;
+  g_seedSessionUser = "tester";
+  g_seedSessionToken = "seed-token";
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 A：host 初始化");
+    Check(std::strcmp(h.CurrentScreenName(), "startup") == 0, "A：有 token 冷启动先进 startup");
+    Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "A：校验通过 → home");
+    Check(g_checkTokenCalls.size() == 1 && g_checkTokenCalls[0].host == kSeedHost &&
+              g_checkTokenCalls[0].token == "seed-token",
+          "A：status/check 用会话 host+token");
+    h.Shutdown();
+  }
+
+  // B) 冷启动 valid=false → startup → login，且会话 token 被清（host/user 保留）。
+  g_checkTokenMode = 1;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 B：host 初始化");
+    Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "B：valid=false → login");
+    Check(!h.Context().session.HasToken(), "B：失效后清掉会话 token");
+    Check(h.Context().session.Host() == kSeedHost, "B：清 token 保留 host（N2）");
+    h.Shutdown();
+  }
+
+  // C) 冷启动传输失败 → 留 startup 显示重试、不清 token；重试成功 → home。
+  g_checkTokenMode = 2;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 C：host 初始化");
+    Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "startup") == 0, "C：网络失败留在 startup");
+    Check(h.Context().session.HasToken() && h.Context().session.Token() == "seed-token",
+          "C：网络失败保留 token");
+    Settle(h, input, drawContext, context.Get(), target); // Layout 注册并聚焦「重试」
+    Check(h.Focus().FocusedId() == "startup-retry", "C：错误态焦点落在重试按钮");
+    g_checkTokenMode = 0;
+    TapKey(h, input, Key::Enter);
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "C：重试校验通过 → home");
+    h.Shutdown();
+  }
+
+  // D) 账号页切账号：valid → 换会话进 home；invalid → 留卡清 token 并打开 login。
+  g_checkTokenMode = 0;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 D1：host 初始化");
+    Step(h, input); // startup valid → home
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "D1：起点 home");
+    h.Context().accounts.Add(kSeedHost, "guest", "guest-token");
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "D1：进入账号管理");
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter); // 卡片 → 打开切换确认框
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(h.Focus().FocusedId() == "account-dialog-primary", "D1：确认框默认焦点在确认");
+    TapKey(h, input, Key::Enter); // 确认 → SwitchAccount → status/check(valid)
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "D1：切账号校验通过 → home");
+    Check(h.Context().session.User() == "guest" && h.Context().session.Token() == "guest-token",
+          "D1：会话切换到目标账号");
+    h.Shutdown();
+  }
+  // D2：无种子 token 启动（直接 login 根屏），手动建立会话并导航账号页，切账号回 invalid。
+  g_seedSessionHost.clear();
+  g_seedSessionUser.clear();
+  g_seedSessionToken.clear();
+  g_checkTokenMode = 1;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 D2：host 初始化");
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "D2：无 token 起点 login");
+    h.Context().session.Set(kSeedHost, "tester", "current-token");
+    h.Context().accounts.Add(kSeedHost, "guest", "guest-token");
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter);
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter); // 确认切换 → check invalid
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "D2：切账号 invalid → 打开登录页");
+    Check(h.Context().accounts.TokenFor(kSeedHost, "guest").empty(),
+          "D2：失效账号留卡但 token 已清空");
+    auto users = h.Context().accounts.List(kSeedHost);
+    Check(std::find(users.begin(), users.end(), "guest") != users.end(),
+          "D2：账号卡仍保留在簿记");
+    Check(h.Context().session.User() == "tester" && h.Context().session.Token() == "current-token",
+          "D2：校验期间不改当前会话");
+    h.Shutdown();
+  }
+
+  // E) 选服务器复用旧 token（PendingServer 经 LoginScreen 消费 → startup server 模式）。
+  // E1：该服务器有最近账号且校验通过 → 直接 home，会话切到该账号。
+  g_checkTokenMode = 0;
+  g_checkTokenCalls.clear();
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 E1：host 初始化");
+    const std::string srv = "192.168.1.10:45346";
+    h.Context().accounts.Add(srv, "alice", "saved-token");
+    screens::TakePendingServer();
+    screens::SetPendingServer(srv, "fnOS");
+    Step(h, input); // LoginScreen.Frame 消费 Pending → Push startup(server)
+    Step(h, input); // 下一帧 drain 校验回包 → 跳转
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "E1：选服务器复用有效账号 → home");
+    Check(h.Context().session.User() == "alice" && h.Context().session.Token() == "saved-token",
+          "E1：会话切到簿记账号");
+    bool sawServerCheck = false;
+    for (auto const& call : g_checkTokenCalls)
+      if (call.host == srv && call.token == "saved-token") sawServerCheck = true;
+    Check(sawServerCheck, "E1：startup 以服务器凭据发 status/check");
+    h.Shutdown();
+  }
+
+  // E2：该服务器没有带 token 的账号 → 不进 startup，回落到 login 并绑定该 host。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 E2：host 初始化");
+    const std::string srv = "192.168.1.99:5667";
+    screens::TakePendingServer();
+    screens::SetPendingServer(srv, "bare");
+    Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "E2：无可复用凭据仍停 login");
+    auto* probe = Probe(h);
+    Check(probe && probe->DebugState().find("host=" + srv) != std::string::npos,
+          "E2：login 绑定所选服务器 host");
+    h.Shutdown();
+  }
+
+  // E3：服务器复用校验 invalid 且还有其它账号 → 删除该账号、收敛到账号管理页。
+  g_checkTokenMode = 1;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 E3：host 初始化");
+    const std::string srv = "srv-multi:5667";
+    // 先加 bob 再加 alice：Add 插最前，FirstCredential 取 alice（最近登录）。
+    h.Context().accounts.Add(srv, "bob", "token-bob");
+    h.Context().accounts.Add(srv, "alice", "token-alice");
+    screens::TakePendingServer();
+    screens::SetPendingServer(srv, "multi");
+    Step(h, input); // LoginScreen 消费 Pending → Push startup(server)
+    Step(h, input); // drain invalid 回包 → ResetRoot(account)
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0,
+          "E3：失效删除后仍有其它账号 → 账号管理页");
+    auto users = h.Context().accounts.List(srv);
+    Check(users.size() == 1 && users[0] == "bob", "E3：失效的 alice 整卡删除，bob 保留");
+    Check(h.Context().session.Token().empty(), "E3：不写入失效 token");
+    h.Shutdown();
+  }
+
+  // E4：服务器复用校验 invalid 且无其它账号 → 登录页。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 E4：host 初始化");
+    const std::string srv = "srv-solo:5667";
+    h.Context().accounts.Add(srv, "alice", "token-alice");
+    screens::TakePendingServer();
+    screens::SetPendingServer(srv, "solo");
+    Step(h, input); // LoginScreen 消费 Pending → Push startup(server)
+    Step(h, input); // drain invalid 回包 → 无剩余账号 → ResetRoot(login)
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "E4：失效且无其它账号 → 登录页");
+    Check(h.Context().accounts.List(srv).empty(), "E4：唯一账号已删除");
+    h.Shutdown();
+  }
+
+  // E5：从账号页切换到「另一台服务器」且复用校验失败时，不能清掉当前服务器的有效会话；
+  // 收敛到账号页并以 host 视图参数展示目标服务器剩余账号（issue #61 自查修正的会话污染）。
+  g_checkTokenMode = 1;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 E5：host 初始化");
+    const std::string hostA = "current-host:5667";
+    const std::string hostB = "other-host:5667";
+    // 当前会话在 hostA 且有效；hostA 不进 AccountBook（模拟 dev-session/仅会话）。
+    h.Context().session.Set(hostA, "owner", "token-A");
+    // hostB 有两个账号，alice 最近（FirstCredential 取她）；校验 invalid 后整卡删 alice、留 bob。
+    h.Context().accounts.Add(hostB, "bob", "token-bob");
+    h.Context().accounts.Add(hostB, "alice", "token-alice");
+    h.NavigateTo("account", ScreenParams{});
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "E5：起点账号页（hostA 视图）");
+
+    // 模拟账号页「切换服务器」选了 hostB（Pending 由栈顶 AccountScreen.Frame 消费）。
+    screens::TakePendingServer();
+    screens::SetPendingServer(hostB, "other");
+    Step(h, input); // AccountScreen 消费 Pending → Push startup(server, alice)
+    Step(h, input); // drain invalid → 删 alice → ResetRoot(account, host=hostB)
+    Settle(h, input, drawContext, context.Get(), target); // account 布局注册焦点卡
+
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0,
+          "E5：hostB 仍有 bob → 停在账号页（hostB 视图）");
+    bool hasBobCard = false;
+    for (auto const& entry : h.Focus().Entries())
+      if (entry.id == "account-card-bob") hasBobCard = true;
+    Check(hasBobCard, "E5：账号页展示的是 hostB 剩余账号 bob（host 视图参数生效）");
+    auto hostBUsers = h.Context().accounts.List(hostB);
+    Check(hostBUsers.size() == 1 && hostBUsers[0] == "bob", "E5：hostB 失效账号 alice 已删");
+    // 关键：hostA 当前会话原样保留，没有被 hostB 的失败 Set("","") 清掉。
+    Check(h.Context().session.Host() == hostA && h.Context().session.User() == "owner" &&
+              h.Context().session.Token() == "token-A",
+          "E5：当前服务器 hostA 会话不被污染");
+    h.Shutdown();
+  }
+
+  // F) 网络失败逃生出口（用户拍板方案）：错误态除「重试」外还有不清 token 的出口；
+  //    冷启动模式回 login（B 键同效），服务器复用模式 Pop 回来源页。
+  g_checkTokenMode = 2;
+  g_seedSessionHost = kSeedHost;
+  g_seedSessionUser = "tester";
+  g_seedSessionToken = "seed-token";
+  // F1：冷启动网络失败 → 两个出口焦点项；点「返回登录/切换服务器」→ login 且 token 保留。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 F1：host 初始化");
+    Step(h, input); // drain transport 失败回包 → 错误态
+    Settle(h, input, drawContext, context.Get(), target);
+    bool hasRetry = false, hasExit = false;
+    for (auto const& entry : h.Focus().Entries())
+    {
+      if (entry.id == "startup-retry") hasRetry = true;
+      if (entry.id == "startup-exit") hasExit = true;
+    }
+    Check(hasRetry && hasExit, "F1：错误态注册「重试」与「返回登录」两个焦点项");
+    Check(h.Focus().FocusedId() == "startup-retry", "F1：错误态默认焦点在重试（主操作）");
+    // 手柄方向导航：重试正下方即出口按钮，DPadDown 必须能到达（不能只靠 SetFocusById）。
+    h.Focus().SetFocusById("startup-retry");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadDown);
+    Check(h.Focus().FocusedId() == "startup-exit", "F1：DPadDown 从重试移到逃生出口");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F1：逃生出口 → 登录页（可切换服务器）");
+    Check(h.Context().session.HasToken() && h.Context().session.Token() == "seed-token",
+          "F1：逃生出口不清 token");
+    h.Shutdown();
+  }
+  // F2：错误态按 B 等价逃生出口（根屏默认 B 会退出应用，这里必须改道 login）。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 F2：host 初始化");
+    Step(h, input);
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::B);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F2：错误态 B 键 → 登录页而非退出");
+    Check(!h.ExitRequested(), "F2：B 键不触发退出应用");
+    Check(h.Context().session.Token() == "seed-token", "F2：B 出口保留 token");
+    h.Shutdown();
+  }
+  // F3：服务器复用模式网络失败 → 逃生出口 Pop 回来源页（login），不 ResetRoot。
+  g_seedSessionHost.clear();
+  g_seedSessionUser.clear();
+  g_seedSessionToken.clear();
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue61 F3：host 初始化（无种子 → login 根）");
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F3：起点 login");
+    ScreenParams sp;
+    sp.extra.emplace_back("mode", "server");
+    sp.extra.emplace_back("host", "srv-offline:5667");
+    sp.extra.emplace_back("user", "alice");
+    sp.extra.emplace_back("token", "saved-token");
+    Check(h.NavigateTo("startup", std::move(sp)), "F3：Push startup(server)");
+    Step(h, input); // drain transport 失败 → 错误态
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(std::strcmp(h.CurrentScreenName(), "startup") == 0, "F3：停在 startup 错误态");
+    h.Focus().SetFocusById("startup-exit");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F3：服务器模式逃生 → Pop 回 login");
+    Check(h.Nav().Depth() == 1, "F3：Pop 后栈深度收敛为 1（回到来源根屏）");
+    h.Shutdown();
+  }
+
+  // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。
+  g_checkTokenMode = 0;
+  g_seedSessionHost.clear();
+  g_seedSessionUser.clear();
+  g_seedSessionToken.clear();
+  screens::TakePendingServer();
 
   std::printf("[screens-selfcheck] checks=%d failures=%d\n", g_checks, g_failures);
   host.Shutdown();

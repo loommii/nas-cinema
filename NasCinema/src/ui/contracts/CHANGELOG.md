@@ -3,6 +3,31 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-18（token 状态校验，issue #61）`IVodApi::CheckTokenAsync` + 三态分类；`ISession::Token()`；`IAccountBook` 补两个 additive 方法**
+  - 新增纯虚 `IVodApi::CheckTokenAsync(host, token, ResultCallback)`：发
+    `POST /v/api/v1/user/status/check`（官方 `VB.l`，无 body），用显式候选 token 作
+    `Authorization`，内部 `suppressAuthFailed=true`（候选 token 可能属于别的账号，其 `-2`
+    不得触发全局 AuthFailedHandler）。实现把 `data.valid == true` 映射到 `ApiResult::dataTrue`；
+    响应里的 `data.token` 不消费（该接口不是刷新端点，官方三处调用同样只读 `valid`）。
+    纯虚新增（所有实现已同步补桩）；`token` 为空时直接返回 Invalid、不发请求。
+  - 新增自由函数 `ClassifyTokenCheck(ApiResult)` → `TokenCheck{Valid,Invalid,Unavailable}`：
+    `transportOk && code==0 && dataTrue` = Valid；`code==-2` 或 `code==0 && dataTrue==false`
+    = Invalid；`transportOk==false` 或其它非零业务/协议码 = Unavailable（HTTP 非 2xx、坏 JSON、
+    服务端 5xx 都归此类，调用方保留 token 给重试，不清登录态）。
+  - `ISession` 新增纯虚 `Token()`（取当前会话 token 原值，启动校验用）；三个实现
+    （`SessionImpl` / screens 与 framework 两个自测桩）同步补。纯虚新增，所有实现已同步。
+  - 新增自由函数 `NormalizeHostText` / `SameHost`：屏层与服务层共用的 host 规范化与
+    大小写无关比较（Trim + 去 scheme + 去尾斜杠）；`ScreenProbe.h` 的 `NormalizeScreenHost`、
+    `SessionFacade` 的 `StripScheme`、`LoginScreen` 均改为复用，不再各写一套。
+  - `IAccountBook` 新增两个**带默认实现的 additive 方法**，旧 fake 不改也能编译：
+    `FirstCredential(host)`（默认遍历 `List`+`TokenFor`，返回第一条带非空 token 的
+    `{user,token}`，对应官方 `HH.a()` 取最近登录账号 `get(0)`）与
+    `ClearToken(host,user)`（默认 no-op；services 实现为「留卡清 token」，供切账号判定失效后
+    保留账号卡但清空其 token，区别于选服务器失效路径的整卡 `Remove`）。
+  - 实现方影响：`ui/services/VodApi.*`、`ui/services/SessionFacade.cpp` 已实现；两个 fake
+    （`ScreensSelfCheck.cpp` 的 `FakeVod/FakeSession/FakeAccountBook`、
+    `FrameworkSelfCheck.cpp` 的 `StubVodApi/StubSession`）补桩。
+
 - **2026-12-17（字幕，修订上一条语义）`SubtitleChoice` 收敛为字幕选择唯一权威**
   - 上一条（同日）把 `SetSubtitleChoice` 定位为「播放页离开时记录」；现修订为：它是字幕选择的
     **唯一权威**（含关闭哨兵 `_no_display_`）。写方有两处 —— 播放页 `OnLeave` 写入本会话实际

@@ -24,6 +24,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <cctype>
 
 namespace ui
 {
@@ -46,6 +47,64 @@ struct ApiResult
   // 官方 VJ 只在 data==true 时弹成功提示并更新列表；false/缺失都按失败处理。
   bool dataTrue = false;
 };
+
+// status/check（官方 VB.l）的三态分类（issue #61）。调用方据此决定进首页 / 清登录态 / 留屏重试：
+//   Valid       = transportOk && code==0 && data.valid==true（CheckTokenAsync 把 valid 放进 dataTrue）
+//   Invalid     = transportOk && code==-2，或 code==0 但 valid!=true（含 data 为空 / 字段缺失）
+//   Unavailable = transportOk==false，或 HTTP 非 2xx / 非 JSON 这类 code=-1 协议层失败
+//                 —— 按「连不上服务器」处理，保留 token 给重试；服务端 5xx 不该清掉登录态。
+enum class TokenCheck
+{
+  Valid,
+  Invalid,
+  Unavailable,
+};
+
+inline TokenCheck ClassifyTokenCheck(ApiResult const& result)
+{
+  if (!result.transportOk) return TokenCheck::Unavailable;
+  if (result.code == -2) return TokenCheck::Invalid;
+  if (result.code == 0)
+    return result.dataTrue ? TokenCheck::Valid : TokenCheck::Invalid;
+  return TokenCheck::Unavailable;
+}
+
+// host 的统一规范化/比较（屏层与服务层共用一套，避免三份实现各说各话）：
+//   · Normalize：Trim + 去 http(s):// 前缀与尾斜杠，得到「host[:port]」（大小写保留原样用于展示）；
+//   · Same：对两个规范串做大小写无关比较（DNS 名不区分大小写）。
+// 存储层仍需调方（services）走 NormalizeHost；屏层只比较/展示时用这两个。
+inline std::string NormalizeHostText(std::string_view input)
+{
+  size_t begin = 0;
+  while (begin < input.size() && std::isspace(static_cast<unsigned char>(input[begin]))) ++begin;
+  size_t end = input.size();
+  while (end > begin && std::isspace(static_cast<unsigned char>(input[end - 1]))) --end;
+  std::string text(input.substr(begin, end - begin));
+  const auto startsWithIgnoreCase = [&](std::string_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i)
+      if (std::tolower(static_cast<unsigned char>(text[i])) !=
+          std::tolower(static_cast<unsigned char>(prefix[i])))
+        return false;
+    return true;
+  };
+  if (text.rfind("http://", 0) == 0) text.erase(0, 7);
+  else if (text.rfind("https://", 0) == 0) text.erase(0, 8);
+  while (!text.empty() && (text.back() == '/' || text.back() == '\\')) text.pop_back();
+  return text;
+}
+
+inline bool SameHost(std::string_view a, std::string_view b)
+{
+  const std::string left = NormalizeHostText(a);
+  const std::string right = NormalizeHostText(b);
+  if (left.size() != right.size()) return false;
+  for (size_t i = 0; i < left.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(left[i])) !=
+        std::tolower(static_cast<unsigned char>(right[i])))
+      return false;
+  return true;
+}
 
 // ---------------- 条目查询的封闭类型 ----------------
 // 值来自官方 `ItemTags.type` / `MediaAlbumModel.category`。查询侧用枚举，屏不用自己拼
@@ -695,6 +754,8 @@ public:
   virtual std::string Host() const = 0;   // 不含 scheme
   virtual std::string User() const = 0;
   virtual bool HasToken() const = 0;
+  // 当前会话 token 原值（启动校验要把它作为候选 token 显式传给 status/check）。
+  virtual std::string Token() const = 0;
   virtual void Set(std::string host, std::string user, std::string token) = 0;
   // 对齐 C# 版：只删 token，保留 host/user（回归问题 N2）
   virtual void ClearToken() = 0;
@@ -722,6 +783,14 @@ class IAccountBook
 {
 public:
   virtual ~IAccountBook() = default;
+
+  // 一个已保存账号的登录凭据（选服务器复用旧 token 用，issue #61）。
+  struct Credential
+  {
+    std::string user;
+    std::string token;
+  };
+
   virtual std::vector<std::string> List(std::string const& host) const = 0;
   virtual void Add(std::string const& host, std::string const& user) = 0;
   // t84 追加（additive）：带 token 的版本，切账号时把该账号 token 一并写入本地簿记。
@@ -739,6 +808,26 @@ public:
     (void)host;
     (void)user;
     return {};
+  }
+  // issue #61（additive）：该 host 下第一条带非空 token 的凭据。AccountStore 按「最近登录插最前」
+  // 维护顺序，第一条即官方 ConnectDeviceActivity 取的 get(0)。默认实现遍历 List + TokenFor，
+  // 旧 fake 不改也能编译（但拿不到 token，等价于无可复用凭据）。
+  virtual Credential FirstCredential(std::string const& host) const
+  {
+    for (auto const& user : List(host))
+    {
+      std::string token = TokenFor(host, user);
+      if (!token.empty()) return Credential{user, std::move(token)};
+    }
+    return {};
+  }
+  // issue #61（additive）：留卡清 token —— 账号卡保留在簿记里，只把 token 置空（切账号校验
+  // 判定 token 失效时用，区别于选服务器路径的整卡 Remove）。默认实现无操作，旧 fake 可不实现；
+  // services 与屏幕自测 fake 提供真实行为。
+  virtual void ClearToken(std::string const& host, std::string const& user)
+  {
+    (void)host;
+    (void)user;
   }
   virtual void Remove(std::string const& host, std::string const& user) = 0;
 };
@@ -794,6 +883,15 @@ public:
   virtual void GetServerVersionAsync(std::string const& host,
                                      std::function<void(ApiResult, std::string)> cb) = 0;
   virtual void LogoutAsync(ResultCallback cb) = 0;
+
+  // issue #61：`POST /v/api/v1/user/status/check`（官方 VB.l），校验候选 token 是否仍有效。
+  // host/token 显式给出：启动时是会话 token、切账号/选服务器时是簿记里别的账号的 token，
+  // 不能依赖当前会话的 Authorization。无请求体；服务端回 {status,token,valid}，实现只把
+  // `data.valid == true` 映射到 ApiResult::dataTrue（不消费返回的 token —— 该接口不续期）。
+  // 内部按 suppressAuthFailed 发送：候选 token 撞上 -2 由调用方按三态处理，不触发全局
+  // SetAuthFailedHandler（否则切别的账号时会先清掉当前会话）。回调仍在工作线程。
+  virtual void CheckTokenAsync(std::string const& host, std::string const& token,
+                               ResultCallback cb) = 0;
 
   // 浏览
   virtual void GetHomeSectionsAsync(SectionsCallback cb) = 0;

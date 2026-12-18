@@ -78,6 +78,9 @@ public:
   // 记录因此留存。这里只导航、**不删记录** —— 记录在下一次干净退出时由播放屏自己清掉。
   // 未登录、当前已在播放页、记录缺失、账号不匹配（含缺 host/user 行）时返回 false。
   bool TryRestorePendingPlay();
+  // 启动校验（startup 屏）结束前 App 就可能尝试恢复播放：先挂起，等 startup 离开后补一次。
+  // App 侧 m_restoreAttempted 只调一次，重试责任在 host 内部。
+  void TryRestoreAfterStartupIfNeeded();
 
 private:
   class DrawProxy;
@@ -128,6 +131,8 @@ private:
   int m_renderSamples = 0;
   std::string m_noFocusScreen;
   std::chrono::steady_clock::time_point m_lastThumbStep{};
+  // 启动校验期间到达的播放恢复请求挂起，校验结束后在 Frame 里补一次（issue #61）。
+  bool m_restorePendingAfterStartup = false;
 };
 
 } // namespace ui

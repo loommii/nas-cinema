@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -39,6 +40,8 @@ public:
   void GetServerVersionAsync(std::string const& host,
                              std::function<void(ui::ApiResult, std::string)> cb) override;
   void LogoutAsync(ResultCallback cb) override;
+  void CheckTokenAsync(std::string const& host, std::string const& token,
+                       ResultCallback cb) override;
 
   // 浏览
   void GetHomeSectionsAsync(SectionsCallback cb) override;
@@ -128,9 +131,13 @@ private:
             std::function<void(ApiResult)> cb);
   // baseUrl/token 明确给出（登录、扫码这些尚未建立会话的请求用）。
   // suppressAuthFailed：code=-2 时不触发「回登录屏」（播放心跳专用，见 ReportPlayRecordAsync）。
+  // explicitToken 有值时用它作 Authorization（校验别的账号的候选 token，issue #61）；
+  // 无值（nullopt）时按 withToken 取当前会话 token。不用空串当哨兵：空 token 是合法的
+  // 「调用方传了空」，不能静默退回当前会话 token。
   void SendWith(std::string baseUrl, std::string method, std::string path, std::string body,
                 bool withToken, std::function<void(ApiResult)> cb,
-                bool suppressAuthFailed = false);
+                bool suppressAuthFailed = false,
+                std::optional<std::string> explicitToken = std::nullopt);
   // 当前会话的 POST，且抑制 authFailed（播放进度上报）。
   void SendSuppressed(std::string path, std::string body, std::function<void(ApiResult)> cb);
   // 拉原始字节（`/subtitle/dl/{guid}` 这类非 JSON 端点）。不走 ParseApiResponse：

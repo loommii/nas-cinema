@@ -299,10 +299,11 @@ bool UiHostImpl::InitInternal(DX::DeviceResources* resources, IDrawContextFactor
 
   ScreenRegistry& registry = ScreenRegistry::Instance();
   bool pushed = false;
-  // 已有会话就直接进首页：重启后回到登录页要求重新扫码是错的（登录态还没失效）。
-  // 契约里 ISession 只删 token、保留 host/user，所以这里判的是 token 而不是 host。
+  // 有本地 token 时先进 startup 校验屏（issue #61）：校验通过由它 ResetRoot("home")，
+  // 失效清 token 回 login，网络失败留屏重试。不再未校验直接建首页（旧行为靠首页请求 -2 兜底）。
+  // login 仍是注册的根屏（isRoot=true）：无 token 时 RootId() 仍返回它。
   std::string rootId = registry.RootId();
-  if (m_session->HasToken() && registry.Has("home")) rootId = "home";
+  if (m_session->HasToken() && registry.Has("startup")) rootId = "startup";
   if (!rootId.empty())
   {
     std::unique_ptr<Screen> root = registry.Create(rootId);
@@ -413,6 +414,14 @@ bool UiHostImpl::NavigateTo(std::string_view id, ScreenParams params)
 bool UiHostImpl::TryRestorePendingPlay()
 {
   if (!m_initialized || !m_nav || !m_services || !m_session) return false;
+  // 启动校验（startup 屏）还没结束：不能把 player 压在校验屏上 —— 校验失败会 ResetRoot 到
+  // login，连同 player 一起销毁，且可能用过期 token 起播。挂起，由 Frame 在校验结束后补一次。
+  if (std::string_view(CurrentScreenName()) == "startup")
+  {
+    m_restorePendingAfterStartup = true;
+    FnTv::Log("UI：恢复播放等待启动校验结束");
+    return false;
+  }
   if (!m_session->HasToken())
   {
     FnTv::Log("UI：有未完成的播放记录，但当前没有登录会话，不恢复");
@@ -471,6 +480,26 @@ bool UiHostImpl::TryRestorePendingPlay()
   if (ok) FnTv::Log("UI：恢复上次播放 %s（用户 %s）", lines[0].c_str(), user.c_str());
   else FnTv::Log("UI：恢复上次播放失败（导航被拒）");
   return ok;
+}
+
+void UiHostImpl::TryRestoreAfterStartupIfNeeded()
+{
+  if (!m_restorePendingAfterStartup || !m_nav) return;
+  const std::string_view top = CurrentScreenName();
+  // startup 仍在栈顶（网络失败留屏重试）时继续等。
+  if (top == "startup") return;
+  m_restorePendingAfterStartup = false;
+  // 只有校验成功落到 home 才补恢复。落到 login 有两种：校验 invalid（token 已清）或
+  // 网络失败后用户走「返回登录/切换服务器」逃生出口（token 仍在）——后者是用户主动改道，
+  // 不能再把 player 压到 login 上；两种情况都取消本次自动恢复。
+  if (top != "home")
+  {
+    FnTv::Log("UI：启动校验未进入首页（当前 %.*s），取消本次播放恢复",
+              static_cast<int>(top.size()), top.data());
+    return;
+  }
+  FnTv::Log("UI：启动校验通过进入首页，补做播放恢复");
+  TryRestorePendingPlay();
 }
 
 void UiHostImpl::SetWindowActive(bool active)
@@ -614,6 +643,8 @@ void UiHostImpl::Frame(double dtSeconds)
   // 否则这一帧画的是上一帧的文本（见 ITextInput.h 的重入约束）。
   if (m_textInput) m_textInput->Frame(dtSeconds);
   if (m_nav) m_nav->Frame(dtSeconds);
+  // 启动校验结束（离开 startup 屏）后补上被门控的播放恢复（见 TryRestorePendingPlay）。
+  TryRestoreAfterStartupIfNeeded();
   m_toast.Tick(dtSeconds);
   m_animator.Update(dtSeconds);
   m_focus.Frame(dtSeconds);
