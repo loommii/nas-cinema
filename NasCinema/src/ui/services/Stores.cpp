@@ -204,6 +204,24 @@ void AccountStore::Remove(std::string_view host, std::string_view user)
     Save(entries);
 }
 
+void AccountStore::ClearToken(std::string_view host, std::string_view user)
+{
+  const std::string wantedHost = NormalizeHost(host);
+  auto entries = Load();
+  bool changed = false;
+  for (auto& entry : entries)
+  {
+    if (EqualsIgnoreCase(entry.host, wantedHost) && EqualsIgnoreCase(entry.user, user) &&
+        !entry.token.empty())
+    {
+      entry.token.clear();
+      changed = true;
+    }
+  }
+  if (changed)
+    Save(entries);
+}
+
 void AccountStore::Save(std::vector<Entry> const& entries) const
 {
   std::string raw;

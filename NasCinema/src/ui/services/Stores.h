@@ -73,6 +73,9 @@ public:
   // 先删后插到最前；最多 8 条。
   void Add(std::string_view host, std::string_view user, std::string_view token, bool admin);
   void Remove(std::string_view host, std::string_view user);
+  // issue #61：保留账号卡，只把该 host+user 的 token 置空（切账号校验失效后用）。
+  // 与 Remove 的区别：账号仍出现在 List（点它走重新登录），但 TokenFor 返回空。
+  void ClearToken(std::string_view host, std::string_view user);
 
 private:
   void Save(std::vector<Entry> const& entries) const;

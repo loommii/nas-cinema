@@ -47,19 +47,29 @@ public:
   // 官方进入时焦点在账号网格（选中第一个账号），不是「切换服务器」。
   std::string_view InitialFocusId() const override { return {}; }
 
-  void OnEnter(ScreenContext& ctx, ScreenParams const&) override
+  void OnEnter(ScreenContext& ctx, ScreenParams const& params) override
   {
     m_token = std::make_shared<AsyncToken>();
     ++m_epoch;
-    m_accounts = ctx.accounts.List(ctx.session.Host());
+    m_switchBusy = false;
+    // issue #61：从「选服务器复用校验失败」收敛到本屏时带 host 参数，展示的是目标服务器的账号，
+    // 不是当前会话所在服务器；缺省（常规从首页进入）用当前会话 host。统一去掉可能的 scheme。
+    const std::string paramHost = NormalizeScreenHost(params.Get("host"));
+    const std::string sessionHost = NormalizeScreenHost(ctx.session.Host());
+    m_viewHost = paramHost.empty() ? sessionHost : paramHost;
+    m_viewingOtherServer = !paramHost.empty() && !SameHost(m_viewHost, sessionHost);
+    m_accounts = ctx.accounts.List(m_viewHost);
+    // 只有看的正是当前会话服务器且会话有 token 时，才有「当前账号」标记。
     // 没有 token 时会话里的 user 只是「上次是谁」（ClearToken 保留 host/user，N2），
     // 不是当前账号：退出登录后若把它当 current，会把它塞回列表并标成「当前账号」。
-    m_current = ctx.session.HasToken() ? ctx.session.User() : std::string();
+    m_current = (!m_viewingOtherServer && ctx.session.HasToken()) ? ctx.session.User()
+                                                                  : std::string();
     // 用 dev-session 免登录进来的账号不在 AccountStore 里，但它是当前账号，卡片必须显示。
     if (!m_current.empty() &&
         std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
       m_accounts.insert(m_accounts.begin(), m_current);
-    FnTv::Log("UI 账号：current=%s accounts=%zu", m_current.c_str(), m_accounts.size());
+    FnTv::Log("UI 账号：host=%s current=%s accounts=%zu", m_viewHost.c_str(), m_current.c_str(),
+              m_accounts.size());
     m_serverName.clear();
     m_admin = false;
     m_dialogOpen = false;
@@ -74,13 +84,18 @@ public:
   // 当前账号也可能变了（切服务器场景由登录页重建栈，不会回到这里；添加用户会）。
   void OnResume(ScreenContext& ctx) override
   {
-    m_accounts = ctx.accounts.List(ctx.session.Host());
-    m_current = ctx.session.HasToken() ? ctx.session.User() : std::string();
+    // 当前会话 host 可能因切服务器/重新登录而变，重算本屏视图归属，避免 stale 标记。
+    m_viewingOtherServer =
+        !m_viewHost.empty() && !SameHost(m_viewHost, NormalizeScreenHost(ctx.session.Host()));
+    m_accounts = ctx.accounts.List(m_viewHost);
+    m_current = (!m_viewingOtherServer && ctx.session.HasToken()) ? ctx.session.User()
+                                                                  : std::string();
     if (!m_current.empty() &&
         std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
       m_accounts.insert(m_accounts.begin(), m_current);
     m_autoFocus = true;
-    FnTv::Log("UI 账号：返回刷新 current=%s accounts=%zu", m_current.c_str(), m_accounts.size());
+    FnTv::Log("UI 账号：返回刷新 host=%s current=%s accounts=%zu", m_viewHost.c_str(),
+              m_current.c_str(), m_accounts.size());
     RefreshServerConfig();
     RefreshUserInfo();
   }
@@ -90,7 +105,7 @@ public:
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string host = Host().Context().session.Host();
+    const std::string host = m_viewHost;
     if (host.empty()) return;
     Host().Context().vod.GetServerConfigAsync(host, [this, queue, token, epoch](
                                                         ApiResult result, std::string name) {
@@ -103,8 +118,9 @@ public:
 
   void RefreshUserInfo()
   {
-    // 没有 token 时 /user/info 必然 401：退出登录后重进本页不必再打一次。
-    if (!Host().Context().session.HasToken()) return;
+    // 只有本屏展示的就是当前会话服务器时，/user/info 才拿得到当前账号信息；
+    // 展示其它服务器（复用校验失败后的剩余账号）时不查，避免用当前 token 打错服务器。
+    if (m_viewingOtherServer || !Host().Context().session.HasToken()) return;
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
@@ -130,14 +146,18 @@ public:
 
   void Frame(ScreenContext&, double dtSeconds) override
   {
-    // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）：
-    // 打开该服务器的登录页，登录成功后由登录页重建栈进新服务器首页。
+    // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）。
+    // issue #61：该服务器簿记里有带 token 的账号时，先经 startup 屏校验复用，对齐官方
+    // ConnectDeviceActivity；没有可复用凭据才打开该服务器的登录页（原流程）。
     if (Pending().valid)
     {
       PendingServer pending = TakePendingServer();
-      FnTv::Log("UI 账号：切换服务器 → %s，打开登录页", pending.host.c_str());
+      if (BeginServerCredentialCheck(Host(), pending))
+        return;
+      const std::string bareHost = NormalizeScreenHost(pending.host);
+      FnTv::Log("UI 账号：切换服务器 → %s，无已保存 token，打开登录页", bareHost.c_str());
       ScreenParams params;
-      params.extra.emplace_back("host", pending.host);
+      params.extra.emplace_back("host", bareHost);
       Host().Nav().Push("login", std::move(params));
       return;
     }
@@ -233,11 +253,11 @@ public:
 
     TextStyle server = Text(40.0f, style::textTitle);
     const std::wstring serverLabel =
-        m_serverName.empty() ? HostLabel(Host().Context().session.Host()) : Wide(m_serverName);
+        m_serverName.empty() ? HostLabel(m_viewHost) : Wide(m_serverName);
     dc.DrawText(serverLabel, Rect{96.0f, 222.0f, 900.0f, 52.0f}, server);
     const float nameWidth = dc.MeasureText(serverLabel, server).w;
     TextStyle ip = Text(36.0f, style::textDesc);
-    dc.DrawText(HostLabel(Host().Context().session.Host()),
+    dc.DrawText(HostLabel(m_viewHost),
                 Rect{96.0f + nameWidth + 10.0f, 222.0f, 1200.0f, 52.0f}, ip);
 
     for (size_t i = 0; i < m_accountRects.size() && i < m_accounts.size(); ++i)
@@ -323,11 +343,11 @@ private:
 
   void AddAccount()
   {
-    // 官方「添加用户」卡：带当前服务器打开登录页（`C2064pr.G`），扫码/密码都行；
+    // 官方「添加用户」卡：带当前展示的服务器打开登录页（`C2064pr.G`），扫码/密码都行；
     // 登录成功后由登录页重建栈直接进新首页，本页随之销毁（等价官方 finish()+MainActivity）。
-    FnTv::Log("UI 账号：添加用户 → 打开登录页（服务器 %s）", Host().Context().session.Host().c_str());
+    FnTv::Log("UI 账号：添加用户 → 打开登录页（服务器 %s）", m_viewHost.c_str());
     ScreenParams params;
-    params.extra.emplace_back("host", Host().Context().session.Host());
+    params.extra.emplace_back("host", m_viewHost);
     Host().Nav().Push("login", std::move(params));
   }
 
@@ -369,11 +389,15 @@ private:
     }
   }
 
-  // 官方「切换到该账号」：簿记里有该账号 token 就直接换会话，否则回登录页重新登
-  //（`W1.f` 里 token 为空走 `G()` = 登录页）。
+  // 官方「切换到该账号」（W1.f → C0963d2 case 0）：簿记里有该账号 token 时先调
+  // status/check，校验通过才换会话进首页；无效则保留账号卡、清空其簿记 token 并打开登录页；
+  // 网络失败不清任何 token，就地提示可再次点按重试。
   void SwitchAccount(std::string const& user)
   {
-    const std::string host = Host().Context().session.Host();
+    if (m_switchBusy) return;
+    // 用本屏展示的服务器 host：可能是当前会话服务器，也可能是「选服务器复用失败」后
+    // 带 host 参数展示的其它服务器（此时切过去等于正式切换到该服务器账号）。
+    const std::string host = m_viewHost;
     const std::string token = Host().Context().accounts.TokenFor(host, user);
     if (token.empty())
     {
@@ -383,12 +407,45 @@ private:
       AddAccount();
       return;
     }
-    Host().Context().session.Set(host, user, token);
-    // 已看覆盖层属于「本次会话」：不清的话上一个账号的标记会带进新账号。
-    Host().Context().watched.Clear();
-    FnTv::Log("UI 账号：已切换到 %s", user.c_str());
-    // 重建栈而不是 Replace：账号页压在首页上，只替换栈顶会留下旧首页（官方同样重建 MainActivity）。
-    Host().Nav().ResetRoot("home", ScreenParams{});
+
+    m_switchBusy = true;
+    ShowStatus(L"正在校验账号…");
+    auto alive = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    Host().Context().vod.CheckTokenAsync(
+        host, token, [this, queue, alive, epoch, host, user, token](ApiResult result) {
+          queue->Post(0, [this, alive, epoch, host, user, token, result]() {
+            if (!alive->alive || epoch != m_epoch) return;
+            m_switchBusy = false;
+            switch (ClassifyTokenCheck(result))
+            {
+            case TokenCheck::Valid:
+              FnTv::Log("UI 账号：切换到 %s（status/check 通过）", user.c_str());
+              Host().Context().session.Set(host, user, token);
+              // 重插簿记置为最近登录（FirstCredential 取 get(0)，对齐登录路径的写法）。
+              Host().Context().accounts.Add(host, user, token);
+              // 已看覆盖层属于「本次会话」：不清的话上一个账号的标记会带进新账号。
+              Host().Context().watched.Clear();
+              // 重建栈而不是 Replace：账号页压在首页上，只替换栈顶会留下旧首页（官方同样重建 MainActivity）。
+              Host().Nav().ResetRoot("home", ScreenParams{});
+              break;
+            case TokenCheck::Invalid:
+              // 留卡清 token（区别于选服务器路径的整卡删除）：卡片还在，再点走无 token 登录分支。
+              FnTv::Log("UI 账号：切换 %s 校验无效，清空簿记 token 并打开登录页", user.c_str());
+              Host().Context().accounts.ClearToken(host, user);
+              m_accounts = Host().Context().accounts.List(host);
+              AddAccount();
+              break;
+            case TokenCheck::Unavailable:
+              // 网络/协议层失败：保留当前会话与目标 token，允许再次点按重试。
+              FnTv::Log("UI 账号：切换 %s 校验遇服务器不可用（transport=%d code=%d），保留登录态",
+                        user.c_str(), result.transportOk ? 1 : 0, result.code);
+              ShowStatus(L"连不上服务器，请重试");
+              break;
+            }
+          });
+        });
   }
 
   // 官方 Z1（LogoutDialog 确认，当前账号）：登出接口 + 从本地簿记删除该账号；
@@ -436,8 +493,8 @@ private:
   void RemoveAccount(std::string const& user)
   {
     if (user.empty()) return;
-    Host().Context().accounts.Remove(Host().Context().session.Host(), user);
-    m_accounts = Host().Context().accounts.List(Host().Context().session.Host());
+    Host().Context().accounts.Remove(m_viewHost, user);
+    m_accounts = Host().Context().accounts.List(m_viewHost);
     ShowStatus(L"已移除账号 " + Wide(user));
     if (!m_accounts.empty())
       Host().Focus().SetFocusById("account-card-" + m_accounts.front());
@@ -566,12 +623,17 @@ private:
   std::vector<std::string> m_accounts;
   std::vector<Rect> m_accountRects;
   std::string m_current;
+  // 本屏当前展示哪个服务器的账号：常规进入 = 当前会话 host；带 ScreenParams["host"] 进入
+  // （选服务器复用校验失败后的剩余账号）时是目标服务器。所有列表/增删/切账号操作都按它走。
+  std::string m_viewHost;
+  bool m_viewingOtherServer = false;
   std::string m_serverName;
   bool m_admin = false;
   bool m_autoFocus = true;
   bool m_dialogOpen = false;
   DialogKind m_dialogKind = DialogKind::Logout;
   std::string m_dialogUser;
+  bool m_switchBusy = false;
   std::wstring m_status;
   double m_statusSeconds = 0.0;
   std::string m_error;

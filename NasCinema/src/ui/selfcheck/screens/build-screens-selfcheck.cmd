@@ -31,6 +31,7 @@ cl %FLAGS% /Fo%OUT%\ /Fd%OUT%\screens-selfcheck.pdb ^
   NasCinema\src\ui\screens\ScreenUtil.cpp ^
   NasCinema\src\ui\screens\TextEditBox.cpp ^
   NasCinema\src\ui\screens\LoginScreen.cpp ^
+  NasCinema\src\ui\screens\StartupScreen.cpp ^
   NasCinema\src\ui\screens\ServerListScreen.cpp ^
   NasCinema\src\ui\screens\ServerAddScreen.cpp ^
   NasCinema\src\ui\screens\HomeScreen.cpp ^
@@ -71,7 +72,7 @@ if errorlevel 1 (
 echo [screens-selfcheck] link
 link /nologo /OUT:%OUT%\screens-selfcheck.exe ^
   %OUT%\ScreensSelfCheck.obj %OUT%\ScreenUtil.obj %OUT%\TextEditBox.obj ^
-  %OUT%\LoginScreen.obj %OUT%\ServerListScreen.obj %OUT%\ServerAddScreen.obj ^
+  %OUT%\LoginScreen.obj %OUT%\StartupScreen.obj %OUT%\ServerListScreen.obj %OUT%\ServerAddScreen.obj ^
   %OUT%\HomeScreen.obj %OUT%\DetailScreen.obj %OUT%\TvDetailScreen.obj %OUT%\SeasonDetailScreen.obj %OUT%\PersonDetailScreen.obj %OUT%\PlayerScreen.obj ^
   %OUT%\LibraryScreen.obj %OUT%\EpisodeListScreen.obj %OUT%\SearchScreen.obj ^
   %OUT%\SettingsScreen.obj %OUT%\AccountScreen.obj %OUT%\MoreScreen.obj %OUT%\AboutScreen.obj ^

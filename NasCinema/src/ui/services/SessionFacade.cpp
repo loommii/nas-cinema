@@ -14,19 +14,6 @@ namespace ui::services
 namespace
 {
 
-bool StartsWithIgnoreCase(std::string_view text, std::string_view prefix)
-{
-  if (text.size() < prefix.size())
-    return false;
-  for (size_t i = 0; i < prefix.size(); ++i)
-  {
-    if (std::tolower(static_cast<unsigned char>(text[i])) !=
-        std::tolower(static_cast<unsigned char>(prefix[i])))
-      return false;
-  }
-  return true;
-}
-
 std::string Trim(std::string_view text)
 {
   size_t begin = 0;
@@ -42,12 +29,7 @@ std::string Trim(std::string_view text)
 
 std::string StripScheme(std::string_view host)
 {
-  std::string text = Trim(host);
-  if (StartsWithIgnoreCase(text, "http://"))
-    text.erase(0, 7);
-  else if (StartsWithIgnoreCase(text, "https://"))
-    text.erase(0, 8);
-  return text;
+  return NormalizeHostText(host);
 }
 
 std::string ToBaseUrl(std::string_view host)
@@ -55,7 +37,9 @@ std::string ToBaseUrl(std::string_view host)
   std::string text = Trim(host);
   if (text.empty())
     return text;
-  if (!StartsWithIgnoreCase(text, "http://") && !StartsWithIgnoreCase(text, "https://"))
+  std::string head = text.size() < 8 ? text : text.substr(0, 8);
+  for (char& c : head) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (head.rfind("http://", 0) != 0 && head.rfind("https://", 0) != 0)
     text = "http://" + text;
   while (text.size() > 8 && text.back() == '/')
     text.pop_back();
@@ -113,6 +97,7 @@ public:
   std::string Host() const override { return StripScheme(m_store.Host()); }
   std::string User() const override { return m_store.User(); }
   bool HasToken() const override { return !m_store.Token().empty(); }
+  std::string Token() const override { return m_store.Token(); }
 
   void Set(std::string host, std::string user, std::string token) override
   {
@@ -178,7 +163,7 @@ public:
     const std::string wanted = StripScheme(host);
     for (auto const& entry : m_store.Load())
     {
-      if (StripScheme(entry.host) == wanted)
+      if (ui::SameHost(entry.host, wanted))
         users.push_back(entry.user);
     }
     return users;
@@ -188,7 +173,7 @@ public:
   {
     // 契约只给 host+user；C# AccountStore 还要 token。只有「当前会话正是这个账号」时
     // 才拿得到 token，其它情况忽略（不写一条永远无法探测的坏记录）。
-    if (StripScheme(m_session.Host()) != StripScheme(host) || m_session.User() != user ||
+    if (!ui::SameHost(m_session.Host(), host) || m_session.User() != user ||
         m_session.Token().empty())
       return;
     m_store.Add(ToBaseUrl(host), user, m_session.Token(), false);
@@ -213,9 +198,26 @@ public:
     const std::string wanted = StripScheme(host);
     for (auto const& entry : m_store.Load())
     {
-      if (StripScheme(entry.host) == wanted && entry.user == user) return entry.token;
+      if (ui::SameHost(entry.host, wanted) && entry.user == user) return entry.token;
     }
     return {};
+  }
+
+  // AccountStore 按「最近登录插最前」维护顺序，第一条带 token 的就是官方 get(0) 选中的账号。
+  Credential FirstCredential(std::string const& host) const override
+  {
+    const std::string wanted = StripScheme(host);
+    for (auto const& entry : m_store.Load())
+    {
+      if (ui::SameHost(entry.host, wanted) && !entry.token.empty())
+        return Credential{entry.user, entry.token};
+    }
+    return {};
+  }
+
+  void ClearToken(std::string const& host, std::string const& user) override
+  {
+    m_store.ClearToken(ToBaseUrl(host), user);
   }
 
 private:

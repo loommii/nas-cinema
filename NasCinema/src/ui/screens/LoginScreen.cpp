@@ -84,6 +84,10 @@ public:
     if (Pending().valid)
     {
       PendingServer pending = TakePendingServer();
+      // issue #61：选中的服务器在簿记里有最近登录账号的 token 时，先校验复用（对齐官方
+      // ConnectDeviceActivity）；校验屏压在登录页上，失效/取消仍可回到登录流程。
+      if (BeginServerCredentialCheck(Host(), pending))
+        return;
       SetHost(ctx, pending.host);
       if (!pending.name.empty()) m_serverName = pending.name;
     }
@@ -254,16 +258,9 @@ private:
 
   bool CaretVisible() const { return m_blink < 0.5; }
 
-  static std::string StripScheme(std::string host)
-  {
-    if (host.rfind("http://", 0) == 0) return host.substr(7);
-    if (host.rfind("https://", 0) == 0) return host.substr(8);
-    return host;
-  }
-
   void SetHost(ScreenContext& ctx, std::string host)
   {
-    host = StripScheme(std::move(host));
+    host = NormalizeScreenHost(std::move(host));
     if (host.empty()) return;
     m_host = std::move(host);
     m_needServerList = false;
@@ -498,11 +495,12 @@ private:
 
   void DrawTopBar(IDrawContext& dc)
   {
-    const std::string shownName = m_serverName.empty() ? StripScheme(m_host) : m_serverName;
+    const std::string shownName =
+        m_serverName.empty() ? NormalizeScreenHost(m_host) : m_serverName;
     TextStyle name = Text(36.0f, style::textTitle, 400.0f, HAlign::Right, VAlign::Middle);
     dc.DrawText(Wide(shownName), Rect{700.0f, 60.0f, 440.0f, 80.0f}, name);
     TextStyle ip = Text(36.0f, style::textDesc, 400.0f, HAlign::Right, VAlign::Middle);
-    dc.DrawText(Wide(StripScheme(m_host)), Rect{1140.0f, 60.0f, 350.0f, 80.0f}, ip);
+    dc.DrawText(Wide(NormalizeScreenHost(m_host)), Rect{1140.0f, 60.0f, 350.0f, 80.0f}, ip);
     DrawPill(dc, m_switchRect, L"切换服务器", Host().Focus().IsFocused("login-switch"), false,
              32.0f);
   }
