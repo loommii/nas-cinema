@@ -151,6 +151,7 @@ LibraryInfo MapLibrary(ui::IJsonValue const& object)
   info.poster = json::Str(&object, "poster");
   info.posterType = json::Int(&object, "poster_type", 0);
   info.category = json::Str(&object, "category");
+  info.viewType = json::Int(&object, "view_type", 0);
   return info;
 }
 

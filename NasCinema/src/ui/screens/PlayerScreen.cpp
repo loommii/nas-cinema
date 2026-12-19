@@ -8,6 +8,7 @@
 #include "ui/framework/Navigation.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/AssetView.h"
 #include "ui/screens/PlaybackSessionReporter.h"
 #include "ui/screens/PlayerOverlays.h"
@@ -16,6 +17,7 @@
 #include "ui/screens/SeekAccumulator.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/ViewTypeSwitcher.h"
 #include "ui/services/SubtitleCoordinator.h"
 
 #include "Log.h"
@@ -28,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 namespace ui::screens
@@ -405,6 +408,12 @@ public:
     m_drawerScroll = ScrollModel{};
     m_drawerScrollTab = TabPage::Settings;
     m_seek = SeekAccumulator{};
+    // 选集视图（playlist:setting）：官方 `C0517Tp` 默认卡片 `r0=true`，异步读账号回显。
+    m_epCardMode = true;
+    m_epPrefSeq = 0;
+    m_epPrefRequested = false;
+    m_posterCache.clear();
+    m_epPosterFailed.clear();
 
     {
       std::lock_guard<std::mutex> lock(m_observerMutex);
@@ -584,6 +593,11 @@ public:
         m_seasonGuid = url.parentGuid;
         if (!m_seasonGuid.empty())
         {
+          if (!m_epPrefRequested)
+          {
+            m_epPrefRequested = true;
+            LoadEpisodeViewPreference(Host().Context());
+          }
           LoadSiblings(Host().Context());
           // 抽屉还没开过才改默认页：用户已经开始操作了就别把他手里的 tab 抽走。
           if (!m_drawerOpen) m_drawerTab = TabPage::Episode;
@@ -1626,6 +1640,7 @@ public:
     }
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    ++m_epPrefSeq;
     m_subtitle.EndPlayback();
     m_subtitleResetInFlight = 0;
     m_subtitleResetOp = 0;
@@ -2209,8 +2224,21 @@ public:
         Host().Focus().SetFocusById(SpeedItemId(CurrentSpeedIndex()));
         break;
       case TabPage::Episode:
-        Host().Focus().SetFocusById(EpisodeItemId(std::max(0, m_currentIndex)));
+      {
+        // m_currentIndex 是季内集号（index），抽屉条目按 m_siblings 下标排；
+        // 找不到当前集（继续播放直起等）时退回下标 0。
+        int index = 0;
+        for (size_t i = 0; i < m_siblings.size(); ++i)
+        {
+          if (m_siblings[i].guid == m_guid)
+          {
+            index = static_cast<int>(i);
+            break;
+          }
+        }
+        Host().Focus().SetFocusById(EpisodeItemId(index));
         break;
+      }
       case TabPage::Settings: Host().Focus().SetFocusById("player-set-" + std::to_string(m_settingsTile)); break;
       case TabPage::Subtitle:
         // 官方 `C2774y60.V()`：进字幕页时焦点送进当前子页的第一项（骨架首行是「添加字幕」）。
@@ -2612,16 +2640,53 @@ public:
     }
   }
 
-  // 选集网格：15 列、间距 18、左右 40、上 20；按钮 64 高；超出可视行数时纵向滚动。
+  // 选集抽屉（官方 `fragment_episode_list.xml`）：
+  //   · 头部一行 72 高、marginTop 20：最右 ViewTypeSwitcher（marginStart 28）；左右 padding 40。
+  //   · 卡片模式（官方 `rl_episode`）：item_episode_card_small 304 宽、海报 175 高 + 标题 28sp、
+  //     时间 24sp；抽屉里排 4 列网格（官方是横向列表，抽屉内改成网格便于方向键直达）。
+  //   · 编号模式（`rl_episode_button`）：15 列、间距 18、格子 64 高（item_episode_button）。
+  //   · 两种模式共用 m_siblings（当前季）；超出可视高度时纵向滚动。
   void LayoutEpisodeGrid()
   {
+    // 头部行：切换器贴右（paddingEnd 40 → x = 1920 − 40 − 106 = 1774），内容顶 = kEpisodePadTop。
+    // 与 AddDrawerItem 同一换算：屏幕坐标 = 抽屉顶 + 内容坐标 − 滚动偏移；绘制与焦点共用。
+    const viewtype::Layout screenLayout = EpisodeViewLayoutScreen();
+    Host().Focus().Add(viewtype::CardId("player-ep-vt-"), screenLayout.card, true,
+                       [this]() { SelectEpisodeView(true); }, {}, -1.0f);
+    Host().Focus().Add(viewtype::ButtonId("player-ep-vt-"), screenLayout.button, true,
+                       [this]() { SelectEpisodeView(false); }, {}, -1.0f);
+    const float contentTop = kEpisodePadTop + viewtype::kContainerH + 20.0f;
+    if (m_epCardMode)
+    {
+      constexpr int cols = 4;
+      constexpr float cardW = 304.0f;
+      constexpr float posterH = 175.0f;
+      constexpr float textH = 96.0f;
+      constexpr float gapX = 28.0f;
+      constexpr float gapY = 28.0f;
+      const int rows = (static_cast<int>(m_siblings.size()) + cols - 1) / cols;
+      const float contentH =
+          rows > 0 ? contentTop + static_cast<float>(rows) * (posterH + textH + gapY) : 0.0f;
+      m_drawerScroll.SetExtents(kDrawerH - kEpisodePadTop, contentH);
+      for (size_t i = 0; i < m_siblings.size(); ++i)
+      {
+        const int col = static_cast<int>(i) % cols;
+        const int row = static_cast<int>(i) / cols;
+        const std::string guid = m_siblings[i].guid;
+        AddDrawerItem(EpisodeItemId(static_cast<int>(i)),
+                      kEpisodePadX + static_cast<float>(col) * (cardW + gapX),
+                      contentTop + static_cast<float>(row) * (posterH + textH + gapY), cardW,
+                      posterH + textH, [this, guid]() { SwitchEpisode(guid); });
+      }
+      return;
+    }
     const float cellW =
         (kDesignWidth - kEpisodePadX * 2.0f - static_cast<float>(kEpisodeCols - 1) * kEpisodeCellGap) /
         static_cast<float>(kEpisodeCols);
     const int rows =
         (static_cast<int>(m_siblings.size()) + kEpisodeCols - 1) / kEpisodeCols;
     const float contentH = rows > 0
-                               ? kEpisodePadTop + static_cast<float>(rows) * (kEpisodeCellH + kEpisodeCellGap)
+                               ? contentTop + static_cast<float>(rows) * (kEpisodeCellH + kEpisodeCellGap)
                                : 0.0f;
     m_drawerScroll.SetExtents(kDrawerH - kEpisodePadTop, contentH);
     for (size_t i = 0; i < m_siblings.size(); ++i)
@@ -2631,10 +2696,91 @@ public:
       const std::string guid = m_siblings[i].guid;
       AddDrawerItem(EpisodeItemId(static_cast<int>(i)),
                     kEpisodePadX + static_cast<float>(col) * (cellW + kEpisodeCellGap),
-                    kEpisodePadTop + static_cast<float>(row) * (kEpisodeCellH + kEpisodeCellGap),
+                    contentTop + static_cast<float>(row) * (kEpisodeCellH + kEpisodeCellGap),
                     cellW, kEpisodeCellH,
                     [this, guid]() { SwitchEpisode(guid); });
     }
+  }
+
+  // 选集抽屉头部切换器的屏幕坐标（RenderEpisodeGrid 与 LayoutEpisodeGrid 共用一份）。
+  viewtype::Layout EpisodeViewLayoutScreen() const
+  {
+    const Point origin{kDesignWidth - kEpisodePadX - viewtype::kContainerW,
+                       kDrawerBottom - m_drawerH + kEpisodePadTop - m_drawerScroll.offset};
+    return viewtype::ComputeLayout(origin);
+  }
+
+  // 选集卡片海报（304×175 展示，按 600×340 取图）；结果回投 UI 线程并校验 token。
+  // 失败不能永久钉死：缓存条目只在成功时写入，失败记次数、冷却 2 秒后允许重试，
+  // 最多 3 次（与首页 EnsurePoster 同一策略；否则一次网络抖动该集海报本会话内永不重试）。
+  void EnsureEpisodePoster(std::string const& url)
+  {
+    if (url.empty() || m_posterCache.count(url) != 0 ||
+        m_epPosterInFlight.count(url) != 0)
+      return;
+    auto failed = m_epPosterFailed.find(url);
+    if (failed != m_epPosterFailed.end())
+    {
+      if (failed->second.attempts >= kEpPosterMaxAttempts) return;
+      if (m_nowSeconds - failed->second.atClock < kEpPosterRetryCooldownSec) return;
+    }
+    m_epPosterInFlight.insert(url);
+    auto token = m_token;
+    MessageQueue* queue = &Host().Messages();
+    Host().Context().services.Posters().Request(
+        url, 600, 340, [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
+          queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
+            if (!token->alive) return;
+            m_epPosterInFlight.erase(url);
+            if (!bitmap)
+            {
+              EpPosterFailure& record = m_epPosterFailed[url];
+              ++record.attempts;
+              record.atClock = m_nowSeconds;
+              return;
+            }
+            m_epPosterFailed.erase(url);
+            m_posterCache[url] = std::move(bitmap);
+          });
+        });
+  }
+
+  // 读 / 写 `playlist:setting` 的 view_type（官方 `C0517Tp.s0` / `C1198fl.m`）。
+  // 写失败静默（`Yf` case 24 空操作），只记日志。
+  void LoadEpisodeViewPreference(ScreenContext& ctx)
+  {
+    const uint64_t seq = ++m_epPrefSeq;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    accountpref::LoadListPreference(
+        ctx, queue, accountpref::PlaylistKey(),
+        [this, queue, token, epoch, seq](services::accountsettings::ListPreference pref,
+                                         bool hasValue) {
+          queue->Post(0, [this, token, epoch, seq, pref, hasValue]() {
+            if (!token->alive || epoch != m_epoch || seq != m_epPrefSeq || !hasValue) return;
+            const bool card = services::accountsettings::Normalized(pref.viewType) != "button";
+            if (card != m_epCardMode)
+            {
+              m_epCardMode = card;
+              FnTv::Log("UI 播放：playlist:setting 回显 view_type=%s", pref.viewType.c_str());
+            }
+          });
+        });
+  }
+
+  void SelectEpisodeView(bool cardMode)
+  {
+    if (m_epCardMode == cardMode) return;
+    ++m_epPrefSeq;  // 作废在飞的 LoadEpisodeViewPreference，迟到的账号回显不能盖掉手动切换
+    m_epCardMode = cardMode;
+    const std::string value = cardMode ? "card" : "button";
+    FnTv::Log("UI 播放：选集视图 -> %s", value.c_str());
+    accountpref::UpdateListPreference(
+        Host().Context(), &Host().Messages(), accountpref::PlaylistKey(), "view_type", value,
+        [value](bool ok) {
+          if (!ok) FnTv::Log("UI 播放：playlist:setting 保存失败（%s）", value.c_str());
+        });
   }
 
   // 设置页（官方 `fragment_play_setting.xml` 的左列选项；已接「画面比例」与「播放信息」）。
@@ -4498,11 +4644,56 @@ public:
     }
   }
 
-  // 集号按钮（官方 `item_episode_button`）：圆角 10、底 #14FFFFFF、2px 边框
-  // （聚焦 #FF3374DB 白、常态 #14FFFFFF）；当前集文字用 `brand_default`；
-  // 已看右上角一个 `bg_check_watched`（#1AFFFFFF、左上/右下圆角 10）的小勾。
+  // 选集抽屉：头部 ViewTypeSwitcher + 卡片/编号两套内容（官方 `C0517Tp.c0` 切换容器可见性）。
   void RenderEpisodeGrid(IDrawContext& dc)
   {
+    // 头部切换器贴右（屏幕坐标 = 抽屉顶 + 内容坐标 − 滚动偏移，与焦点矩形同一份）。
+    {
+      const viewtype::Layout layout = EpisodeViewLayoutScreen();
+      const Point origin{layout.card.x - viewtype::kContainerPad,
+                         layout.card.y - viewtype::kContainerPad};
+      viewtype::DrawContainer(dc, origin);
+      viewtype::Draw(dc, layout, m_epCardMode,
+                     Host().Focus().IsFocused(viewtype::CardId("player-ep-vt-")),
+                     Host().Focus().IsFocused(viewtype::ButtonId("player-ep-vt-")));
+    }
+    if (m_epCardMode)
+    {
+      // 卡片模式（item_episode_card_small）：304 宽、海报 175 高圆角 16、标题 28sp、时间 24sp。
+      for (size_t i = 0; i < m_drawerItemRects.size() && i < m_siblings.size(); ++i)
+      {
+        const Rect& r = m_drawerItemRects[i];
+        const EpisodeItem& ep = m_siblings[i];
+        const bool focused = Host().Focus().IsFocused(EpisodeItemId(static_cast<int>(i)));
+        const bool current = ep.guid == m_guid;
+        const Rect poster{r.x, r.y, 304.0f, 175.0f};
+        dc.FillRoundedRect(poster, 16.0f, style::bgPlaceholder);
+        if (!ep.posterUrl.empty())
+        {
+          EnsureEpisodePoster(ep.posterUrl);
+          auto it = m_posterCache.find(ep.posterUrl);
+          if (it != m_posterCache.end() && it->second)
+            DrawCover(dc, it->second, poster, 16.0f, style::bgPlaceholder);
+        }
+        dc.StrokeRoundedRect(poster, 16.0f, focused ? 4.0f : 1.0f,
+                             focused ? style::borderBorder4 : style::borderBorder0);
+        const int number = ep.index > 0 ? ep.index : static_cast<int>(i) + 1;
+        TextStyle title = Text(28.0f, focused ? style::textTitleFix : (current ? kBrandDefault
+                                                                               : style::textTitle),
+                               400.0f, HAlign::Left, VAlign::Top, Overflow::Ellipsis);
+        dc.DrawText(std::to_wstring(number) + L"." + Wide(ep.title),
+                    Rect{r.x, poster.Bottom() + 16.0f, r.w, 40.0f}, title);
+        if (ep.durationSec > 0)
+        {
+          TextStyle dur = Text(24.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Top);
+          dc.DrawText(FmtTime(static_cast<int64_t>(ep.durationSec) * 1000),
+                      Rect{r.x, poster.Bottom() + 60.0f, r.w, 32.0f}, dur);
+        }
+      }
+      return;
+    }
+    // 编号模式（item_episode_button）：圆角 10、底 #14FFFFFF、2px 边框；当前集 brand_default；
+    // 已看右下角一个 bg_check_watched（#1AFFFFFF、左上/右下圆角 10）的小勾。
     for (size_t i = 0; i < m_drawerItemRects.size() && i < m_siblings.size(); ++i)
     {
       const Rect& r = m_drawerItemRects[i];
@@ -4520,8 +4711,6 @@ public:
       const bool watched = Host().Context().watched.Resolve(ep.guid, ep.watched);
       if (watched)
       {
-        // `item_episode_button.xml`：`ic_watched` 约束在右下角（bottom/end to parent），
-        // 底 `bg_check_watched`（#1AFFFFFF、左上/右下圆角 10）。
         const Rect badge{r.Right() - 22.0f, r.Bottom() - 20.0f, 22.0f, 20.0f};
         dc.FillRoundedRect(badge, 6.0f,
                            Color::FromBytes(0xFF, 0xFF, 0xFF, focused ? 0x33 : 0x1A));
@@ -5669,6 +5858,7 @@ public:
            " resume=" + (m_resumeBarVisible ? "1" : "0") +
            " pauseonstart=" + (m_pauseOnStartPending ? "1" : "0") +
            " siblings=" + std::to_string(m_siblings.size()) +
+           " epview=" + (m_epCardMode ? "card" : "button") +
            " subtracks=" + std::to_string(m_subtitleTracks.size()) +
            " subsel=" + std::to_string(SubtitleDisplayIndex()) +
            " subvis=" + (SubtitleDisplayVisible() ? "1" : "0") +
@@ -6474,6 +6664,20 @@ private:
   std::vector<std::pair<std::string, float>> m_drawerItemContent;  // id → 内容坐标 top
   ScrollModel m_drawerScroll;
   TabPage m_drawerScrollTab = TabPage::Settings;  // 上次布局的 tab（切页重置滚动）
+  // 选集视图（playlist:setting）：true=卡片（默认），false=编号网格；官方 C0517Tp.r0。
+  bool m_epCardMode = true;
+  bool m_epPrefRequested = false;
+  uint64_t m_epPrefSeq = 0;
+  std::map<std::string, std::shared_ptr<IBitmap>> m_posterCache;
+  struct EpPosterFailure
+  {
+    int attempts = 0;
+    double atClock = 0.0;
+  };
+  static constexpr int kEpPosterMaxAttempts = 3;
+  static constexpr double kEpPosterRetryCooldownSec = 2.0;
+  std::set<std::string> m_epPosterInFlight;
+  std::map<std::string, EpPosterFailure> m_epPosterFailed;
   std::string m_drawerFocusId;                    // 抽屉内当前焦点的条目 id
   bool m_drawerFocusPending = false;  // 打开/切 tab 后把焦点送给抽屉内容
   // 倍速（官方 7 档）与当前选中档。只在本次播放会话内有效：重开（退出再进 / 切集 /

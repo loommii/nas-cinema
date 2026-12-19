@@ -20,6 +20,9 @@ struct LibraryInfo
   std::string poster;               // 自定义封面（poster_type==1 时官方只画这张）
   int posterType = 0;               // 0 = 自动拼贴，1 = 自定义封面（MediaAlbumModel.isCustomPoster）
   std::string category;             // 服务端 MediaAlbumModel.category（Movie/TV/Mix/Others/IPTV）
+  // issue #62：mediadb/list 的 `view_type`（1 = 平铺库，官方 `MediaAlbumModel.isTiled()`；库根的
+  // 排序字段强制规则要用）。
+  int viewType = 0;
 };
 
 // 详情/列表条目。列表接口与详情接口字段名不同（watched vs is_watched、

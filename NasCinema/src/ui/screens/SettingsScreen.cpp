@@ -1,23 +1,63 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// 设置（C# SettingsPage）：左 550 侧栏（播放偏好 / 外观）+ 右内容区。
-// 播放偏好里的字幕项未实现，明确标注「未实现」，不放选项列表；外观三枚开关写 LocalSettings 键
-// （与 C# CardBadges 的 pref_card_score / pref_card_watched / pref_card_resolution 同名）。
+// 设置（官方 `activity_setting`）：左 550 侧栏（播放偏好 / 外观）+ 右内容区。
+//
+// 播放偏好对齐官方 `fragment_setting_play.xml`：
+//   · 首选字幕语言：标题 + 说明 + 四档硬编码选项（`JS.V()`）；
+//   · 首选音频语言：同一套选项，布局默认隐藏，`GET /user/info` 成功且 `audio_lan` 非 null 时显示；
+//   · 选项按 `GET /server/info` 的 `supported_languages` 过滤（`JS.c0` / `C1310h4` case 19），
+//     「任意语言」（空串）恒显示；
+//   · 点击时先做语言码归一化比较（`JS.X()`），归一化后相同就不发 POST；成功才更新选中态。
+//   · 进入页面拉取 `GET /user/info` 与 `GET /server/info`；前者失败回退 `lan=""`、`audio_lan=null`，
+//     即不选中任何字幕语言并隐藏音频组。
+// 外观三枚开关：账号级偏好 `list:card:setting`（issue #62，官方 `R10` / `Cc0` / `FH`），
+// 进入页面 getData 回显，点击时 getData→合并→setData；写失败弹「操作失败」且开关不回退
+// （官方 `C2257s6` case 0）。写成功同时回写 LocalSettings 的 pref_card_score /
+// pref_card_watched / pref_card_resolution，首页/列表页的角标读取口不用等账号回包。
 #include "ui/framework/Focus.h"
 #include "ui/framework/RenderFrame.h"
+#include "ui/framework/ScrollKeys.h"
+#include "ui/framework/ScrollModel.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
 
 #include "Log.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace ui::screens
 {
 namespace
 {
+
+// 官方 `JS.X()`：先 trim，再全小写做映射；不在表里的原样返回（trim 后的大小写保持原样）。
+std::string NormalizeLan(std::string_view raw)
+{
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+    raw.remove_prefix(1);
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+    raw.remove_suffix(1);
+  std::string trimmed(raw);
+  std::string lower = trimmed;
+  for (auto& ch : lower)
+  {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (lower == "de" || lower == "de-de") return "de-DE";
+  if (lower == "en" || lower == "en-gb" || lower == "en-us") return "en";
+  if (lower == "es" || lower == "es-es") return "es-ES";
+  if (lower == "fr" || lower == "fr-fr") return "fr-FR";
+  return trimmed;
+}
 
 class SettingsScreen final : public Screen, public ScreenProbe
 {
@@ -28,12 +68,64 @@ public:
 
   void OnEnter(ScreenContext& ctx, ScreenParams const&) override
   {
+    m_token = std::make_shared<AsyncToken>();
+    ++m_epoch;
     m_tab = Tab::Play;
+    m_score = true;
+    m_watchedMark = true;
+    m_resolution = true;
+    m_cardStyleRequestSeq = 0;
     ReadPrefs(ctx);
+    LoadCardStyle(ctx);
+    // 进入页面先按官方默认（`T10` 的兜底）：lan=""、audio_lan=null，等 GET 回来再落地。
+    m_subtitleLanguage.clear();
+    m_audioLanguage.clear();
+    m_hasAudioLan = false;
+    m_hasSupportedLanguages = false;
+    m_supportedLanguages.clear();
+    m_subtitleRequestSeq = 0;
+    m_audioRequestSeq = 0;
+    m_scroll = ScrollModel{};
+    m_contentBottom = kDesignHeight;
+    m_lastFocus.clear();
+    m_subtitleRows.clear();
+    m_audioRows.clear();
+    LoadUserInfo(ctx);
+    LoadServerInfo(ctx);
     FnTv::Log("UI 设置：进入（score=%d watched=%d resolution=%d）", m_score ? 1 : 0,
               m_watchedMark ? 1 : 0, m_resolution ? 1 : 0);
   }
-  void OnLeave(ScreenContext&) override {}
+
+  void OnLeave(ScreenContext&) override
+  {
+    if (m_token) m_token->alive = false;
+    ++m_epoch;
+    ++m_subtitleRequestSeq;
+    ++m_audioRequestSeq;
+    ++m_cardStyleRequestSeq;
+  }
+
+  void Frame(ScreenContext&, double dtSeconds) override
+  {
+    if (m_tab != Tab::Play) return;
+    m_scroll.Update(dtSeconds);
+    // 官方 `TrBoxScrollView`：焦点进入滚动内容后，把焦点项中心对齐视口中心
+    // （`ViewTreeObserverOnGlobalFocusChangeListenerC1835n90` case 2）。
+    const std::string& focused = Host().Focus().FocusedId();
+    if (focused.empty() || focused == m_lastFocus) return;
+    m_lastFocus = focused;
+    const std::vector<LangRow>* rows = nullptr;
+    if (focused.rfind("set-lang-", 0) == 0) rows = &m_subtitleRows;
+    else if (focused.rfind("set-audio-lang-", 0) == 0) rows = &m_audioRows;
+    if (!rows) return;
+    for (auto const& row : *rows)
+    {
+      if (row.id != focused) continue;
+      const float center = row.content.y + row.content.h * 0.5f;
+      m_scroll.SetTarget(center - m_scroll.viewportExtent * 0.5f);
+      break;
+    }
+  }
 
   void Layout(ScreenContext&, TextMetrics&, Size) override
   {
@@ -55,27 +147,18 @@ public:
         -1.0f);
 
     m_rows.clear();
-    m_langRects.clear();
+    m_subtitleRows.clear();
+    m_audioRows.clear();
     if (m_tab == Tab::Play)
     {
-      // 官方 `item_setting_language_option.xml`：100 高、marginTop 20、paddingH 36、标题 28sp。
-      for (size_t i = 0; i < std::size(kLanguages); ++i)
-      {
-        const Rect rect{610.0f, 212.0f + static_cast<float>(i) * 120.0f, 1230.0f, 100.0f};
-        m_langRects.push_back(rect);
-        const std::string value = kLanguages[i].value;
-        Host().Focus().Add("set-lang-" + std::to_string(i), rect, true,
-                           [this, value]() {
-                             m_subtitleLanguage = value;
-                             Host().Context().services.Storage().SetString(
-                                 "pref_subtitle_language", value);
-                             FnTv::Log("UI 设置：pref_subtitle_language -> %s", value.c_str());
-                           },
-                           {}, -1.0f);
-      }
+      LayoutPlay();
     }
     if (m_tab == Tab::Appearance)
     {
+      m_lastFocus.clear();
+      // 官方外观 Fragment 不带滚动；切过来时把上一页的滚动偏移清掉。
+      m_scroll = ScrollModel{};
+      m_contentBottom = kDesignHeight;
       // 官方 `fragment_setting_appearance.xml`：标题「卡片样式」，左侧 260×390 预览卡，
       // 右侧（marginStart 40）三条 100 高开关行，行间 24。
       const float x = 910.0f;
@@ -86,18 +169,23 @@ public:
         wchar_t const* label;
         bool* value;
         char const* key;
+        char const* field;
         char const* id;
-      } defs[3] = {{L"评分", &m_score, "pref_card_score", "set-row-score"},
-                   {L"“已观看”标记", &m_watchedMark, "pref_card_watched", "set-row-watched"},
-                   {L"分辨率", &m_resolution, "pref_card_resolution", "set-row-resolution"}};
+      } defs[3] = {{L"评分", &m_score, "pref_card_score", "score", "set-row-score"},
+                   {L"“已观看”标记", &m_watchedMark, "pref_card_watched", "watched",
+                    "set-row-watched"},
+                   {L"分辨率", &m_resolution, "pref_card_resolution", "resolution",
+                    "set-row-resolution"}};
       for (auto const& def : defs)
       {
         const Rect rect{x, y, w, 100.0f};
         m_rows.push_back(Row{rect, def.label, def.value, def.key, def.id});
         const std::string id = def.id;
         bool* value = def.value;
-        Host().Focus().Add(id, rect, true, [this, value, def]() { Toggle(*value, def.key); }, {},
-                           -1.0f);
+        const std::string field = def.field;
+        Host().Focus().Add(
+            id, rect, true,
+            [this, value, def, field]() { Toggle(*value, def.key, field); }, {}, -1.0f);
         y += 100.0f + 24.0f;
       }
     }
@@ -117,15 +205,31 @@ public:
     DrawTab(dc, m_tabAppearanceRect, L"外观", kIconPalette, "set-tab-appearance",
             m_tab == Tab::Appearance);
 
-    if (m_tab == Tab::Play) DrawPlay(dc);
+    if (m_tab == Tab::Play) DrawPlay(rf);
     else DrawAppearance(dc);
+  }
+
+  bool OnInput(ScreenContext&, InputEvent const& ev) override
+  {
+    if (m_tab != Tab::Play) return false;
+    // 只在焦点位于滚动内容内时给页面滚动机会（官方焦点在侧栏 tab 时按键不走 ScrollView）。
+    const std::string& focused = Host().Focus().FocusedId();
+    if (focused.rfind("set-lang-", 0) != 0 && focused.rfind("set-audio-lang-", 0) != 0)
+      return false;
+    return ScrollOnDirection(m_scroll, Host().Focus(), ev);
   }
 
   std::string DebugState() const override
   {
     return "tab=" + std::string(m_tab == Tab::Play ? "play" : "appearance") +
            " score=" + (m_score ? "1" : "0") + " watched=" + (m_watchedMark ? "1" : "0") +
-           " resolution=" + (m_resolution ? "1" : "0");
+           " resolution=" + (m_resolution ? "1" : "0") +
+           " subLang=" + m_subtitleLanguage +
+           " audioLang=" + (m_hasAudioLan ? m_audioLanguage : std::string()) +
+           " audio=" + (m_hasAudioLan ? "1" : "0") +
+           " subOpts=" + std::to_string(m_subtitleRows.size()) +
+           " audioOpts=" + std::to_string(m_audioRows.size()) +
+           " scroll=" + std::to_string(static_cast<int>(m_scroll.offset));
   }
 
 private:
@@ -142,26 +246,259 @@ private:
     char const* key = "";
     char const* id = "";
   };
+  struct LangRow
+  {
+    std::string id;
+    Rect content;  // 内容坐标（未减滚动偏移）
+  };
+
+  static constexpr float kContentX = 610.0f;
+  static constexpr float kContentW = 1230.0f;
+  static constexpr float kTitleH = 44.0f;
+  static constexpr float kDescGap = 8.0f;
+  static constexpr float kDescH = 60.0f;
+  static constexpr float kOptionGap = 20.0f;
+  static constexpr float kOptionH = 100.0f;
+  static constexpr float kAudioGap = 60.0f;
+  static constexpr float kPadTop = 80.0f;
+  static constexpr float kPadBottom = 80.0f;
 
   void ReadPrefs(ScreenContext& ctx)
   {
-    auto read = [&ctx](char const* key, bool fallback) {
-      std::string value;
-      if (!ctx.services.Storage().GetString(key, value)) return fallback;
-      return value != "0";
-    };
-    m_score = read("pref_card_score", true);
-    m_watchedMark = read("pref_card_watched", true);
-    m_resolution = read("pref_card_resolution", true);
-    m_subtitleLanguage.clear();
-    ctx.services.Storage().GetString("pref_subtitle_language", m_subtitleLanguage);
+    m_score = accountpref::ReadScopedBoolPref(ctx, "pref_card_score");
+    m_watchedMark = accountpref::ReadScopedBoolPref(ctx, "pref_card_watched");
+    m_resolution = accountpref::ReadScopedBoolPref(ctx, "pref_card_resolution");
   }
 
-  void Toggle(bool& value, char const* key)
+  // 进页面拉账号里的卡片样式（`list:card:setting`）；账号没有时 `LoadCardStyle` 已退回本地缓存。
+  // 回调在工作线程 → 投回 UI 线程并校验 token/epoch（规则 11d）；回包前界面先显示本地值，
+  // 回包到达才换成账号值（官方 `R10.a()` 也是进页异步拉一次后覆盖全局 `c`）。
+  void LoadCardStyle(ScreenContext& ctx)
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    accountpref::LoadCardStyle(
+        ctx, queue, [this, queue, token, epoch](services::accountsettings::CardStylePreference pref,
+                                         bool hasValue) {
+          if (!hasValue) return;
+          queue->Post(0, [this, token, epoch, pref]() {
+            if (!token->alive || epoch != m_epoch) return;
+            // 回包前用户已经点过开关（有在飞写）：不用旧的回显盖掉刚点的值。
+            if (m_cardStyleRequestSeq != 0) return;
+            m_score = pref.score;
+            m_watchedMark = pref.watched;
+            m_resolution = pref.resolution;
+            // 同步写本地作用域键（首页/列表页角标读取口）：换设备后只进设置页不点开关，
+            // 角标也应立刻跟账号值一致。
+            IStorage& storage = Host().Context().services.Storage();
+            storage.SetString(accountpref::ScopedPrefKey(Host().Context(), "pref_card_score"),
+                              pref.score ? "1" : "0");
+            storage.SetString(accountpref::ScopedPrefKey(Host().Context(), "pref_card_watched"),
+                              pref.watched ? "1" : "0");
+            storage.SetString(accountpref::ScopedPrefKey(Host().Context(), "pref_card_resolution"),
+                              pref.resolution ? "1" : "0");
+            FnTv::Log("UI 设置：list:card:setting 回显 score=%d watched=%d resolution=%d",
+                      m_score ? 1 : 0, m_watchedMark ? 1 : 0, m_resolution ? 1 : 0);
+          });
+        });
+  }
+
+  void LoadUserInfo(ScreenContext& ctx)
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    ctx.vod.GetUserInfoAsync([this, queue, token, epoch](ApiResult result, UserInfo info) {
+      queue->Post(0, [this, token, epoch, result, info]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (result.transportOk && result.code == 0)
+        {
+          m_subtitleLanguage = info.lan;
+          m_hasAudioLan = info.hasAudioLan;
+          m_audioLanguage = info.hasAudioLan ? info.audioLan : std::string();
+        }
+        else
+        {
+          // 官方 `T10` 失败分支：lan=""（任意语言）、audio_lan=null（隐藏音频组）。
+          m_subtitleLanguage.clear();
+          m_hasAudioLan = false;
+          m_audioLanguage.clear();
+        }
+        FnTv::Log("UI 设置：user/info 回显 lan=%s audioLan=%s（audio=%d）",
+                  m_subtitleLanguage.c_str(), m_audioLanguage.c_str(), m_hasAudioLan ? 1 : 0);
+      });
+    });
+  }
+
+  void LoadServerInfo(ScreenContext& ctx)
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    ctx.vod.GetServerInfoAsync(
+        [this, queue, token, epoch](ApiResult result, ServerInfo info) {
+          queue->Post(0, [this, token, epoch, result, info = std::move(info)]() {
+            if (!token->alive || epoch != m_epoch) return;
+            if (!result.transportOk || result.code != 0)
+            {
+              // 官方 onFail 走 null 回调：不按支持语言过滤。
+              m_hasSupportedLanguages = false;
+              m_supportedLanguages.clear();
+              return;
+            }
+            m_hasSupportedLanguages = info.hasSupportedLanguages;
+            m_supportedLanguages = info.supportedLanguages;
+            FnTv::Log("UI 设置：server/info supported_languages=%zu（有字段=%d）",
+                      m_supportedLanguages.size(), m_hasSupportedLanguages ? 1 : 0);
+          });
+        });
+  }
+
+  // 官方 `C1310h4` case 19：`supported_languages` 为 null 时不过滤；空数组时只剩「任意语言」。
+  bool OptionVisible(std::string const& value) const
+  {
+    if (!m_hasSupportedLanguages) return true;
+    if (value.empty()) return true;
+    for (auto const& supported : m_supportedLanguages)
+    {
+      if (NormalizeLan(supported) == NormalizeLan(value)) return true;
+    }
+    return false;
+  }
+
+  void LayoutPlay()
+  {
+    float y = kPadTop;
+    m_subtitleTitleRect = Rect{kContentX, y, kContentW, kTitleH};
+    y += kTitleH + kDescGap;
+    m_subtitleDescRect = Rect{kContentX, y, kContentW, kDescH};
+    y += kDescH;
+    for (size_t i = 0; i < std::size(kLanguages); ++i)
+    {
+      if (!OptionVisible(kLanguages[i].value)) continue;
+      y += kOptionGap;
+      const Rect content{kContentX, y, kContentW, kOptionH};
+      y += kOptionH;
+      const std::string id = "set-lang-" + std::to_string(i);
+      m_subtitleRows.push_back(LangRow{id, content});
+      const std::string value = kLanguages[i].value;
+      Host().Focus().Add(id, ScreenRect(content), true, [this, value]() { SelectSubtitle(value); },
+                         {}, -1.0f);
+    }
+    if (m_hasAudioLan)
+    {
+      y += kAudioGap;
+      m_audioTitleRect = Rect{kContentX, y, kContentW, kTitleH};
+      y += kTitleH + kDescGap;
+      m_audioDescRect = Rect{kContentX, y, kContentW, kDescH};
+      y += kDescH;
+      for (size_t i = 0; i < std::size(kLanguages); ++i)
+      {
+        if (!OptionVisible(kLanguages[i].value)) continue;
+        y += kOptionGap;
+        const Rect content{kContentX, y, kContentW, kOptionH};
+        y += kOptionH;
+        const std::string id = "set-audio-lang-" + std::to_string(i);
+        m_audioRows.push_back(LangRow{id, content});
+        const std::string value = kLanguages[i].value;
+        Host().Focus().Add(id, ScreenRect(content), true, [this, value]() { SelectAudio(value); },
+                           {}, -1.0f);
+      }
+    }
+    m_contentBottom = y + kPadBottom;
+    m_scroll.SetExtents(kDesignHeight, std::max(kDesignHeight, m_contentBottom));
+  }
+
+  Rect ScreenRect(Rect const& content) const
+  {
+    return Rect{content.x, content.y - m_scroll.offset, content.w, content.h};
+  }
+
+  void SelectSubtitle(std::string const& value)
+  {
+    if (NormalizeLan(value) == NormalizeLan(m_subtitleLanguage)) return;
+    SendLanguageUpdate(false, value);
+  }
+
+  void SelectAudio(std::string const& value)
+  {
+    if (m_hasAudioLan && NormalizeLan(value) == NormalizeLan(m_audioLanguage)) return;
+    SendLanguageUpdate(true, value);
+  }
+
+  void SendLanguageUpdate(bool audio, std::string const& value)
+  {
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    const uint64_t seq = audio ? ++m_audioRequestSeq : ++m_subtitleRequestSeq;
+    MessageQueue* queue = &Host().Messages();
+    UserLanguageUpdate update;
+    update.audio = audio;
+    update.value = value;
+    // 音频 body 的 `lan` 取缓存的字幕偏好（官方 `DS.java` case 1）；GET 失败时为 ""。
+    update.cachedLan = m_subtitleLanguage;
+    Host().Context().vod.UpdateUserLanguageAsync(
+        update, [this, queue, token, epoch, seq, audio, value](ApiResult response) {
+          queue->Post(0, [this, token, epoch, seq, audio, value, response]() {
+            if (!token->alive || epoch != m_epoch) return;
+            // 同一组连续点击时只认最新一笔，旧回包不覆盖新选择；字幕/音频两组互不干扰。
+            if (seq != (audio ? m_audioRequestSeq : m_subtitleRequestSeq)) return;
+            if (!response.transportOk || response.code != 0)
+            {
+              // 官方 `C0637Yf` case 20/21：失败只弹 toast，不改选中态。
+              Host().ShowToast(L"操作失败");
+              FnTv::Log("UI 设置：user/info 保存失败（audio=%d value=%s code=%d）", audio ? 1 : 0,
+                        value.c_str(), response.code);
+              return;
+            }
+            if (audio)
+            {
+              m_audioLanguage = value;
+              Host().Context().services.Storage().SetString("pref_audio_language", value);
+              FnTv::Log("UI 设置：audio_lan -> %s", value.c_str());
+            }
+            else
+            {
+              m_subtitleLanguage = value;
+              Host().Context().services.Storage().SetString("pref_subtitle_language", value);
+              FnTv::Log("UI 设置：lan -> %s", value.c_str());
+            }
+          });
+        });
+  }
+
+  // 官方 `ViewOnClickListenerC2171r6` case 0 + `FH` + `X7` case 8：
+  // 点击当场翻转开关与预览，再把新值合并进账号 `list:card:setting`（getData→合并→setData）。
+  // 写失败只弹「操作失败」，开关不回退（官方 `C2257s6` case 0 的 `T80.c(operate_fail)`）。
+  // 成功才回写本地 `pref_card_*`（首页/列表页角标读取口）；失败不写、账号值保持旧值。
+  void Toggle(bool& value, char const* key, std::string const& field)
   {
     value = !value;
-    Host().Context().services.Storage().SetString(key, value ? "1" : "0");
-    FnTv::Log("UI 设置：%s -> %d", key, value ? 1 : 0);
+    const bool next = value;
+    const uint64_t seq = ++m_cardStyleRequestSeq;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    IStorage* storage = &Host().Context().services.Storage();
+    const std::string scopedKey = accountpref::ScopedPrefKey(Host().Context(), key);
+    FnTv::Log("UI 设置：%s -> %d", key, next ? 1 : 0);
+    accountpref::UpdateCardStyle(
+        Host().Context(), queue, field, next,
+        [this, queue, token, epoch, seq, key, scopedKey, storage, next](bool ok) {
+          queue->Post(0, [this, token, epoch, seq, key, scopedKey, storage, next, ok]() {
+            if (!token->alive || epoch != m_epoch) return;
+            if (seq != m_cardStyleRequestSeq) return;  // 连续点只认最新一笔（本地兜底也只写最新值）
+            if (ok && storage) storage->SetString(scopedKey, next ? "1" : "0");
+            if (!ok)
+            {
+              Host().ShowToast(L"操作失败");
+              FnTv::Log("UI 设置：%s 保存失败（保持 %d）", key, next ? 1 : 0);
+              return;
+            }
+            FnTv::Log("UI 设置：%s 已保存 = %d", key, next ? 1 : 0);
+          });
+        });
   }
 
   void DrawTab(IDrawContext& dc, Rect const& rect, std::wstring_view label, wchar_t const* icon,
@@ -183,44 +520,57 @@ private:
     dc.DrawText(label, Rect{rect.x + 72.0f, rect.y, rect.w - 84.0f, rect.h}, text);
   }
 
-  void DrawPlay(IDrawContext& dc)
+  void DrawPlay(RenderFrame& rf)
   {
+    IDrawContext& dc = rf.Draw();
+    // 官方根是 `TrBoxScrollView`（paddingTop/Bottom 80），音频组展开后内容超过 1080：
+    // 只滚右侧内容区，左侧 550 侧栏固定。
+    PushScroll(rf, Rect{550.0f, 0.0f, kDesignWidth - 550.0f, kDesignHeight}, m_scroll);
     TextStyle title = Text(32.0f, style::textTitle);
-    dc.DrawText(L"首选字幕语言", Rect{610.0f, 80.0f, 1000.0f, 44.0f}, title);
     TextStyle desc = Text(24.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Top,
-                          Overflow::Wrap);
-    dc.DrawText(L"优先下载及使用首选语言的字幕，播放时可切换至其他语言。",
-                Rect{610.0f, 132.0f, 1000.0f, 60.0f}, desc);
-    // 语言选项（官方 `bg_setting_tab_selector`：聚焦白底圆角 16、常态 #992F3035 圆角 16），
-    // 选中项右侧打勾 `icon_check` 40sp。
-    for (size_t i = 0; i < m_langRects.size() && i < std::size(kLanguages); ++i)
+                          Overflow::Ellipsis);
+    dc.DrawText(L"首选字幕语言", m_subtitleTitleRect, title);
+    dc.DrawText(L"优先下载及使用首选语言的字幕，播放时可切换至其他语言。", m_subtitleDescRect, desc);
+    DrawOptions(dc, m_subtitleRows, m_subtitleLanguage);
+
+    if (m_hasAudioLan)
     {
-      const Rect& row = m_langRects[i];
-      const std::string id = "set-lang-" + std::to_string(i);
-      const bool focused = Host().Focus().IsFocused(id);
-      const bool selected = m_subtitleLanguage == kLanguages[i].value;
-      dc.FillRoundedRect(row, 16.0f,
+      dc.DrawText(L"首选音频语言", m_audioTitleRect, title);
+      dc.DrawText(L"优先使用首选语言的音频，播放时可切换至其他语言。", m_audioDescRect, desc);
+      DrawOptions(dc, m_audioRows, m_audioLanguage);
+    }
+    PopScroll(rf);
+  }
+
+  void DrawOptions(IDrawContext& dc, std::vector<LangRow> const& rows, std::string const& current)
+  {
+    // 官方 `bg_setting_tab_selector`：聚焦白底圆角 16、常态 #992F3035 圆角 16；
+    // 文本/勾选走 `setting_listtile_text_color_selector`（聚焦选中态 text_title_fix，否则 text_desc）。
+    const std::string normalizedCurrent = NormalizeLan(current);
+    for (auto const& row : rows)
+    {
+      const size_t optionIndex =
+          static_cast<size_t>(std::atoi(row.id.c_str() + row.id.rfind('-') + 1));
+      if (optionIndex >= std::size(kLanguages)) continue;
+      // 内容坐标：外层已 PushScroll 平移 offset（焦点用的屏幕坐标见 ScreenRect）。
+      const Rect& rect = row.content;
+      const bool focused = Host().Focus().IsFocused(row.id);
+      const bool selected = NormalizeLan(kLanguages[optionIndex].value) == normalizedCurrent;
+      dc.FillRoundedRect(rect, 16.0f,
                          focused ? style::bgTabFocus : Color::FromBytes(0x2F, 0x30, 0x35, 0x99));
-      const Color ink = focused ? style::textTitleFix : style::textTitle;
+      const Color ink = focused ? style::textTitleFix : style::textDesc;
       TextStyle label = Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
-      dc.DrawText(kLanguages[i].label, Rect{row.x + 56.0f, row.y, row.w - 160.0f, row.h}, label);
+      dc.DrawText(kLanguages[optionIndex].label, Rect{rect.x + 56.0f, rect.y, rect.w - 160.0f, rect.h},
+                  label);
       if (selected)
       {
         IconStyle check;
         check.size = 40.0f;
         check.color = ink;
-        dc.DrawIcon(kIconCheck, Rect{row.Right() - 36.0f - 40.0f, row.y + 30.0f, 40.0f, 40.0f},
+        dc.DrawIcon(kIconCheck, Rect{rect.Right() - 36.0f - 40.0f, rect.y + 30.0f, 40.0f, 40.0f},
                     check);
       }
     }
-    // 官方这一项是服务端用户配置（`POST /v/api/v1/user/info {lan}`，见 JS.java:44-58 /
-    // DS.java / VB.java），跨端同步，并用于服务端「按语言下发字幕」；本工程还没有那套
-    // 服务端选轨链路，所以先只存本地、并明确告知不会生效（评审 P2-2）。
-    TextStyle note = Text(24.0f, style::textTips, 400.0f, HAlign::Left, VAlign::Top,
-                          Overflow::Wrap);
-    dc.DrawText(L"该偏好仅保存在本机；本版本尚未接入「按语言自动选字幕」，"
-                L"起播时仍以服务端记忆的轨为准。",
-                Rect{610.0f, 706.0f, 1200.0f, 80.0f}, note);
   }
 
   void DrawAppearance(IDrawContext& dc)
@@ -250,6 +600,7 @@ private:
   }
 
   // 官方 `JS.V()`：四档字幕语言，值是 `""`/`zh-CN`/`en`/`ja-JP`，第一档显示「任意语言」。
+  // `set-lang-<i>` / `set-audio-lang-<i>` 的下标就是这里的序号，绘制按后缀取回。
   struct LangOption
   {
     char const* value;
@@ -299,7 +650,24 @@ private:
   bool m_watchedMark = true;
   bool m_resolution = true;
   std::string m_subtitleLanguage;
-  std::vector<Rect> m_langRects;
+  std::string m_audioLanguage;
+  bool m_hasAudioLan = false;
+  bool m_hasSupportedLanguages = false;
+  std::vector<std::string> m_supportedLanguages;
+  uint64_t m_subtitleRequestSeq = 0;
+  uint64_t m_audioRequestSeq = 0;
+  uint64_t m_cardStyleRequestSeq = 0;
+  std::shared_ptr<AsyncToken> m_token;
+  unsigned m_epoch = 0;
+  ScrollModel m_scroll;
+  float m_contentBottom = kDesignHeight;
+  std::string m_lastFocus;
+  Rect m_subtitleTitleRect{};
+  Rect m_subtitleDescRect{};
+  Rect m_audioTitleRect{};
+  Rect m_audioDescRect{};
+  std::vector<LangRow> m_subtitleRows;
+  std::vector<LangRow> m_audioRows;
   Rect m_tabPlayRect{};
   Rect m_tabAppearanceRect{};
   std::vector<Row> m_rows;

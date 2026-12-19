@@ -889,6 +889,7 @@ private:
       params.title = card.title;
       params.library = card.title;
       params.extra.push_back({"libraryKind", LibraryKindName(card.libraryKind)});
+      if (card.tiled) params.extra.push_back({"libraryTiled", "1"});
       Host().Nav().Push("library", std::move(params));
       return;
     }

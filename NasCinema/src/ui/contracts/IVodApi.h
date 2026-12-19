@@ -218,6 +218,9 @@ struct MediaCard            // 作品墙/列表卡片
   int episodeNumber = 0;
   int numberOfEpisodes = 0;              // 续播卡副标题「共 N 集」（Season 类型）
   LibraryKind libraryKind = LibraryKind::Unknown;  // 库卡：mediadb/list 的 category
+  // issue #62：库卡平铺标志（mediadb/list 的 view_type == 1，官方 `MediaAlbumModel.isTiled()`）。
+  // 库根排序字段强制规则（非 IPTV 且非平铺 → sort_title）要用，从首页库卡传进列表页。
+  bool tiled = false;
 };
 
 struct MediaSection          // 首页分区（推荐/最近/库）
@@ -575,11 +578,54 @@ struct PlayRecordReport
 };
 
 // t81 追加：账号信息（AccountPage 的 username / admin 标记）
+// issue #63：补语言偏好（设置页「播放偏好」）。audio_lan 可能是 null（缺失/为 null）或空串：
+// 前者隐藏「首选音频语言」组，后者是「任意语言」这个合法选项，必须用 hasAudioLan 区分。
 struct UserInfo
 {
   std::string username;
   bool admin = false;
+  std::string lan;
+  std::string audioLan;
+  bool hasAudioLan = false;
 };
+
+// issue #63：GET /v/api/v1/server/info（官方 VB.b0）。设置页只用 supported_languages：
+// 字段存在（含空数组）时参与语言选项过滤；缺失或为 null 时 hasSupportedLanguages=false，不过滤。
+struct ServerInfo
+{
+  std::string guid;
+  std::string name;
+  std::string lan;
+  bool hasSupportedLanguages = false;
+  std::vector<std::string> supportedLanguages;
+};
+
+// issue #63：`POST /v/api/v1/user/info` 的请求内容（官方 DS.java）。
+// audio=false：只写字幕偏好 {"lan": value}；
+// audio=true：写音频偏好 {"audio_lan": value, "lan": cachedLan}，cachedLan 是当前字幕偏好，
+// 没有时发空串。空串本身是「任意语言」的合法值，所以用 audio 标志区分，不能看字符串是否为空。
+struct UserLanguageUpdate
+{
+  bool audio = false;
+  std::string value;
+  std::string cachedLan;
+};
+
+// ---------------- 账号级列表偏好（issue #62） ----------------
+// 官方 `POST /v/api/v1/user/getData` / `user/setData`：按 key + mdb_guid 存取一条 JSON 字符串。
+// 服务端只存不解析（value 是任意串），账号里没有这条时 getData 回 code=-6。
+// 读失败的判定由调用方按 `ApiResult` 做：transportOk=false / code!=0 都算「账号里没有可用值」，
+// 调用方退回默认；写失败才需要按官方语义处理（外观开关弹 toast，列表排序静默记日志）。
+struct AccountSetting
+{
+  std::string key;
+  std::string mdbGuid;
+  std::string value;  // 拿到的原始 JSON 串；hasValue=false 时无意义
+  bool hasValue = false;
+};
+
+// 写回一条账号偏好（先合并好的完整 value）。code=0 即成功；返回体不解析。
+using AccountSettingCallback = std::function<void(ApiResult, AccountSetting setting)>;
 
 // ---------------- 媒体库查询（筛选胶囊 + 排序） ----------------
 // 对齐 C# 版 LibraryPage 的筛选/排序；`parentGuid` 为空表示「库根」。
@@ -947,6 +993,22 @@ public:
                                     PageCallback cb) = 0;
   // 当前账号信息（AccountPage 的 username/admin，FnApiClient.cs:319-329）
   virtual void GetUserInfoAsync(std::function<void(ApiResult, UserInfo info)> cb) = 0;
+  // issue #63（append-only）：语言偏好写回（`POST /v/api/v1/user/info`）。返回体不解析，
+  // code=0 即成功；失败语义（toast、不改选中态）由调用方处理。
+  virtual void UpdateUserLanguageAsync(UserLanguageUpdate const& update, ResultCallback cb) = 0;
+  // issue #63（append-only）：服务器信息（`GET /v/api/v1/server/info`，官方 VB.b0）。
+  // 设置页按 supported_languages 过滤语言选项。
+  using ServerInfoCallback = std::function<void(ApiResult, ServerInfo info)>;
+  virtual void GetServerInfoAsync(ServerInfoCallback cb) = 0;
+  // issue #62（append-only）：账号级列表偏好读（`POST /v/api/v1/user/getData`，官方 VB.Q）。
+  // 服务端回 `{key, mdb_guid, value}`（value 是序列化的 JSON 字符串）；没有记录时 code=-6 Not Found，
+  // 此时 setting.hasValue=false、result.code=-6，调用方按默认处理。回调在工作线程。
+  virtual void GetAccountSettingAsync(std::string const& key, std::string const& mdbGuid,
+                                      AccountSettingCallback cb) = 0;
+  // issue #62（append-only）：账号级列表偏好写（`POST /v/api/v1/user/setData`，官方 VB.c0）。
+  // body 是 `{key, mdb_guid, value}`（value 为整条 JSON 字符串，由调用方先合并旧值）。
+  // 返回体不解析，code=0 即成功；官方失败语义：外观卡片开关弹「操作失败」、其余静默。
+  virtual void SetAccountSettingAsync(AccountSetting const& setting, ResultCallback cb) = 0;
   // 详情页演职员（`POST /v/api/v1/person/list/{guid}`，FnApiClient.cs:631）
   virtual void GetActorListAsync(std::string const& guid, PersonsCallback cb) = 0;
   // 详情页下半部分（官方 `GET /v/api/v1/stream/list/<guid>`）：视频/音频/字幕 + 文件信息。

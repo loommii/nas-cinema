@@ -12,6 +12,7 @@
 #include "ui/framework/ScrollAnim.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/CardRouter.h"
 #include "ui/screens/Skeleton.h"
@@ -103,6 +104,7 @@ public:
     if (m_title.empty()) m_title = "媒体库";
     m_libraryName = params.library;
     m_libraryKind = ParseLibraryKind(params.Get("libraryKind"));
+    m_libraryTiled = params.Get("libraryTiled") == "1";
     m_parentTitle = params.Get("parentTitle");
     m_folder = params.Get("folder") == "1";
     m_favorite = params.Get("favorite") == "1";
@@ -162,14 +164,118 @@ public:
     m_prefsTimer = 0.0;
     m_watchedRevision = ctx.watched.Revision();
     m_pendingWatchedRefresh = false;
-    if (m_favorite && !SortSupported(m_favoriteType, m_sort))
+    m_prefSeq = 0;
+    m_prefKey = {};
+    m_prefDirectory = false;
+    // issue #62：列表排序/布局存账号（getData/setData），账号没有时退回本地兜底。
+    // 库根 / 目录 / 收藏 tab 各有自己的 key；分类整类列表官方也有 key（`<x>:list:setting`），
+    // 但 issue #62 的键表只列了前三类，这里分类页保持会话内默认、不读写账号。
+    if (m_favorite)
+    {
+      m_prefKey = accountpref::FavoriteListKey(m_favoriteType);
+    }
+    else if (m_folder)
+    {
+      // 目录页写 `mdb:list:setting:folder` + 当前目录 guid（`DirectoryListViewModel.s`）。
+      // 「其他视频」库里的目录官方用 `other:folder` + 库根 guid 存除 view_type 外的字段，
+      // view_type 仍走 `folder` 这一套；issue #62 键表按目录 guid 统一用 folder，与官方写口径一致。
+      m_prefKey = accountpref::DirectoryListKey(m_guid, false);
+      m_prefDirectory = true;
+    }
+    else if (!m_classify)
+    {
+      m_prefKey = accountpref::LibraryListKey(m_guid);
+    }
+    // IPTV 库（官方 `MediaLibraryListViewModel.j`）：无论账号里存的是什么，排序字段强制
+    // `sort_title`、方向强制 `ASC`（电视直播没法按添加时间/评分排）。
+    m_forceIptvSort = !m_favorite && !m_folder && !m_classify &&
+                      m_libraryKind == LibraryKind::Iptv;
+    // 进页默认（官方 `C2726xc0.f` / 目录的 `e`）：库根/收藏 DESC + create_time，目录 ASC + sort_title。
+    // 库根再按官方 `C0963d2` case 18 的强制规则改写：IPTV 库强制 sort_title ASC；
+    // 非 IPTV 且非平铺（`isTiled()==false`）强制 sort_field = sort_title（方向保持）。
+    m_sort = m_prefDirectory ? LibrarySort::Name : LibrarySort::DateAdded;
+    m_ascending = m_prefDirectory;
+    m_viewMode = ViewMode::Vertical;
+    if (m_favorite)
     {
       m_sort = LibrarySort::DateAdded;
       m_ascending = false;
     }
+    if (m_forceIptvSort)
+    {
+      m_sort = LibrarySort::Name;
+      m_ascending = true;
+    }
+    else if (!m_favorite && !m_folder && !m_classify && !m_libraryTiled)
+    {
+      m_sort = LibrarySort::Name;
+    }
+    // 先按进页默认值立刻发首屏请求（不闪骨架、不拖一帧），同时异步读账号偏好；回包到了
+    // 若与当前内存值不同再应用并重载。官方也是先 `C1198fl.j()` 设默认、返回后再 emit 刷新。
     LoadPage(ctx, 1);
+    if (!m_prefKey.key.empty()) LoadPreference(ctx);
     FnTv::Log("UI 媒体库：进入 %s（folder=%d favorite=%d）", m_title.c_str(), m_folder ? 1 : 0,
               m_favorite ? 1 : 0);
+  }
+
+  // 读当前页的账号偏好（排序 + 版式），回来若与当前值不同就应用并重载列表。
+  void LoadPreference(ScreenContext& ctx)
+  {
+    const uint64_t seq = ++m_prefSeq;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const accountpref::ListKey key = m_prefKey;
+    const bool directory = m_prefDirectory;
+    accountpref::LoadListPreference(
+        ctx, queue, key, directory,
+        [this, queue, token, epoch, seq, directory](
+            services::accountsettings::ListPreference pref, bool hasValue) {
+          queue->Post(0, [this, token, epoch, seq, directory, pref, hasValue]() {
+            if (!token->alive || epoch != m_epoch || seq != m_prefSeq) return;
+            if (ApplyPreference(pref, hasValue, directory))
+              Reload();
+          });
+        });
+  }
+
+  // 返回 true = 排序或版式有变化（调用方需要重载列表）。
+  bool ApplyPreference(services::accountsettings::ListPreference const& pref, bool hasValue,
+                       bool directory)
+  {
+    // 账号与本地都没有：进页默认已按库类别与强制规则落定（OnEnter），无需再改。
+    if (!hasValue) return false;
+    const LibrarySort oldSort = m_sort;
+    const bool oldAscending = m_ascending;
+    const ViewMode oldView = m_viewMode;
+    m_sort = accountpref::SortFromPreference(pref.sortField);
+    m_ascending = accountpref::AscendingFromPreference(pref.sortType);
+    // 目录页的排序弹窗只给「加入日期 / 标题」两行（官方 `Yh0.t("Directory")`），
+    // 账号里读到别的字段（比如从别的页面写进来的评分）时退回目录默认；收藏页按 tab 裁剪字段。
+    if (directory && m_sort != LibrarySort::DateAdded && m_sort != LibrarySort::Name)
+      m_sort = LibrarySort::Name;
+    if (m_favorite && !SortSupported(m_favoriteType, m_sort)) m_sort = LibrarySort::DateAdded;
+    // 库根强制（官方 `C0963d2` case 18）：IPTV 库强制 sort_title ASC；
+    // 非 IPTV 且非平铺（`isTiled()==false`）强制 sort_field = sort_title（方向保持）。
+    // 官方只改字段不改方向：IPTV 在账号里存的不是 title 才连方向一起强制成 ASC；
+    // 非 IPTV 非平铺库无条件把字段改成 title（方向保留）。
+    if (m_forceIptvSort)
+    {
+      if (m_sort != LibrarySort::Name)
+      {
+        m_sort = LibrarySort::Name;
+        m_ascending = true;
+      }
+    }
+    else if (!m_favorite && !m_folder && !m_classify && !m_libraryTiled)
+    {
+      m_sort = LibrarySort::Name;
+    }
+    m_viewMode = static_cast<ViewMode>(accountpref::ViewKindFromPreference(pref.viewType));
+    FnTv::Log("UI 媒体库：偏好 %s|%s sort=%d asc=%d view=%d", m_prefKey.key.c_str(),
+              m_prefKey.mdbGuid.c_str(), static_cast<int>(m_sort), m_ascending ? 1 : 0,
+              static_cast<int>(m_viewMode));
+    return oldSort != m_sort || oldAscending != m_ascending || oldView != m_viewMode;
   }
 
   void OnLeave(ScreenContext& ctx) override
@@ -828,6 +934,7 @@ private:
     cache.page = m_page;
     cache.hasMore = m_hasMore;
     cache.scroll = m_scroll.value;
+    cache.viewMode = m_viewMode;
     cache.loaded = true;
   }
 
@@ -877,6 +984,8 @@ private:
       }
       SaveFavoriteCache();
       m_favoriteType = value;
+      m_prefKey = accountpref::FavoriteListKey(value);
+      m_prefDirectory = false;
       RestoreFavoriteFilterState(value);
       m_filterGroupsLoading = false;
       m_filterOpen = false;
@@ -891,6 +1000,7 @@ private:
         m_page = found->second.page;
         m_hasMore = found->second.hasMore;
         m_scroll.JumpTo(found->second.scroll);
+        m_viewMode = found->second.viewMode;
         m_error.clear();
         m_loading = false;
         m_pendingInitialCard = false;
@@ -905,6 +1015,7 @@ private:
       RestoreFavoriteFilterState(value);
       m_filterGroupsLoading = false;
     }
+    m_viewMode = ViewMode::Vertical;
     m_cards.clear();
     m_scroll.Reset();
     // 官方切 tab 只换 Fragment，焦点留在 tab 条上；这里不能再用「数据到了抢首卡」。
@@ -914,7 +1025,10 @@ private:
     m_hasMore = false;
     m_error.clear();
     ++m_epoch;
+    // 每个收藏 tab 有自己的账号偏好 key（`favorite:list:setting:<type>`），切过去先读它。
+    m_prefSeq = 0;
     LoadPage(Host().Context(), 1, true);
+    if (!m_prefKey.key.empty()) LoadPreference(Host().Context());
   }
 
   // 收藏页 header 的副标题 = 当前 tab 的类型（官方 `C0234Ir.T()` 的 `setSubtitle`：
@@ -933,12 +1047,26 @@ private:
   // strings.filtrate），选中条件只体现为 `ll_filter_view.setSelected(true)` 的底色，不改文案。
   std::wstring FilterLabel() const { return L"筛选"; }
 
-  // 官方 `C0234Ir.T()` 的排序行集合：Movie/TV 四种；LiveChannel/Episode/全部只有
-  // create_time + title；Person 只有 create_time。
+  // 排序行集合照官方：
+  //   · 收藏 `C0234Ir.T()`：Movie/TV 四种；LiveChannel/Episode/全部只有 create_time + title；
+  //     Person 只有 create_time；
+  //   · 目录 `Yh0.t("Directory")`：添加日期 + 标题；
+  //   · IPTV 库根 `MediaLibraryListActivity.I()`：只有标题；
+  //   · 「其他视频」库根：平铺库 添加日期 + 标题，非平铺只有标题（同 `I()` 的 OTHERS 分支）；
+  //   · 其余库根 `Yh0.H(false)`：添加日期 / 评分 / 标题 / 发行日期。
   std::vector<LibrarySort> SortOptions(std::string const& type) const
   {
     if (!m_favorite)
+    {
+      if (m_folder) return {LibrarySort::DateAdded, LibrarySort::Name};
+      if (m_libraryKind == LibraryKind::Iptv) return {LibrarySort::Name};
+      if (m_libraryKind == LibraryKind::Others)
+      {
+        if (m_libraryTiled) return {LibrarySort::DateAdded, LibrarySort::Name};
+        return {LibrarySort::Name};
+      }
       return {LibrarySort::DateAdded, LibrarySort::Rating, LibrarySort::Name, LibrarySort::Year};
+    }
     if (type == "Person") return {LibrarySort::DateAdded};
     if (type == "LiveChannel" || type == "Episode" || type.empty())
       return {LibrarySort::DateAdded, LibrarySort::Name};
@@ -1138,20 +1266,47 @@ private:
         });
   }
 
+  // 账号偏好写回（官方 `MoviesViewModel.s` → `C1198fl.l`）：先 getData 旧串 → 合并字段 → setData。
+  // 失败静默（官方 `Yf` case 24 的 onFail 是空操作），只记日志、按当前内存状态继续显示。
+  // 分类整类列表没有账号 key（issue #62 键表未列），只改内存。
+  void WritePref(std::string const& field, std::string const& value)
+  {
+    if (m_prefKey.key.empty()) return;
+    FnTv::Log("UI 媒体库：写偏好 %s|%s %s=%s", m_prefKey.key.c_str(), m_prefKey.mdbGuid.c_str(),
+              field.c_str(), value.c_str());
+    const std::string key = m_prefKey.key;
+    const std::string guid = m_prefKey.mdbGuid;
+    accountpref::UpdateListPreference(
+        Host().Context(), &Host().Messages(), m_prefKey, field, value,
+        [key, guid, field, value](bool ok) {
+          if (!ok)
+            FnTv::Log("UI 媒体库：偏好保存失败 %s|%s %s=%s", key.c_str(), guid.c_str(), field.c_str(),
+                      value.c_str());
+        },
+        m_prefDirectory);
+  }
+
   void ApplyPanel(std::string const& kind, int value)
   {
-    // 官方 `C0592Wm` case 6：点当前字段翻升降序，换字段保持原方向。
+    // 官方 `C0592Wm` case 6：点当前字段翻升降序（只写 sort_type），换字段保持原方向
+    // （只写 sort_field）；两条路径每次只写一个字段。
     if (kind == "sort")
     {
-      if (static_cast<int>(m_sort) == value) m_ascending = !m_ascending;
+      const bool sameField = static_cast<int>(m_sort) == value;
+      if (sameField) m_ascending = !m_ascending;
       m_sort = static_cast<LibrarySort>(value);
-      // 官方每个 tab 各自记排序（`FavoriteTypeViewModel.t()` = favorite:list:setting:<type>）；
-      // 这里在会话内按类型记住，切回该 tab 时恢复。
       if (m_favorite) m_favoriteSort[m_favoriteType] = {m_sort, m_ascending};
+      WritePref(sameField ? "sort_type" : "sort_field",
+                sameField ? std::string(accountpref::SortTypeName(m_ascending))
+                          : std::string(accountpref::SortFieldName(m_sort)));
     }
     else if (kind == "layout")
     {
       m_viewMode = static_cast<ViewMode>(value);
+      const char* viewType = value == static_cast<int>(ViewMode::Horizontal) ? "horizontal_poster"
+                                                                             : "vertical_poster";
+      if (value == static_cast<int>(ViewMode::List)) viewType = "list";
+      WritePref("view_type", viewType);
     }
     const bool layoutOnly = (kind == "layout");
     // ClosePanel/PopModal 已把打开者（lib-sort / lib-layout）记为 pending；布局不改列表，
@@ -1601,6 +1756,12 @@ private:
 
   std::shared_ptr<AsyncToken> m_token;
   unsigned m_epoch = 0;
+  // issue #62：当前页的账号偏好 key（分类页/无 key 时为空，只走内存）。
+  accountpref::ListKey m_prefKey{};
+  bool m_prefDirectory = false;
+  bool m_libraryTiled = false;
+  bool m_forceIptvSort = false;
+  uint64_t m_prefSeq = 0;
   std::string m_guid;
   std::string m_title;
   std::string m_libraryName;
@@ -1664,6 +1825,7 @@ private:
     int page = 0;
     bool hasMore = false;
     float scroll = 0.0f;
+    ViewMode viewMode = ViewMode::Vertical;  // 该 tab 的版式（m_viewMode 是跨 tab 共享的成员）
     bool loaded = false;
   };
   std::map<std::string, FavoriteTabCache> m_favCache;

@@ -863,6 +863,7 @@ void VodApiImpl::GetMediaLibrariesAsync(CardsCallback cb)
         card.guid = library.guid;
         card.title = library.title;
         card.libraryKind = ui::ParseLibraryKind(library.category);
+        card.tiled = library.viewType == 1;
         // 库设了自定义封面：官方只画这一张（MATCH_PARENT 宽 = 394），不做三格拼贴、不画倒影。
         if (library.posterType == 1 && !library.poster.empty())
         {
@@ -1955,9 +1956,96 @@ void VodApiImpl::GetUserInfoAsync(std::function<void(ui::ApiResult, ui::UserInfo
     {
       info.username = json::Str(response.Data(), "username");
       info.admin = json::Num(response.Data(), "is_admin") != 0.0;
+      info.lan = json::Str(response.Data(), "lan");
+      auto const* audioLan = response.Data()->Find("audio_lan");
+      // 空串是「任意语言」这个合法选项，null/缺失才表示音频组不可用（官方 GS.java case 1）。
+      info.hasAudioLan = audioLan && !audioLan->IsNull();
+      if (info.hasAudioLan) info.audioLan = audioLan->AsString();
     }
     cb(ToUiResult(response), std::move(info));
   });
+}
+
+// issue #63：官方 DS.java 的两套 body —— 字幕只带 lan；音频带 audio_lan + 当前缓存的 lan
+// （取不到发空串，服务端用它避免把字幕偏好覆盖掉）。
+void VodApiImpl::UpdateUserLanguageAsync(ui::UserLanguageUpdate const& update,
+                                         ResultCallback cb)
+{
+  JsonWriter writer;
+  writer.BeginObject();
+  if (update.audio)
+  {
+    writer.Key("audio_lan").String(update.value);
+    writer.Key("lan").String(update.cachedLan);
+  }
+  else
+  {
+    writer.Key("lan").String(update.value);
+  }
+  writer.EndObject();
+  SendPost("/v/api/v1/user/info", writer.Build(),
+           [cb](ApiResult response) mutable { cb(ToUiResult(response)); });
+}
+
+void VodApiImpl::GetServerInfoAsync(ServerInfoCallback cb)
+{
+  SendGet("/v/api/v1/server/info", [cb](ApiResult response) mutable {
+    ui::ServerInfo info;
+    if (response.Ok() && response.Data())
+    {
+      info.guid = json::Str(response.Data(), "guid");
+      info.name = json::Str(response.Data(), "name");
+      info.lan = json::Str(response.Data(), "lan");
+      // 字段存在且为数组才参与过滤；缺失/null 时不过滤（官方只判 getSupportedLanguages() != null）。
+      auto const* supported = response.Data()->Find("supported_languages");
+      info.hasSupportedLanguages = supported && !supported->IsNull() && supported->IsArray();
+      if (info.hasSupportedLanguages) info.supportedLanguages = json::StrArray(supported);
+    }
+    cb(ToUiResult(response), std::move(info));
+  });
+}
+
+// issue #62：官方 `VB.Q`（body 是 HashMap，字段是 key/mdb_guid/value，value 传 null）与
+// `C2584vw` case 3。服务端没存过这条时回 code=-6「Not Found」，与其它业务错误一样交回调用方。
+void VodApiImpl::GetAccountSettingAsync(std::string const& key, std::string const& mdbGuid,
+                                        AccountSettingCallback cb)
+{
+  JsonWriter writer;
+  writer.BeginObject();
+  writer.Key("key").String(key);
+  writer.Key("mdb_guid").String(mdbGuid);
+  writer.Key("value").Null();
+  writer.EndObject();
+  SendPost("/v/api/v1/user/getData", writer.Build(), [key, mdbGuid, cb](ApiResult response) mutable {
+    ui::AccountSetting setting;
+    setting.key = key;
+    setting.mdbGuid = mdbGuid;
+    if (response.Ok() && response.Data())
+    {
+      // 服务端原样回 {key, mdb_guid, value}；value 是序列化字符串（官方 `UserSettingModel`）。
+      auto const* value = response.Data()->Find("value");
+      if (value && !value->IsNull())
+      {
+        setting.value = value->AsString();
+        setting.hasValue = true;
+      }
+    }
+    cb(ToUiResult(response), std::move(setting));
+  });
+}
+
+// issue #62：官方 `VB.c0`（`@Body UserSettingModel`，字段 key / mdb_guid / value）。
+// 这里返回体的 data 不消费：成功只看 code=0（官方 `Yf` case 24 的 onFail 是空操作）。
+void VodApiImpl::SetAccountSettingAsync(ui::AccountSetting const& setting, ResultCallback cb)
+{
+  JsonWriter writer;
+  writer.BeginObject();
+  writer.Key("key").String(setting.key);
+  writer.Key("mdb_guid").String(setting.mdbGuid);
+  writer.Key("value").String(setting.value);
+  writer.EndObject();
+  SendPost("/v/api/v1/user/setData", writer.Build(),
+           [cb](ApiResult response) mutable { cb(ToUiResult(response)); });
 }
 
 void VodApiImpl::GetActorListAsync(std::string const& guid, PersonsCallback cb)

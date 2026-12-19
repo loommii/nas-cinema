@@ -8,6 +8,7 @@
 #include "ui/contracts/IVodApi.h"
 #include "ui/contracts/UiHost.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/AssetView.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
@@ -31,9 +32,9 @@ struct CardBadgeStyle
 inline CardBadgeStyle ReadCardBadgeStyle(ScreenContext& ctx)
 {
   CardBadgeStyle style;
-  style.score = ReadBoolPref(ctx, "pref_card_score");
-  style.watched = ReadBoolPref(ctx, "pref_card_watched");
-  style.resolution = ReadBoolPref(ctx, "pref_card_resolution");
+  style.score = accountpref::ReadScopedBoolPref(ctx, "pref_card_score");
+  style.watched = accountpref::ReadScopedBoolPref(ctx, "pref_card_watched");
+  style.resolution = accountpref::ReadScopedBoolPref(ctx, "pref_card_resolution");
   return style;
 }
 

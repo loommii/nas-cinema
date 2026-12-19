@@ -3,6 +3,45 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-19（账号级列表偏好，补丁）本地兜底键按账号隔离（无接口变化）**
+  - 实机换账号验收发现：列表偏好/卡片样式的本机 LocalSettings 兜底键没有账号维度
+    （`pref_list_<key>|<guid>`、`pref_card_*`），换账号后在服务端无记录（code=-6）时会读到上一个账号留下的值。
+    官方本地 `SortEntity` 是按 `(guid, userGuid)` 隔离的，现本地键加 `@<host>|<user>` 作用域
+    （`pref_list_<key>|<guid>@<host>|<user>`、`pref_card_*@<host>|<user>`），不再退回无作用域的旧键。
+    无契约变化；仅屏层 `AccountPrefs.h` / `CardPaint.h` / `PersonDetailScreen` / `SettingsScreen` 改用作用域键。
+
+- **2026-12-19（账号级列表偏好，issue #62）`IVodApi` 补 `user/getData` / `user/setData`；`MediaCard` 补 `tiled`**
+  - 新增 `AccountSetting{key, mdbGuid, value, hasValue}`、`AccountSettingCallback` 与两条纯虚：
+    `GetAccountSettingAsync(key, mdbGuid, cb)`（`POST /v/api/v1/user/getData`，body `{key, mdb_guid, value:null}`；
+    服务端没存过该 key 时回 `code=-6`，`hasValue=false`）与
+    `SetAccountSettingAsync(setting, ResultCallback)`（`POST /v/api/v1/user/setData`，body `{key, mdb_guid, value}`，
+    `value` 是序列化成字符串的 JSON）。官方封装 `C1198fl.l` 的「先 getData 旧值 → 本地合并一个字段 → setData」。
+  - 账号键与取值（官方 `UserSettingData`）：`mdb:list:setting`（mdb_guid=库 guid）、`mdb:list:setting:folder`
+    （目录 guid）、`mdb:list:setting:other:folder`（库 guid）、`favorite:list:setting:<小写 type / all>`（mdb_guid=""）、
+    `playlist:setting`（`view_type` = `card`/`button`，mdb_guid=""）、`list:card:setting`（`{score,watched,resolution}`，
+    mdb_guid=""）；`sort_type` = ASC/DESC，`sort_field` = create_time/vote_average/release_date/sort_title，
+    `view_type` = vertical_poster/horizontal_poster/list。解码/合并/默认值收在 `services/AccountSettingsModel.h`。
+  - `MediaCard` 追加 `tiled`（`mediadb/list` 的 `view_type == 1`，官方 `MediaAlbumModel.isTiled()`）：
+    库根偏好里非 IPTV 非平铺库的 `sort_field` 会被强制成 `sort_title`，首页库卡经导航参数 `libraryTiled=1` 传进列表页。
+  - 实现方影响：`ui/services/VodApi.*`、`ModelMapper` 已实现；两个 fake（`ScreensSelfCheck.cpp` 的 `FakeVod`、
+    `FrameworkSelfCheck.cpp` 的 `StubVodApi`）补桩。屏层走 `screens/AccountPrefs.h` 统一读写（账号优先 → LocalSettings
+    `pref_list_<key>|<guid>` 兜底 → 默认；写失败：列表/选集静默、外观开关弹「操作失败」且不回退）；
+    季详情 / 全部剧集 / 播放页选集抽屉加 `ViewTypeSwitcher`（`screens/ViewTypeSwitcher.h`）。
+
+- **2026-12-19（设置页语言偏好同步，issue #63）`IVodApi` 补语言偏好读写与服务器信息**
+  - `UserInfo` 追加 `lan` / `audioLan` / `hasAudioLan`（`audio_lan` 为 `null`/缺失与空串 `""` 是两种语义：
+    前者隐藏「首选音频语言」组，后者是「任意语言」合法选项）；`GetUserInfoAsync` 解析这两个字段。
+  - 新增 `UserLanguageUpdate{audio, value, cachedLan}` 与纯虚
+    `IVodApi::UpdateUserLanguageAsync(update, ResultCallback)`：`audio=false` 发
+    `{"lan": value}`；`audio=true` 发 `{"audio_lan": value, "lan": cachedLan}`
+    （`POST /v/api/v1/user/info`，对齐官方 `DS.java`；返回体不解析，code=0 即成功）。
+  - 新增 `ServerInfo{guid, name, lan, hasSupportedLanguages, supportedLanguages}` 与纯虚
+    `IVodApi::GetServerInfoAsync(ServerInfoCallback)`：`GET /v/api/v1/server/info`（官方 `VB.b0`），
+    设置页按 `supported_languages` 过滤语言选项（缺失/null 时 `hasSupportedLanguages=false`，不过滤）。
+  - 实现方影响：`ui/services/VodApi.*` 已实现；两个 fake（`ScreensSelfCheck.cpp` 的 `FakeVod`、
+    `FrameworkSelfCheck.cpp` 的 `StubVodApi`）补桩。`SettingsScreen` 改为读写服务端偏好并补
+    `m_token`/`m_epoch` 异步校验与右侧滚动。
+
 - **2026-12-18（token 状态校验，issue #61）`IVodApi::CheckTokenAsync` + 三态分类；`ISession::Token()`；`IAccountBook` 补两个 additive 方法**
   - 新增纯虚 `IVodApi::CheckTokenAsync(host, token, ResultCallback)`：发
     `POST /v/api/v1/user/status/check`（官方 `VB.l`，无 body），用显式候选 token 作

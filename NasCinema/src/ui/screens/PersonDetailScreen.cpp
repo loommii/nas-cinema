@@ -13,6 +13,7 @@
 #include "ui/framework/ScrollModel.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/CardRouter.h"
 #include "ui/screens/ScreenProbe.h"
@@ -78,7 +79,7 @@ public:
     m_statusSeconds = 0.0;
     m_clock = 0.0;
     m_scroll = ScrollModel{};
-    m_showScore = ReadBoolPref(ctx, "pref_card_score");
+    m_showScore = accountpref::ReadScopedBoolPref(ctx, "pref_card_score");
     m_prefsTimer = 0.0;
     m_portrait.reset();
     m_posters.clear();
@@ -109,7 +110,7 @@ public:
     if (m_prefsTimer >= 1.0)
     {
       m_prefsTimer = 0.0;
-      m_showScore = ReadBoolPref(ctx, "pref_card_score");
+      m_showScore = accountpref::ReadScopedBoolPref(ctx, "pref_card_score");
     }
     if (!m_status.empty())
     {
