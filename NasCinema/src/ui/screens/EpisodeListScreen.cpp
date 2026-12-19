@@ -6,9 +6,11 @@
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/ViewTypeSwitcher.h"
 
 #include "Log.h"
 
@@ -43,8 +45,15 @@ public:
     m_episodes.clear();
     m_seasonRects.clear();
     m_episodeRects.clear();
+    m_episodeButtonRects.clear();
     m_error.clear();
     m_loading = true;
+    // 官方 `EpisodeListActivity`：`isCard` 默认 true，并读 `playlist:setting` 的 view_type 回显
+    // （`C1310h4` case 4 写回）。与季详情同一基准表。
+    m_cardMode = true;
+    m_prefSeq = 0;
+    m_viewTypeLayout = {};
+    LoadPlaylistPreference(ctx);
     LoadSeasons(ctx);
     FnTv::Log("UI 剧集：进入 %s", m_title.c_str());
   }
@@ -54,6 +63,7 @@ public:
     (void)ctx;
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    ++m_prefSeq;
   }
 
   void Frame(ScreenContext&, double) override {}
@@ -62,7 +72,17 @@ public:
   {
     m_seasonRects.clear();
     m_episodeRects.clear();
+    m_episodeButtonRects.clear();
+    m_viewTypeLayout = {};
+    // 官方 `activity_episode_list.xml`：页头行 60sp 标题（0.5 权重）+ 右侧 ViewTypeSwitcher，
+    // 上下 padding 40 / 左右 80。标题行高 = 切换器容器 56；我们标题行按 40..96（文字 70 高）。
     m_titleRect = Rect{80.0f, 40.0f, 1500.0f, 70.0f};
+    {
+      const Point origin{kDesignWidth - 80.0f - viewtype::kContainerW, 40.0f};
+      m_viewTypeLayout = viewtype::ComputeLayout(origin);
+      viewtype::RegisterFocus(Host().Focus(), m_viewTypeLayout, "eplist-vt-",
+                              [this](bool cardMode) { SelectViewMode(cardMode); });
+    }
 
     float y = 150.0f;
     TextStyle pill = Text(28.0f, style::textTitle);
@@ -79,17 +99,40 @@ public:
     }
     y += 56.0f + 24.0f;
 
-    for (size_t i = 0; i < m_episodes.size(); ++i)
+    if (m_cardMode)
     {
-      const int col = static_cast<int>(i % 4);
-      const int row = static_cast<int>(i / 4);
-      const Rect rect{80.0f + col * (size::episodeCardW + 40.0f),
-                      y + row * (size::episodeCardH + 96.0f + 40.0f), size::episodeCardW,
-                      size::episodeCardH + 96.0f};
-      m_episodeRects.push_back(rect);
-      const EpisodeItem& episode = m_episodes[i];
-      Host().Focus().Add("ep-card-" + episode.guid, rect, true,
-                         [this, i]() { PlayEpisode(static_cast<int>(i)); }, {}, 16.0f);
+      for (size_t i = 0; i < m_episodes.size(); ++i)
+      {
+        const int col = static_cast<int>(i % 4);
+        const int row = static_cast<int>(i / 4);
+        const Rect rect{80.0f + col * (size::episodeCardW + 40.0f),
+                        y + row * (size::episodeCardH + 96.0f + 40.0f), size::episodeCardW,
+                        size::episodeCardH + 96.0f};
+        m_episodeRects.push_back(rect);
+        const EpisodeItem& episode = m_episodes[i];
+        Host().Focus().Add("ep-card-" + episode.guid, rect, true,
+                           [this, i]() { PlayEpisode(static_cast<int>(i)); }, {}, 16.0f);
+      }
+    }
+    else
+    {
+      // 官方 `rl_episode_button`：15 列、间距 18、格子 64 高。
+      constexpr int cols = 15;
+      constexpr float cellH = 64.0f;
+      constexpr float gap = 18.0f;
+      const float cellW =
+          (kDesignWidth - 80.0f * 2.0f - static_cast<float>(cols - 1) * gap) / static_cast<float>(cols);
+      for (size_t i = 0; i < m_episodes.size(); ++i)
+      {
+        const int col = static_cast<int>(i % cols);
+        const int row = static_cast<int>(i / cols);
+        const Rect rect{80.0f + static_cast<float>(col) * (cellW + gap),
+                        y + static_cast<float>(row) * (cellH + gap), cellW, cellH};
+        m_episodeButtonRects.push_back(rect);
+        const EpisodeItem& episode = m_episodes[i];
+        Host().Focus().Add("ep-button-" + episode.guid, rect, true,
+                           [this, i]() { PlayEpisode(static_cast<int>(i)); }, {}, 10.0f);
+      }
     }
     m_stateArea = Rect{80.0f, 300.0f, 1760.0f, 400.0f};
     if (!m_error.empty())
@@ -117,8 +160,25 @@ public:
       dc.DrawText(Wide(m_seasons[i].title), m_seasonRects[i], text);
     }
 
-    for (size_t i = 0; i < m_episodeRects.size() && i < m_episodes.size(); ++i)
-      DrawEpisode(dc, m_episodes[i], m_episodeRects[i]);
+    if (!m_viewTypeLayout.card.IsEmpty())
+    {
+      const Point origin{m_viewTypeLayout.card.x - viewtype::kContainerPad,
+                         m_viewTypeLayout.card.y - viewtype::kContainerPad};
+      viewtype::DrawContainer(dc, origin);
+      viewtype::Draw(dc, m_viewTypeLayout, m_cardMode,
+                     Host().Focus().IsFocused(viewtype::CardId("eplist-vt-")),
+                     Host().Focus().IsFocused(viewtype::ButtonId("eplist-vt-")));
+    }
+    if (m_cardMode)
+    {
+      for (size_t i = 0; i < m_episodeRects.size() && i < m_episodes.size(); ++i)
+        DrawEpisode(dc, m_episodes[i], m_episodeRects[i]);
+    }
+    else
+    {
+      for (size_t i = 0; i < m_episodeButtonRects.size() && i < m_episodes.size(); ++i)
+        DrawEpisodeButton(dc, m_episodes[i], m_episodeButtonRects[i]);
+    }
 
     if (!m_error.empty())
     {
@@ -140,7 +200,9 @@ public:
   {
     return "title=" + m_title + " seasons=" + std::to_string(m_seasons.size()) +
            " episodes=" + std::to_string(m_episodes.size()) +
-           " selected=" + m_selectedSeason + " error=" + (m_error.empty() ? "0" : "1");
+           " selected=" + m_selectedSeason + " error=" + (m_error.empty() ? "0" : "1") +
+           " view=" + (m_cardMode ? std::string("card") : std::string("button")) +
+           " buttons=" + std::to_string(m_episodeButtonRects.size());
   }
 
 private:
@@ -254,6 +316,59 @@ private:
     Host().Nav().Push("player", std::move(params));
   }
 
+  // 读取 / 写回 `playlist:setting` 的 view_type（与季详情页同一基准表）。
+  void LoadPlaylistPreference(ScreenContext& ctx)
+  {
+    const uint64_t seq = ++m_prefSeq;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    accountpref::LoadListPreference(
+        ctx, queue, accountpref::PlaylistKey(),
+        [this, queue, token, epoch, seq](services::accountsettings::ListPreference pref,
+                                         bool hasValue) {
+          queue->Post(0, [this, token, epoch, seq, pref, hasValue]() {
+            if (!token->alive || epoch != m_epoch || seq != m_prefSeq || !hasValue) return;
+            m_cardMode = services::accountsettings::Normalized(pref.viewType) != "button";
+          });
+        });
+  }
+
+  void SelectViewMode(bool cardMode)
+  {
+    if (m_cardMode == cardMode) return;
+    ++m_prefSeq;  // 作废在飞的 LoadPlaylistPreference，迟到的账号回显不能盖掉手动切换
+    m_cardMode = cardMode;
+    const std::string value = cardMode ? "card" : "button";
+    accountpref::UpdateListPreference(
+        Host().Context(), &Host().Messages(), accountpref::PlaylistKey(), "view_type", value,
+        [value](bool ok) {
+          if (!ok) FnTv::Log("UI 剧集：playlist:setting 保存失败（%s）", value.c_str());
+        });
+  }
+
+  // 编号格子（官方 `item_episode_button.xml`）：圆角 10、fill_fill_2 底、1dp border_border_0、
+  // 聚焦 2dp 白边；26sp 居中；已看右下角小勾。
+  void DrawEpisodeButton(IDrawContext& dc, EpisodeItem const& episode, Rect const& rect)
+  {
+    const bool focused = Host().Focus().IsFocused("ep-button-" + episode.guid);
+    dc.FillRoundedRect(rect, 10.0f, style::fillFill2);
+    dc.StrokeRoundedRect(rect, 10.0f, focused ? 2.0f : 1.0f,
+                         focused ? style::borderBorder4 : style::borderBorder0);
+    const std::wstring number =
+        episode.index < 0 ? L"?" : std::to_wstring(episode.index > 0 ? episode.index : 0);
+    TextStyle labelStyle = Text(26.0f, focused ? style::textTitleFix : style::textTitle, 400.0f,
+                                HAlign::Center, VAlign::Middle);
+    dc.DrawText(number, rect, labelStyle);
+    if (episode.watched)
+    {
+      const Rect badge{rect.Right() - 26.0f, rect.Bottom() - 20.0f, 24.0f, 20.0f};
+      dc.FillRoundedRect(badge, 6.0f, Color::FromBytes(0xFF, 0xFF, 0xFF, focused ? 0x33 : 0x1A));
+      IconStyle is{14.0f, focused ? style::textTitleFix : style::textTitle};
+      dc.DrawIcon(kIconCheck, Rect{badge.x + 4.0f, badge.y + 3.0f, 14.0f, 14.0f}, is);
+    }
+  }
+
   void DrawEpisode(IDrawContext& dc, EpisodeItem const& episode, Rect const& rect)
   {
     const bool focused = Host().Focus().IsFocused("ep-card-" + episode.guid);
@@ -297,6 +412,10 @@ private:
   std::vector<EpisodeItem> m_episodes;
   std::vector<Rect> m_seasonRects;
   std::vector<Rect> m_episodeRects;
+  std::vector<Rect> m_episodeButtonRects;
+  bool m_cardMode = true;
+  uint64_t m_prefSeq = 0;
+  viewtype::Layout m_viewTypeLayout{};
   std::map<std::string, std::shared_ptr<IBitmap>> m_posters;
   std::set<std::string> m_posterRequests;
   Rect m_titleRect{};

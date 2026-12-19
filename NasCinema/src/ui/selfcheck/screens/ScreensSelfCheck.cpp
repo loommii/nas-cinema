@@ -26,11 +26,13 @@
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/selfcheck/TestTextInput.h"
 #include "ui/host/UiHostImpl.h"
+#include "ui/screens/AccountPrefs.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/DetailCommon.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/services/AccountSettingsModel.h"
 #include "ui/services/Json.h"
 #include "ui/services/Qr.h"
 #include "Log.h"
@@ -225,6 +227,30 @@ int g_subtitleAutoAppliedIndex = 2;
 std::vector<std::string> g_transcodeCalls;
 bool g_transcodeStatsEmpty = false;
 
+// issue #63：语言偏好同步夹具（设置页）。
+std::vector<UserLanguageUpdate> g_languageUpdates;
+bool g_failLanguageUpdate = false;
+UserInfo g_userInfoForTest{};
+bool g_useUserInfoForTest = false;
+int g_userInfoMode = 0;  // 0 = 默认成功；1 = 传输失败
+ServerInfo g_serverInfoForTest{};
+int g_serverInfoMode = 0;  // 0 = 默认（supported_languages 存在且为空）；1 = 传输失败；2 = 字段缺失（不过滤）
+bool g_deferUserInfo = false;
+std::vector<std::function<void()>> g_deferredUserInfo;
+bool g_deferLanguageUpdates = false;
+std::vector<std::function<void()>> g_deferredLanguageUpdates;
+// issue #62：账号级偏好（getData/setData）夹具。
+// 表键是 "<key>|<mdb_guid>"；没有条目时回 code=-6（与真实服务端一致）。
+std::map<std::string, std::string> g_accountSettings;
+std::vector<std::string> g_accountSettingWrites;  // 每次 setData 的 "<key>|<mdb_guid>"
+bool g_failAccountSettingRead = false;            // getData 传输失败
+bool g_failAccountSettingWrite = false;           // setData 传输失败
+bool g_deferAccountSettingWrite = false;          // setData 挂起（验证迟到回包）
+std::vector<std::function<void()>> g_deferredAccountSettingWrites;
+bool g_deferAccountSettingRead = false;           // getData 挂起（验证迟到回包不覆盖手动操作）
+std::vector<std::function<void()>> g_deferredAccountSettingReads;
+int g_accountSettingReadCalls = 0;
+
 void ResetVodCalls()
 {
   g_detailCalls = 0;
@@ -246,6 +272,7 @@ void ResetVodCalls()
   g_subtitleResets.clear();
   g_audioResets.clear();
   g_transcodeCalls.clear();
+  g_languageUpdates.clear();
 }
 
 void FlushDeferredVod()
@@ -1626,7 +1653,109 @@ public:
   }
   void GetUserInfoAsync(std::function<void(ApiResult, UserInfo)> cb) override
   {
-    if (cb) cb(ApiResult{true, 0, {}, false}, UserInfo{"tester", true});
+    if (g_userInfoMode == 1)
+    {
+      if (cb) cb(ApiResult{false, 0, {}, false}, UserInfo{});
+      return;
+    }
+    const UserInfo info = g_useUserInfoForTest ? g_userInfoForTest : UserInfo{"tester", true};
+    if (g_deferUserInfo)
+    {
+      if (cb) g_deferredUserInfo.push_back([cb, info]() { cb(ApiResult{true, 0, {}, false}, info); });
+      return;
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, info);
+  }
+  void UpdateUserLanguageAsync(UserLanguageUpdate const& update, ResultCallback cb) override
+  {
+    g_languageUpdates.push_back(update);
+    if (g_deferLanguageUpdates)
+    {
+      if (cb)
+        g_deferredLanguageUpdates.push_back([cb, fail = g_failLanguageUpdate]() {
+          ApiResult result{true, 0, {}, false};
+          if (fail) result.transportOk = false;
+          cb(result);
+        });
+      return;
+    }
+    ApiResult result{true, 0, {}, false};
+    if (g_failLanguageUpdate) result.transportOk = false;
+    if (cb) cb(result);
+  }
+  void GetServerInfoAsync(ServerInfoCallback cb) override
+  {
+    if (g_serverInfoMode == 1)
+    {
+      if (cb) cb(ApiResult{false, 0, {}, false}, ServerInfo{});
+      return;
+    }
+    if (g_serverInfoMode == 2)
+    {
+      if (cb) cb(ApiResult{true, 0, {}, false}, ServerInfo{});
+      return;
+    }
+    ServerInfo info = g_serverInfoForTest;
+    // 默认桩：supported_languages 存在且为空数组（官方空数组 = 只显示「任意语言」）。
+    if (!info.hasSupportedLanguages && !info.supportedLanguages.empty())
+      info.hasSupportedLanguages = true;
+    if (cb) cb(ApiResult{true, 0, {}, false}, info);
+  }
+  void GetAccountSettingAsync(std::string const& key, std::string const& mdbGuid,
+                              AccountSettingCallback cb) override
+  {
+    ++g_accountSettingReadCalls;
+    if (g_failAccountSettingRead)
+    {
+      AccountSetting setting;
+      setting.key = key;
+      setting.mdbGuid = mdbGuid;
+      if (cb) cb(ApiResult{false, 0, "stub transport", false}, std::move(setting));
+      return;
+    }
+    auto deliver = [key, mdbGuid, cb = std::move(cb)]() {
+      AccountSetting setting;
+      setting.key = key;
+      setting.mdbGuid = mdbGuid;
+      auto found = g_accountSettings.find(key + "|" + mdbGuid);
+      ApiResult result{true, -6, "Not Found", false};
+      if (found != g_accountSettings.end())
+      {
+        setting.value = found->second;
+        setting.hasValue = true;
+        result = ApiResult{true, 0, {}, false};
+      }
+      if (cb) cb(result, std::move(setting));
+    };
+    if (g_deferAccountSettingRead)
+    {
+      g_deferredAccountSettingReads.push_back(std::move(deliver));
+      return;
+    }
+    deliver();
+  }
+  void SetAccountSettingAsync(AccountSetting const& setting, ResultCallback cb) override
+  {
+    g_accountSettingWrites.push_back(setting.key + "|" + setting.mdbGuid);
+    auto deliver = [setting, fail = g_failAccountSettingWrite, cb]() {
+      ApiResult result{true, 0, {}, false};
+      if (fail)
+      {
+        result.transportOk = false;
+        result.code = 0;
+      }
+      else
+      {
+        g_accountSettings[setting.key + "|" + setting.mdbGuid] = setting.value;
+      }
+      if (cb) cb(result);
+    };
+    if (g_deferAccountSettingWrite)
+    {
+      g_deferredAccountSettingWrites.push_back(std::move(deliver));
+      return;
+    }
+    deliver();
   }
   void GetActorListAsync(std::string const&, PersonsCallback cb) override
   {
@@ -2311,11 +2440,11 @@ int main()
 
     auto badges = screens::ReadCardBadgeStyle(host.Context());
     Check(badges.score && badges.watched && badges.resolution, "卡片开关：默认全开");
-    services.Storage().SetString("pref_card_watched", "0");
+    services.Storage().SetString(screens::accountpref::ScopedPrefKey(host.Context(), "pref_card_watched"), "0");
     badges = screens::ReadCardBadgeStyle(host.Context());
     Check(!badges.watched && badges.score && badges.resolution,
           "卡片开关：已观看关闭只影响 watched");
-    services.Storage().SetString("pref_card_watched", "1");
+    services.Storage().Remove(screens::accountpref::ScopedPrefKey(host.Context(), "pref_card_watched"));
   }
 
   // ---------------- 列表页网格口径（官方实测） ----------------
@@ -7019,15 +7148,40 @@ int main()
 
   // 设置：播放偏好 + 外观三开关（写 LocalSettings 同名键）。
   {
+    // 默认夹具（用户信息未定制 → lan=""，audio_lan=null）：字幕组只剩「任意语言」，音频组隐藏。
     EnterScreen("settings", ScreenParams{});
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"22-settings-play.png");
-    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "settings");
+    auto* probe = Probe(host);
+    std::printf("  settings default: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("subLang=") != std::string::npos &&
+              probe->DebugState().find("audio=0") != std::string::npos,
+          "设置默认：默认夹具 lan=\"\"、audio_lan=null 隐藏音频组");
+    // 设置页 tab 是「聚焦即切页」（官方 setOnFocusChangeListener）：通用 BFS 遍历会在
+    // 焦点落到 tab 后把另一 tab 的条目从布局里摘掉，这里按 tab 分别做焦点可达性断言。
+    {
+      auto reachableInPlayTab = [&]() {
+        host.Focus().SetFocusById("set-lang-0");
+        Settle(host, input, drawContext, context.Get(), target);
+        bool ok = host.Focus().FocusedId() == "set-lang-0";
+        for (int i = 1; i < 4; ++i)
+        {
+          TapKey(host, input, Key::DPadDown);
+          ok = ok && host.Focus().FocusedId() == "set-lang-" + std::to_string(i);
+        }
+        Check(ok, "播放偏好 tab：字幕选项可依次下移（set-lang-0..3）");
+        TapKey(host, input, Key::DPadUp);
+        host.Focus().SetFocusById("set-tab-play");
+        Settle(host, input, drawContext, context.Get(), target);
+        TapKey(host, input, Key::DPadRight);  // 侧栏 tab 在左、选项在右：RIGHT 进入内容区
+        return host.Focus().FocusedId() == "set-lang-0";
+      };
+      Check(reachableInPlayTab(), "播放偏好 tab：RIGHT 从侧栏进入字幕选项");
+    }
     host.Focus().SetFocusById("set-tab-appearance");
     Settle(host, input, drawContext, context.Get(), target);
     PushKey(input, Key::Enter);
     Settle(host, input, drawContext, context.Get(), target);
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"23-settings-appearance.png");
-    auto* probe = Probe(host);
     host.Focus().SetFocusById("set-row-score");
     Settle(host, input, drawContext, context.Get(), target);
     PushKey(input, Key::Enter);
@@ -7036,8 +7190,9 @@ int main()
     Check(probe && probe->DebugState().find("score=0") != std::string::npos,
           "外观开关写 pref_card_score=0");
     std::string stored;
-    services.Storage().GetString("pref_card_score", stored);
-    Check(stored == "0", "LocalSettings 键 pref_card_score 落盘为 0");
+    services.Storage().GetString(
+        screens::accountpref::ScopedPrefKey(host.Context(), "pref_card_score"), stored);
+    Check(stored == "0", "LocalSettings 账号作用域键 pref_card_score@host|user 落盘为 0");
     LeaveScreen();
     Step(host, input, 1.2);  // Home 每秒刷新一次卡片角标偏好
     RenderOnly(host, drawContext, context.Get(), target);
@@ -7055,6 +7210,835 @@ int main()
     PushKey(input, Key::Enter);  // 恢复默认
     Settle(host, input, drawContext, context.Get(), target);
     LeaveScreen();
+  }
+
+  // issue #63：播放偏好语言读写 + supported_languages 过滤 + 失败语义 + 连续点击序号。
+  {
+    auto const resetFixtures = []() {
+      g_languageUpdates.clear();
+      g_failLanguageUpdate = false;
+      g_userInfoForTest = UserInfo{};
+      g_useUserInfoForTest = false;
+      g_userInfoMode = 0;
+      g_serverInfoForTest = ServerInfo{};
+      g_serverInfoMode = 2;  // 默认不过滤（没有 supported_languages 字段）
+      g_deferUserInfo = false;
+      g_deferLanguageUpdates = false;
+      g_deferredUserInfo.clear();
+      g_deferredLanguageUpdates.clear();
+    };
+    resetFixtures();
+
+    // 1) 回显：lan=zh-CN、audio_lan=""（非 null → 显示音频组）。
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_userInfoForTest.audioLan = "";
+    g_userInfoForTest.hasAudioLan = true;
+    EnterScreen("settings", ScreenParams{});
+    auto* probe = Probe(host);
+    std::printf("  settings lang echo: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("subLang=zh-CN") != std::string::npos &&
+              probe->DebugState().find("audio=1") != std::string::npos &&
+              probe->DebugState().find("subOpts=4") != std::string::npos &&
+              probe->DebugState().find("audioOpts=4") != std::string::npos,
+          "回显 user/info：lan=zh-CN、audio_lan=\"\" 显示音频组四档");
+    // 点「简体中文」（已选中，归一化相同）不发 POST。
+    host.Focus().SetFocusById("set-lang-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_languageUpdates.empty(), "选已选中字幕语言不发 POST");
+    // 点「English」→ 发字幕 POST（只有 lan），成功更新选中态并落本地键。
+    host.Focus().SetFocusById("set-lang-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_languageUpdates.size() == 1 && !g_languageUpdates[0].audio &&
+              g_languageUpdates[0].value == "en",
+          "选 English 发字幕 POST {lan: en}");
+    Check(probe && probe->DebugState().find("subLang=en") != std::string::npos,
+          "字幕 POST 成功后选中态更新为 en");
+    std::string stored;
+    services.Storage().GetString("pref_subtitle_language", stored);
+    Check(stored == "en", "字幕偏好写入 LocalSettings pref_subtitle_language");
+    // 点音频「日本語」→ 发音频 POST（audio_lan + 当前缓存 lan）。
+    host.Focus().SetFocusById("set-audio-lang-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_languageUpdates.size() == 2 && g_languageUpdates[1].audio &&
+              g_languageUpdates[1].value == "ja-JP" && g_languageUpdates[1].cachedLan == "en",
+          "选音频日本語发 POST {audio_lan:ja-JP, lan:en}");
+    Check(probe && probe->DebugState().find("audioLang=ja-JP") != std::string::npos,
+          "音频 POST 成功后选中态更新");
+    services.Storage().GetString("pref_audio_language", stored);
+    Check(stored == "ja-JP", "音频偏好写入 LocalSettings pref_audio_language");
+    LeaveScreen();
+
+    // 2) supported_languages=["zh-CN","en"]：只隐藏「日本語」，任意语言恒显示。
+    resetFixtures();
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_userInfoForTest.hasAudioLan = false;  // audio_lan=null → 隐藏音频组
+    g_serverInfoMode = 0;
+    g_serverInfoForTest.hasSupportedLanguages = true;
+    g_serverInfoForTest.supportedLanguages = {"zh-CN", "en"};
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    std::printf("  settings filtered: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("subOpts=3") != std::string::npos &&
+              probe->DebugState().find("audio=0") != std::string::npos &&
+              probe->DebugState().find("audioOpts=0") != std::string::npos,
+          "supported_languages 过滤：字幕 3 项（隐藏日本語），audio_lan=null 隐藏音频组");
+    // 隐藏项不注册焦点：从「English」往下没有「日本語」。
+    host.Focus().SetFocusById("set-lang-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "set-lang-2",
+          "被过滤的日语选项不可聚焦：DOWN 停在 English");
+    LeaveScreen();
+
+    // 3) POST 失败：toast「操作失败」，选中态不变。
+    resetFixtures();
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_failLanguageUpdate = true;
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    host.Focus().SetFocusById("set-lang-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  settings fail: %s toast=%d\n", probe ? probe->DebugState().c_str() : "(null)",
+                host.ToastVisible() ? 1 : 0);
+    Check(host.ToastVisible() && host.CurrentToast() == L"操作失败",
+          "POST 失败弹 toast「操作失败」");
+    Check(probe && probe->DebugState().find("subLang=zh-CN") != std::string::npos,
+          "POST 失败不改选中态");
+    LeaveScreen();
+
+    // 4) GET user/info 失败：回退 lan=""（任意语言）、audio_lan=null（隐藏音频组）。
+    resetFixtures();
+    g_userInfoMode = 1;
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    std::printf("  settings get fail: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("subLang= audioLang=") != std::string::npos &&
+              probe->DebugState().find("audio=0") != std::string::npos &&
+              probe->DebugState().find("audioOpts=0") != std::string::npos,
+          "GET user/info 失败：回退空 lang、隐藏音频组");
+    LeaveScreen();
+    resetFixtures();
+
+    // 4b) 音频组展开（4+4 选项）滚到最底：右侧内容滚而侧栏 tab 坐标固定。
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_userInfoForTest.audioLan = "en";
+    g_userInfoForTest.hasAudioLan = true;
+    g_serverInfoMode = 2;
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    host.Focus().SetFocusById("set-lang-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "set-audio-lang-0", "字幕最后一项 DOWN 进入音频组首项");
+    host.Focus().SetFocusById("set-audio-lang-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 90; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    const int scroll = probe ? std::atoi(probe->DebugState().c_str() +
+                                         probe->DebugState().find("scroll=") + 7)
+                             : 0;
+    std::printf("  settings scroll: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(scroll > 0, "音频组展开后滚到最底：scroll > 0");
+    const FocusEntry* tab = nullptr;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id == "set-tab-play") tab = &entry;
+    Check(tab && std::abs(tab->rect.y - 158.0f) < 0.5f, "滚动时左侧 tab 坐标不随内容滚动");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"22b-settings-audio.png");
+    LeaveScreen();
+    resetFixtures();
+
+    // 5) 连续点击：只认最新一笔的同组回包，旧回包不覆盖新选择。
+    resetFixtures();
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_deferLanguageUpdates = true;
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    host.Focus().SetFocusById("set-lang-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("set-lang-0");  // 任意语言（空串）：不同于当前 zh-CN → 第二笔
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_deferredLanguageUpdates.size() == 2, "连续点击产生两笔在途 POST");
+    // 先回旧（en），再回新（""）：只有新的一笔落地。
+    if (g_deferredLanguageUpdates.size() == 2)
+    {
+      auto pending = std::move(g_deferredLanguageUpdates);
+      g_deferredLanguageUpdates.clear();
+      pending[0]();
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(probe && probe->DebugState().find("subLang=zh-CN") != std::string::npos,
+            "旧回包（en）被序号丢弃");
+      pending[1]();
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(probe && probe->DebugState().find("subLang= audioLang=") != std::string::npos,
+            "新回包（空串任意语言）落地");
+    }
+    LeaveScreen();
+
+    // 6) 离开页面后迟到回包不落地（token 存活校验）。
+    resetFixtures();
+    g_useUserInfoForTest = true;
+    g_userInfoForTest.lan = "zh-CN";
+    g_deferLanguageUpdates = true;
+    EnterScreen("settings", ScreenParams{});
+    host.Focus().SetFocusById("set-lang-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    LeaveScreen();
+    auto pendingLeave = std::move(g_deferredLanguageUpdates);
+    g_deferredLanguageUpdates.clear();
+    for (auto& fn : pendingLeave) fn();
+    Step(host, input);
+    // 重新进入并回显仍为服务端值（旧回包已被 token/epoch 丢弃）。
+    EnterScreen("settings", ScreenParams{});
+    probe = Probe(host);
+    Check(probe && probe->DebugState().find("subLang=zh-CN") != std::string::npos,
+          "离开后迟到 POST 回包不落地");
+    LeaveScreen();
+
+
+  // ---------------- issue #62：账号级列表偏好（user/getData + user/setData） ----------------
+  {
+    auto const resetPrefFixtures = [&]() {
+      g_accountSettings.clear();
+      g_accountSettingWrites.clear();
+      g_failAccountSettingRead = false;
+      g_failAccountSettingWrite = false;
+      g_deferAccountSettingWrite = false;
+      g_deferredAccountSettingWrites.clear();
+      g_deferAccountSettingRead = false;
+      g_deferredAccountSettingReads.clear();
+      g_accountSettingReadCalls = 0;
+    };
+    auto const field = [](std::string const& state, char const* key) {
+      const std::string marker = std::string(key) + "=";
+      const size_t at = state.find(marker);
+      if (at == std::string::npos) return std::string();
+      size_t end = at + marker.size();
+      while (end < state.size() && state[end] != ' ') ++end;
+      return state.substr(at + marker.size(), end - at - marker.size());
+    };
+    auto const hasField = [&](char const* state, char const* key, char const* want) {
+      return field(state ? state : "", key) == want;
+    };
+    auto const openAppearance = [&]() {
+      EnterScreen("settings", ScreenParams{});
+      host.Focus().SetFocusById("set-tab-appearance");
+      Settle(host, input, drawContext, context.Get(), target);
+      Settle(host, input, drawContext, context.Get(), target);
+    };
+    auto const prefsLeft = [&]() {
+      for (auto const& key : {"pref_card_score", "pref_card_watched", "pref_card_resolution"})
+        services.Storage().Remove(screens::accountpref::ScopedPrefKey(host.Context(), key));
+    };
+    resetPrefFixtures();
+    prefsLeft();
+
+    // 1) 外观三开关：进页 getData 回显；点击立即翻转 + 合并写；成功回写本地兜底；
+    //    失败弹「操作失败」且开关不回退（官方 C2257s6 case 0）。
+    g_accountSettings["list:card:setting|"] =
+        "{\"score\":false,\"watched\":true,\"resolution\":false}";
+    openAppearance();
+    {
+      auto* probe = Probe(host);
+      std::printf("  settings card echo: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+      Check(probe && hasField(probe->DebugState().c_str(), "score", "0") &&
+                hasField(probe->DebugState().c_str(), "watched", "1") &&
+                hasField(probe->DebugState().c_str(), "resolution", "0"),
+            "卡片样式：list:card:setting 回显（score=false watched=true resolution=false）");
+      host.Focus().SetFocusById("set-row-score");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  settings card toggle: %s writes=%zu\n",
+                  probe ? probe->DebugState().c_str() : "(null)", g_accountSettingWrites.size());
+      Check(probe && hasField(probe->DebugState().c_str(), "score", "1"),
+            "卡片开关点击立即翻转（score=1）");
+      Check(g_accountSettingWrites.size() == 1 &&
+                g_accountSettingWrites[0] == "list:card:setting|",
+            "卡片开关写 setData key=list:card:setting mdb_guid=\"\"");
+      const std::string merged = g_accountSettings["list:card:setting|"];
+      Check(merged.find("\"score\":true") != std::string::npos &&
+                merged.find("\"watched\":true") != std::string::npos &&
+                merged.find("\"resolution\":false") != std::string::npos,
+            "卡片开关合并写：只改 score，watched/resolution 保留");
+      std::string stored;
+      services.Storage().GetString(
+          screens::accountpref::ScopedPrefKey(host.Context(), "pref_card_score"), stored);
+      Check(stored == "1", "卡片开关成功写回本地作用域键 pref_card_score=1");
+      g_failAccountSettingWrite = true;
+      host.Focus().SetFocusById("set-row-watched");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  settings card fail: %s toast=%d\n",
+                  probe ? probe->DebugState().c_str() : "(null)", host.ToastVisible() ? 1 : 0);
+      Check(host.ToastVisible() && host.CurrentToast() == L"操作失败",
+            "卡片开关写失败弹「操作失败」");
+      Check(probe && hasField(probe->DebugState().c_str(), "watched", "0"),
+            "卡片开关写失败不回退（watched 仍为新值 0）");
+      Check(g_accountSettings["list:card:setting|"].find("\"watched\":true") != std::string::npos,
+            "卡片开关写失败：账号旧值未被覆盖");
+      g_failAccountSettingWrite = false;
+    }
+    LeaveScreen();
+
+    // 2) 库根（非平铺）：账号 sort_field=vote_average 被官方强制成 sort_title（方向保留）；
+    //    view_type 保留账号值；切布局只写 view_type 且合并保留排序字段。
+    resetPrefFixtures();
+    prefsLeft();
+    g_accountSettings["mdb:list:setting|lib-movie"] =
+        "{\"sort_type\":\"DESC\",\"sort_field\":\"vote_average\",\"view_type\":\"vertical_poster\"}";
+    {
+      ScreenParams params;
+      params.guid = "lib-movie";
+      params.title = "电影库";
+      params.library = "电影库";
+      params.extra.push_back({"libraryKind", "Movie"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  library pref echo: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "1") &&
+                hasField(lp->DebugState().c_str(), "asc", "0") &&
+                hasField(lp->DebugState().c_str(), "view", "0"),
+            "库根偏好：非平铺库 sort_field 强制 sort_title（sort=1）、view_type=vertical_poster");
+      Check(g_lastItemQuery.sort == LibrarySort::Name && g_lastItemQuery.ascending == false,
+            "库根请求体：sort_column=sort_title、sort_type=DESC");
+      host.Focus().SetFocusById("lib-layout");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("lib-panel-1");  // 普通库布局弹窗只有 竖幅/横幅两行
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  library pref layout write: %s writes=%zu\n",
+                  lp ? lp->DebugState().c_str() : "(null)", g_accountSettingWrites.size());
+      Check(lp && hasField(lp->DebugState().c_str(), "view", "1"),
+            "库根切到横幅海报版式（view=1）");
+      Check(g_accountSettingWrites.size() == 1 &&
+                g_accountSettingWrites[0] == "mdb:list:setting|lib-movie",
+            "库根布局写 setData key=mdb:list:setting mdb_guid=lib-movie");
+      {
+        const std::string merged = g_accountSettings["mdb:list:setting|lib-movie"];
+        auto pref = ui::services::accountsettings::ParseListPreference(merged);
+        Check(pref.viewType == "horizontal_poster" && pref.sortField == "vote_average" &&
+                  pref.sortType == "DESC",
+              "库根布局合并写：只改 view_type，sort_field/sort_type 保留");
+      }
+    }
+    LeaveScreen();
+
+    // 3) 平铺库（view_type==1）：不强制 sort_field，账号里的 vote_average 原样生效。
+    resetPrefFixtures();
+    g_accountSettings["mdb:list:setting|lib-movie"] =
+        "{\"sort_type\":\"ASC\",\"sort_field\":\"vote_average\",\"view_type\":\"vertical_poster\"}";
+    {
+      ScreenParams params;
+      params.guid = "lib-movie";
+      params.title = "电影库";
+      params.library = "电影库";
+      params.extra.push_back({"libraryKind", "Movie"});
+      params.extra.push_back({"libraryTiled", "1"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  library tiled pref: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "4") &&
+                hasField(lp->DebugState().c_str(), "asc", "1"),
+            "平铺库不强制 sort_field：vote_average（sort=4）ASC 生效");
+    }
+    LeaveScreen();
+
+    // 4) IPTV 库：账号存的不是 sort_title 时强制 sort_title ASC；排序弹窗只有一行。
+    resetPrefFixtures();
+    g_accountSettings["mdb:list:setting|lib-tv"] =
+        "{\"sort_type\":\"DESC\",\"sort_field\":\"create_time\",\"view_type\":\"vertical_poster\"}";
+    {
+      ScreenParams params;
+      params.guid = "lib-tv";
+      params.title = "直播库";
+      params.library = "直播库";
+      params.extra.push_back({"libraryKind", "IPTV"});
+      params.extra.push_back({"libraryTiled", "1"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  iptv library pref: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "1") &&
+                hasField(lp->DebugState().c_str(), "asc", "1"),
+            "IPTV 库强制 sort_title ASC（官方 MediaLibraryListViewModel.j）");
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      int rows = 0;
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id.rfind("lib-panel-", 0) == 0) ++rows;
+      Check(rows == 1, "IPTV 库排序弹窗只有 1 行（标题）");
+      TapKey(host, input, Key::B);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    LeaveScreen();
+
+    // 5) 目录页：key=mdb:list:setting:folder + 目录 guid；默认 ASC / sort_title；
+    //    排序弹窗 2 行；点当前字段翻方向只写 sort_type。
+    resetPrefFixtures();
+    {
+      ScreenParams params;
+      params.guid = "test-folder";
+      params.title = "测试目录";
+      params.library = "其他视频";
+      params.extra.push_back({"folder", "1"});
+      params.extra.push_back({"parentTitle", "其他视频"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  directory pref default: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "1") &&
+                hasField(lp->DebugState().c_str(), "asc", "1"),
+            "目录页默认：ASC / sort_title（官方 C2726xc0.e）");
+      Check(g_lastItemQuery.sort == LibrarySort::Name && g_lastItemQuery.ascending == true,
+            "目录页请求体：sort_column=sort_title、sort_type=ASC");
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      int sortRows = 0;
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id.rfind("lib-panel-", 0) == 0) ++sortRows;
+      Check(sortRows == 2, "目录页排序弹窗 2 行（添加日期 / 标题，官方 Yh0.t(\"Directory\")）");
+      host.Focus().SetFocusById("lib-panel-1");  // 标题（当前字段）
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      std::printf("  directory pref sort toggle: %s writes=%zu\n",
+                  lp ? lp->DebugState().c_str() : "(null)", g_accountSettingWrites.size());
+      Check(lp && hasField(lp->DebugState().c_str(), "asc", "0"),
+            "目录页点当前排序字段翻方向（asc=0）");
+      Check(g_accountSettingWrites.size() == 1 &&
+                g_accountSettingWrites[0] == "mdb:list:setting:folder|test-folder",
+            "目录页写 setData key=mdb:list:setting:folder mdb_guid=test-folder");
+      {
+        const std::string merged = g_accountSettings["mdb:list:setting:folder|test-folder"];
+        auto pref = ui::services::accountsettings::ParseListPreference(merged, /*directory=*/true);
+        Check(pref.sortType == "DESC" && pref.sortField == "sort_title",
+              "目录页合并写：只改 sort_type，sort_field 保持 sort_title");
+      }
+    }
+    LeaveScreen();
+
+    // 6) 目录页回显账号里的 sort_field（create_time）/ ASC / view_type=list。
+    resetPrefFixtures();
+    g_accountSettings["mdb:list:setting:folder|test-folder"] =
+        "{\"sort_type\":\"ASC\",\"sort_field\":\"create_time\",\"view_type\":\"list\"}";
+    {
+      ScreenParams params;
+      params.guid = "test-folder";
+      params.title = "测试目录";
+      params.library = "其他视频";
+      params.extra.push_back({"folder", "1"});
+      params.extra.push_back({"parentTitle", "其他视频"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  directory pref echo: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "2") &&
+                hasField(lp->DebugState().c_str(), "asc", "1") &&
+                hasField(lp->DebugState().c_str(), "view", "2"),
+            "目录页账号偏好回显：sort=create_time、ASC、view=list");
+      Check(g_lastItemQuery.sort == LibrarySort::DateAdded && g_lastItemQuery.ascending == true,
+            "目录页回显后按账号值请求（create_time ASC）");
+    }
+    LeaveScreen();
+
+    // 7) 收藏 tab：key=favorite:list:setting:<小写 type / all>；切 tab 读各自的 key。
+    resetPrefFixtures();
+    prefsLeft();
+    g_accountSettings["favorite:list:setting:movie|"] =
+        "{\"sort_type\":\"ASC\",\"sort_field\":\"sort_title\",\"view_type\":\"horizontal_poster\"}";
+    {
+      ScreenParams params;
+      params.title = "收藏";
+      params.extra.push_back({"favorite", "1"});
+      params.extra.push_back({"favoriteType", ""});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      auto* lp = Probe(host);
+      std::printf("  favorite all pref: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "2") &&
+                hasField(lp->DebugState().c_str(), "asc", "0"),
+            "收藏「全部」无账号值 → 默认 create_time DESC");
+      g_accountSettingReadCalls = 0;
+      host.Focus().SetFocusById("lib-favtab-2");  // 电影
+      Settle(host, input, drawContext, context.Get(), target);
+      Settle(host, input, drawContext, context.Get(), target);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      lp = Probe(host);
+      std::printf("  favorite movie pref: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "favType", "Movie") &&
+                hasField(lp->DebugState().c_str(), "sort", "1") &&
+                hasField(lp->DebugState().c_str(), "asc", "1") &&
+                hasField(lp->DebugState().c_str(), "view", "1"),
+            "收藏「电影」tab 回显自己的账号偏好（sort_title ASC、横幅海报）");
+      Check(g_accountSettingReadCalls > 0, "收藏切 tab 重新读该 tab 的 favorite:list:setting:<type>");
+      // 切排序写 favorite:list:setting:movie。
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("lib-panel-2");  // 电影：按标题（当前字段）→ 翻方向
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(!g_accountSettingWrites.empty() &&
+                g_accountSettingWrites.back() == "favorite:list:setting:movie|",
+            "收藏「电影」排序写 setData key=favorite:list:setting:movie mdb_guid=\"\"");
+      // 切回「全部」tab（缓存命中路径）：版式也要跟回「全部」自己的（竖幅），
+      // 不能被「电影」的横幅海报污染（code review Major 2）。
+      host.Focus().SetFocusById("lib-favtab-0");  // 全部
+      Settle(host, input, drawContext, context.Get(), target);
+      Settle(host, input, drawContext, context.Get(), target);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      lp = Probe(host);
+      std::printf("  favorite all pref after back: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "favType", "") &&
+                hasField(lp->DebugState().c_str(), "view", "0"),
+            "收藏切回「全部」tab：版式跟着该 tab 走（竖幅，不带「电影」的横幅）");
+    }
+    LeaveScreen();
+
+    // 8) 纯本地兜底：getData 传输失败 → 用 LocalSettings 里上次成功的值；本地值在首次写回时
+    //    作为合并底（账号还没有这条记录，code=-6）。
+    resetPrefFixtures();
+    services.Storage().SetString(
+        screens::accountpref::LocalKey(host.Context(), "mdb:list:setting", "lib-movie"),
+        "{\"sort_type\":\"ASC\",\"sort_field\":\"release_date\",\"view_type\":\"vertical_poster\"}");
+    g_failAccountSettingRead = true;
+    {
+      ScreenParams params;
+      params.guid = "lib-movie";
+      params.title = "电影库";
+      params.library = "电影库";
+      params.extra.push_back({"libraryKind", "Movie"});
+      params.extra.push_back({"libraryTiled", "1"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      std::printf("  library local fallback: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "3") &&
+                hasField(lp->DebugState().c_str(), "asc", "1"),
+            "getData 失败 → 退回本地兜底（release_date ASC）");
+    }
+    LeaveScreen();
+    g_failAccountSettingRead = false;
+    services.Storage().Remove(
+        screens::accountpref::LocalKey(host.Context(), "mdb:list:setting", "lib-movie"));
+
+    // 9) 首次写回：账号没有记录（-6）时以本地兜底为底合并，一次 setData 写回整条。
+    resetPrefFixtures();
+    services.Storage().SetString(
+        screens::accountpref::LocalKey(host.Context(), "mdb:list:setting", "lib-movie"),
+        "{\"sort_type\":\"DESC\",\"sort_field\":\"vote_average\",\"view_type\":\"vertical_poster\"}");
+    {
+      ScreenParams params;
+      params.guid = "lib-movie";
+      params.title = "电影库";
+      params.library = "电影库";
+      params.extra.push_back({"libraryKind", "Movie"});
+      params.extra.push_back({"libraryTiled", "1"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      host.Focus().SetFocusById("lib-layout");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("lib-panel-1");  // 横幅海报
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(g_accountSettingWrites.size() == 1 &&
+                g_accountSettings["mdb:list:setting|lib-movie"].find("\"sort_field\":\"vote_average\"") !=
+                    std::string::npos &&
+                g_accountSettings["mdb:list:setting|lib-movie"].find("\"view_type\":\"horizontal_poster\"") !=
+                    std::string::npos,
+            "首次写回：-6 时以本地值为底合并，写回 sort_field 与新的 view_type");
+    }
+    LeaveScreen();
+    services.Storage().Remove(
+        screens::accountpref::LocalKey(host.Context(), "mdb:list:setting", "lib-movie"));
+
+    // 10) 按官方失败语义：写 setData 失败不弹 toast、不回滚本地状态。
+    resetPrefFixtures();
+    g_failAccountSettingWrite = true;
+    {
+      ScreenParams params;
+      params.guid = "lib-movie";
+      params.title = "电影库";
+      params.library = "电影库";
+      params.extra.push_back({"libraryKind", "Movie"});
+      params.extra.push_back({"libraryTiled", "1"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("lib-panel-0");  // 添加日期
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      auto* lp = Probe(host);
+      std::printf("  library write fail: %s toast=%d\n", lp ? lp->DebugState().c_str() : "(null)",
+                  host.ToastVisible() ? 1 : 0);
+      Check(lp && hasField(lp->DebugState().c_str(), "sort", "2") && !host.ToastVisible(),
+            "列表偏好写失败静默：本地排序生效、不弹 toast（官方 Yf case 24）");
+    }
+    LeaveScreen();
+    g_failAccountSettingWrite = false;
+
+    // 11) 季详情 / 全部剧集 / 播放页选集：playlist:setting 的 view_type（card / button）。
+    // 11a) 季详情：默认卡片（5 张 544 大卡）；点编号图标切换并合并写 button。
+    resetPrefFixtures();
+    prefsLeft();
+    {
+      ScreenParams params;
+      params.guid = "test-season-1";
+      params.title = "第 1 季";
+      EnterScreen("detail-season", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* sp = Probe(host);
+      std::printf("  season view default: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+      Check(sp && hasField(sp->DebugState().c_str(), "view", "card") &&
+                hasField(sp->DebugState().c_str(), "cards", "5"),
+            "季详情：默认卡片模式（5 张 544 大卡）");
+      Check(host.Focus().SetFocusById("detail-vt-button") ||
+                host.Focus().SetFocusById("detail-vt-card"),
+            "季详情：视图切换器可聚焦");
+      host.Focus().SetFocusById("detail-vt-button");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  season view button: %s writes=%zu\n", sp ? sp->DebugState().c_str() : "(null)",
+                  g_accountSettingWrites.size());
+      Check(sp && hasField(sp->DebugState().c_str(), "view", "button") &&
+                hasField(sp->DebugState().c_str(), "buttons", "5") &&
+                hasField(sp->DebugState().c_str(), "cards", "0"),
+            "季详情：点编号图标切到编号网格（5 个 64 高格子）");
+      Check(!g_accountSettingWrites.empty() &&
+                g_accountSettingWrites.back() == "playlist:setting|",
+            "季详情：写 setData key=playlist:setting mdb_guid=\"\"");
+      Check(g_accountSettings["playlist:setting|"].find("\"view_type\":\"button\"") !=
+                std::string::npos,
+            "季详情：合并写 view_type=button");
+      Check(host.Focus().SetFocusById("detail-epb-test-season-1-ep2"),
+            "季详情：编号格子可聚焦");
+      // 点当前模式（编号）不回调、不再发写。
+      const size_t writesBefore = g_accountSettingWrites.size();
+      host.Focus().SetFocusById("detail-vt-button");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Step(host, input);
+      Check(g_accountSettingWrites.size() == writesBefore,
+            "季详情：点当前模式不回调（官方 ViewTypeSwitcher 规则）");
+    }
+    LeaveScreen();
+    {
+      // 11b) 全部剧集：读账号 view_type=button 回显；切回卡片写 card。
+      resetPrefFixtures();
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"button\"}";
+      ScreenParams params;
+      params.guid = "test-show";
+      params.title = "测试剧集";
+      EnterScreen("episode-list", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* ep = Probe(host);
+      std::printf("  episodes view echo: %s\n", ep ? ep->DebugState().c_str() : "(null)");
+      Check(ep && hasField(ep->DebugState().c_str(), "view", "button") &&
+                hasField(ep->DebugState().c_str(), "buttons", "5"),
+            "全部剧集：回显 playlist:setting view_type=button（编号模式 5 格）");
+      Check(host.Focus().SetFocusById("eplist-vt-card"), "全部剧集：视图切换器可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  episodes view card: %s writes=%zu\n", ep ? ep->DebugState().c_str() : "(null)",
+                  g_accountSettingWrites.size());
+      Check(ep && hasField(ep->DebugState().c_str(), "view", "card"),
+            "全部剧集：点卡片图标切回卡片模式");
+      Check(g_accountSettings["playlist:setting|"].find("\"view_type\":\"card\"") !=
+                std::string::npos,
+            "全部剧集：写回 view_type=card");
+    }
+    LeaveScreen();
+    {
+      // 11c) 播放页选集抽屉：读账号 view_type 回显并在抽屉内切换。
+      resetPrefFixtures();
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"card\"}";
+      bridge.SetDurationMs(60000);
+      ScreenParams params;
+      params.guid = "test-season-1-ep2";
+      params.title = "测试剧 · 测试剧集 2";
+      params.index = 1;
+      params.extra.push_back({"series", "测试剧"});
+      EnterScreen("player", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      auto* pp = Probe(host);
+      std::printf("  player ep pref: %s\n", pp ? pp->DebugState().c_str() : "(null)");
+      Check(pp && hasField(pp->DebugState().c_str(), "epview", "card") &&
+                hasField(pp->DebugState().c_str(), "siblings", "5"),
+            "播放页选集：读 playlist:setting view_type=card");
+      if (pp && hasField(pp->DebugState().c_str(), "hud", "0"))
+        TapKey(host, input, Key::Menu);
+      host.Focus().SetFocusById("player-seekbar");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+      host.Focus().SetFocusById("player-tab-0");  // 剧集：tab 0 是选集
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      Settle(host, input, drawContext, context.Get(), target);
+      std::printf("  player ep drawer open: %s focus=%s\n",
+                  pp ? pp->DebugState().c_str() : "(null)", host.Focus().FocusedId().c_str());
+      Check(host.Focus().SetFocusById("player-ep-vt-button"),
+            "播放页选集抽屉：切换器可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  player ep drawer switch: %s\n", pp ? pp->DebugState().c_str() : "(null)");
+      Check(pp && hasField(pp->DebugState().c_str(), "epview", "button"),
+            "播放页选集：点编号图标切到编号模式");
+      Check(g_accountSettings["playlist:setting|"].find("\"view_type\":\"button\"") !=
+                std::string::npos,
+            "播放页选集：写回 view_type=button");
+    }
+    TapKey(host, input, Key::B);
+    Step(host, input);
+    if (std::strcmp(host.CurrentScreenName(), "player") == 0)
+    {
+      TapKey(host, input, Key::B);
+      Step(host, input);
+    }
+    LeaveScreen();
+
+    // 12) 本地兜底按账号隔离：账号 A 写下的 LocalSettings 兜底，账号 B 在 getData 失败时也不能读到
+    //     （官方本地 SortEntity 按 guid + userGuid 隔离；实机换账号验收踩过串账号）。
+    {
+      resetPrefFixtures();
+      const std::string hostSaved = host.Context().session.Host();
+      const std::string userSaved = host.Context().session.User();
+      const std::string tokenSaved = host.Context().session.Token();
+      const std::string keyA =
+          screens::accountpref::LocalKey(host.Context(), "mdb:list:setting", "lib-movie");
+      services.Storage().SetString(
+          keyA,
+          "{\"sort_type\":\"ASC\",\"sort_field\":\"release_date\",\"view_type\":\"horizontal_poster\"}");
+      // 切到账号 B 后 getData 失败 → 不应读到 A 的兜底（默认非平铺库 sort_title DESC、竖幅）。
+      host.Context().session.Set(hostSaved, "other-user", tokenSaved);
+      g_failAccountSettingRead = true;
+      {
+        ScreenParams params;
+        params.guid = "lib-movie";
+        params.title = "电影库";
+        params.library = "电影库";
+        params.extra.push_back({"libraryKind", "Movie"});
+        params.extra.push_back({"libraryTiled", "1"});
+        EnterScreen("library", std::move(params));
+        for (int i = 0; i < 3; ++i) Step(host, input);
+        RenderOnly(host, drawContext, context.Get(), target);
+        auto* lp = Probe(host);
+        std::printf("  local fallback other account: %s\n", lp ? lp->DebugState().c_str() : "(null)");
+        Check(lp && hasField(lp->DebugState().c_str(), "sort", "2") &&
+                  hasField(lp->DebugState().c_str(), "asc", "0") &&
+                  hasField(lp->DebugState().c_str(), "view", "0"),
+              "本地兜底按账号隔离：账号 B 读不到账号 A 的 LocalSettings 值（默认 create_time DESC 竖幅）");
+      }
+      LeaveScreen();
+      g_failAccountSettingRead = false;
+      // 卡片样式本地键同样按账号隔离：A 的 watched=0 不影响 B 的默认值。
+      host.Context().session.Set(hostSaved, userSaved, tokenSaved);
+      const std::string cardKeyA =
+          screens::accountpref::ScopedPrefKey(host.Context(), "pref_card_watched");
+      services.Storage().SetString(cardKeyA, "0");
+      Check(screens::accountpref::ReadScopedBoolPref(host.Context(), "pref_card_watched") == false,
+            "卡片样式本地键按账号隔离：账号 A 读到自己的 watched=关");
+      host.Context().session.Set(hostSaved, "other-user", tokenSaved);
+      Check(screens::accountpref::ReadScopedBoolPref(host.Context(), "pref_card_watched") == true,
+            "卡片样式本地键按账号隔离：账号 B 的 watched 默认仍为开");
+      host.Context().session.Set(hostSaved, userSaved, tokenSaved);
+      services.Storage().Remove(keyA);
+      services.Storage().Remove(cardKeyA);
+    }
+    // 13) 季详情：先手动切视图（card → button），随后迟到的 playlist:setting 回显（值仍是 card）
+    //     不能把用户刚点的选择盖回去（code review Minor 8）。
+    {
+      resetPrefFixtures();
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"card\"}";
+      g_deferAccountSettingRead = true;
+      ScreenParams params;
+      params.guid = "test-season-1";
+      params.title = "第 1 季";
+      EnterScreen("detail-season", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      auto* sp = Probe(host);
+      g_deferAccountSettingRead = false;
+      auto pendingReads = std::move(g_deferredAccountSettingReads);
+      g_deferredAccountSettingReads.clear();
+      Check(sp && hasField(sp->DebugState().c_str(), "view", "card") &&
+                pendingReads.size() == 1,
+            "季详情：getData 挂起时默认卡片、有一笔在飞读");
+      host.Focus().SetFocusById("detail-vt-button");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(sp && hasField(sp->DebugState().c_str(), "view", "button"),
+            "季详情：手动切到编号模式");
+      // 现在迟到回包（账号值仍 card）→ 序号已递增，必须丢弃。
+      for (auto& deliver : pendingReads) deliver();
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      Check(sp && hasField(sp->DebugState().c_str(), "view", "button"),
+            "季详情：迟到的 playlist:setting 回显不覆盖手动切换（仍为编号）");
+    }
+    LeaveScreen();
+    resetPrefFixtures();
+    prefsLeft();
+    bridge.SetDurationMs(3600000);
+  }
+
+    resetFixtures();
   }
 
   // 账号：服务器名/IP + 账号卡 + 移除确认（X 键；长按 OK 宿主不转发）。

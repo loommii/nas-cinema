@@ -75,6 +75,11 @@ public:
                             std::vector<std::pair<std::string, std::string>> const& tags,
                             PageCallback cb) override;
   void GetUserInfoAsync(std::function<void(ui::ApiResult, ui::UserInfo info)> cb) override;
+  void UpdateUserLanguageAsync(ui::UserLanguageUpdate const& update, ResultCallback cb) override;
+  void GetServerInfoAsync(ServerInfoCallback cb) override;
+  void GetAccountSettingAsync(std::string const& key, std::string const& mdbGuid,
+                              AccountSettingCallback cb) override;
+  void SetAccountSettingAsync(ui::AccountSetting const& setting, ResultCallback cb) override;
   void GetActorListAsync(std::string const& guid, PersonsCallback cb) override;
   void GetMediaStreamsAsync(std::string const& guid, StreamsCallback cb) override;
   void GetMediaStreamsForMediaAsync(std::string const& guid, std::string const& mediaGuid,

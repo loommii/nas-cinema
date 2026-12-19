@@ -490,6 +490,27 @@ public:
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, UserInfo{});
   }
+  void UpdateUserLanguageAsync(UserLanguageUpdate const&, ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
+  void GetServerInfoAsync(ServerInfoCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, ServerInfo{});
+  }
+  // issue #62：账号偏好 read 没有记录（code=-6）——与真实服务端首次进入一致。
+  void GetAccountSettingAsync(std::string const& key, std::string const& mdbGuid,
+                              AccountSettingCallback cb) override
+  {
+    AccountSetting setting;
+    setting.key = key;
+    setting.mdbGuid = mdbGuid;
+    if (cb) cb(ApiResult{true, -6, {}, false}, std::move(setting));
+  }
+  void SetAccountSettingAsync(AccountSetting const&, ResultCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false});
+  }
   void GetActorListAsync(std::string const&, PersonsCallback cb) override
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, {});

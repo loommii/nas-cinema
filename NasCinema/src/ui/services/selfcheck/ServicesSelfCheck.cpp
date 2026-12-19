@@ -23,6 +23,7 @@
 #include "ui/contracts/IVodApi.h"
 #include "ui/contracts/IUiServices.h"
 #include "ui/services/ApiCore.h"
+#include "ui/services/AccountSettingsModel.h"
 #include "ui/services/AssetLoader.h"
 #include "ui/services/Authx.h"
 #include "ui/services/LruCache.h"
@@ -741,8 +742,14 @@ void TestVodApi()
     {
       if (ExtractHeader(request, "Authorization").find("expired") != std::string::npos)
         return JsonResponse(-2, "null", "Auth Failed");
-      return JsonResponse(0, "{\"username\":\"alice\",\"is_admin\":1}");
+      return JsonResponse(0,
+                          "{\"username\":\"alice\",\"is_admin\":1,"
+                          "\"lan\":\"zh-CN\",\"audio_lan\":\"\"}");
     }
+    if (request.url.find("/v/api/v1/server/info") != std::string::npos)
+      return JsonResponse(0,
+                          "{\"guid\":\"srv-1\",\"name\":\"fnOS\",\"lan\":\"zh-CN\","
+                          "\"supported_languages\":[\"zh-CN\",\"en\"]}");
     if (request.url.find("/v/api/v1/person/list/g1") != std::string::npos)
       return JsonResponse(0,
                           "{\"list\":[{\"person_guid\":\"p1\",\"name\":\"演员\","
@@ -1270,6 +1277,107 @@ void TestVodApi()
       user = value;
     });
     Check(userDone && user.username == "alice" && user.admin, "账号信息");
+    Check(user.lan == "zh-CN" && user.hasAudioLan && user.audioLan.empty(),
+          "账号信息：lan 与 audio_lan（空串非 null）");
+    Check(authFailedCount.load() == 0, "账号信息请求未触发 authFailed");
+
+    // issue #63：POST user/info 两套 body；GET server/info 解析 supported_languages。
+    {
+      const size_t before = services.http.calls.size();
+      bool subDone = false;
+      ui::UserLanguageUpdate sub;
+      sub.audio = false;
+      sub.value = "en";
+      api->UpdateUserLanguageAsync(sub, [&](ui::ApiResult result) {
+        subDone = result.transportOk && result.code == 0;
+      });
+      Check(subDone && services.http.calls.size() == before + 1,
+            "POST user/info 字幕偏好已发出");
+      auto const* subCall = services.http.Find("/v/api/v1/user/info");
+      if (subCall)
+      {
+        Check(subCall->request.method == "POST", "字幕偏好走 POST");
+        Check(subCall->request.body == "{\"lan\":\"en\"}", "字幕 body 只有 lan",
+              subCall->request.body);
+        Check(ExtractHeader(subCall->request, "Content-Type").find("application/json") !=
+                  std::string::npos,
+              "POST 带 Content-Type: application/json");
+        Check(ExtractHeader(subCall->request, "Authorization") == "tok1", "POST 带 token");
+      }
+      bool audioDone = false;
+      ui::UserLanguageUpdate audio;
+      audio.audio = true;
+      audio.value = "ja-JP";
+      audio.cachedLan = "zh-CN";
+      api->UpdateUserLanguageAsync(audio, [&](ui::ApiResult result) {
+        audioDone = result.transportOk && result.code == 0;
+      });
+      Check(audioDone, "POST user/info 音频偏好回调成功");
+      auto const* audioCall = services.http.Find("/v/api/v1/user/info");
+      if (audioCall)
+        Check(audioCall->request.body == "{\"audio_lan\":\"ja-JP\",\"lan\":\"zh-CN\"}",
+              "音频 body 含 audio_lan + 缓存 lan", audioCall->request.body);
+      // 缓存 lan 为空时照样发空串（官方 DS.java 的兜底）。
+      audio.cachedLan.clear();
+      api->UpdateUserLanguageAsync(audio, [&](ui::ApiResult) {});
+      if (auto const* emptyLanCall = services.http.Find("/v/api/v1/user/info"))
+        Check(emptyLanCall->request.body == "{\"audio_lan\":\"ja-JP\",\"lan\":\"\"}",
+              "音频 body：缓存 lan 为空发空串", emptyLanCall->request.body);
+
+      bool serverDone = false;
+      ui::ServerInfo server;
+      api->GetServerInfoAsync([&](ui::ApiResult result, ui::ServerInfo value) {
+        serverDone = result.transportOk && result.code == 0;
+        server = std::move(value);
+      });
+      Check(serverDone && server.name == "fnOS" && server.guid == "srv-1" &&
+                server.hasSupportedLanguages && server.supportedLanguages.size() == 2 &&
+                server.supportedLanguages[0] == "zh-CN" && server.supportedLanguages[1] == "en",
+            "GET server/info 解析 supported_languages");
+
+      // audio_lan 为 null / 缺失 → hasAudioLan=false（隐藏音频组），与空串区分开。
+      const auto savedHandler = services.http.handler;
+      services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+        if (request.url.find("/v/api/v1/user/info") != std::string::npos)
+          return JsonResponse(0, "{\"username\":\"alice\",\"lan\":\"zh-CN\",\"audio_lan\":null}");
+        if (request.url.find("/v/api/v1/server/info") != std::string::npos)
+          return JsonResponse(0, "{\"name\":\"fnOS\"}");
+        return JsonResponse(0, "null");
+      };
+      ui::UserInfo nullAudio;
+      bool nullDone = false;
+      api->GetUserInfoAsync([&](ui::ApiResult result, ui::UserInfo value) {
+        nullDone = result.code == 0;
+        nullAudio = value;
+      });
+      Check(nullDone && nullAudio.lan == "zh-CN" && !nullAudio.hasAudioLan,
+            "GET user/info：audio_lan=null → hasAudioLan=false");
+      ui::ServerInfo noSupported;
+      api->GetServerInfoAsync([&](ui::ApiResult result, ui::ServerInfo value) {
+        noSupported = value;
+      });
+      Check(!noSupported.hasSupportedLanguages && noSupported.supportedLanguages.empty(),
+            "GET server/info：缺 supported_languages → hasSupportedLanguages=false");
+
+      // POST 失败（传输层）与业务错误码：仍回调给调用方决定 toast/回显。
+      services.http.handler = [](ui::HttpRequest const&) -> ui::HttpResponse {
+        ui::HttpResponse response;
+        response.transportOk = false;
+        response.error = "connection refused";
+        return response;
+      };
+      ui::ApiResult failedUpdate;
+      bool updateDone = false;
+      ui::UserLanguageUpdate failUpdate;
+      api->UpdateUserLanguageAsync(failUpdate, [&](ui::ApiResult result) {
+        updateDone = true;
+        failedUpdate = result;
+      });
+      Check(updateDone && !failedUpdate.transportOk && failedUpdate.code != 0,
+            "POST user/info 传输失败仍回调且非成功");
+      services.http.handler = savedHandler;
+      session->Set("192.168.1.10:45346", "alice", "tok1");
+    }
     bool actorDone = false;
     std::vector<ui::PersonInfo> persons;
     api->GetActorListAsync("g1", [&](ui::ApiResult result, std::vector<ui::PersonInfo> value) {
@@ -1279,6 +1387,120 @@ void TestVodApi()
     Check(actorDone && persons.size() == 1 && persons[0].name == "演员" &&
               persons[0].avatarUrl.find("/sys/img/a.webp?w=400") != std::string::npos,
           "演职员列表");
+  }
+
+  // issue #62：user/getData 与 user/setData（账号级列表偏好）。
+  {
+    auto const savedHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/user/getData") != std::string::npos)
+        return JsonResponse(0,
+                            "{\"key\":\"mdb:list:setting\",\"mdb_guid\":\"lib1\","
+                            "\"value\":\"{\\\"sort_type\\\":\\\"ASC\\\",\\\"sort_field\\\":\\\"sort_title\\\",\\\"view_type\\\":\\\"list\\\"}\"}");
+      if (request.url.find("/v/api/v1/user/setData") != std::string::npos)
+        return JsonResponse(0, "{\"key\":\"x\",\"mdb_guid\":\"\",\"value\":\"{}\"}");
+      return JsonResponse(0, "null");
+    };
+    bool getDone = false;
+    ui::AccountSetting got;
+    api->GetAccountSettingAsync("mdb:list:setting", "lib1",
+                                [&](ui::ApiResult result, ui::AccountSetting value) {
+                                  getDone = result.transportOk && result.code == 0;
+                                  got = std::move(value);
+                                });
+    Check(getDone && got.hasValue && got.key == "mdb:list:setting" && got.mdbGuid == "lib1",
+          "getData：回包解析 key/mdb_guid/hasValue");
+    auto const* getCall = services.http.Find("/v/api/v1/user/getData");
+    if (getCall)
+    {
+      Check(getCall->request.method == "POST", "getData 走 POST");
+      Check(getCall->request.body.find("\"key\":\"mdb:list:setting\"") != std::string::npos &&
+                getCall->request.body.find("\"mdb_guid\":\"lib1\"") != std::string::npos &&
+                getCall->request.body.find("\"value\":null") != std::string::npos,
+            "getData body：key/mdb_guid/value=null", getCall->request.body);
+    }
+    using namespace ui::services::accountsettings;
+    const auto decoded = ParseListPreference(got.value);
+    Check(decoded.hasValue && decoded.sortType == "ASC" && decoded.sortField == "sort_title" &&
+              decoded.viewType == "list",
+          "getData：value 的 JSON-in-string 解出排序/版式");
+
+    // code=-6 Not Found → hasValue=false、code=-6 交回调用方。
+    services.http.handler = [](ui::HttpRequest const&) -> ui::HttpResponse {
+      return JsonResponse(-6, "null", "Not Found");
+    };
+    bool notFoundDone = false;
+    ui::AccountSetting missing;
+    api->GetAccountSettingAsync("list:card:setting", "",
+                                [&](ui::ApiResult result, ui::AccountSetting value) {
+                                  notFoundDone = result.code == -6;
+                                  missing = std::move(value);
+                                });
+    Check(notFoundDone && !missing.hasValue, "getData：code=-6 Not Found → hasValue=false");
+
+    // setData body：key/mdb_guid/value（value 是整条 JSON 字符串，必须转义进 JSON 串）。
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      return JsonResponse(0, "{\"key\":\"x\",\"mdb_guid\":\"\",\"value\":\"{}\"}");
+    };
+    bool setDone = false;
+    ui::AccountSetting setting;
+    setting.key = "mdb:list:setting";
+    setting.mdbGuid = "lib1";
+    ListPreference pref;
+    pref.sortType = "DESC";
+    pref.sortField = "vote_average";
+    pref.viewType = "horizontal_poster";
+    pref.hasValue = true;
+    setting.value = SerializeListPreference(pref);
+    api->SetAccountSettingAsync(setting, [&](ui::ApiResult result) {
+      setDone = result.transportOk && result.code == 0;
+    });
+    Check(setDone, "setData：code=0 回调成功");
+    auto const* setCall = services.http.Find("/v/api/v1/user/setData");
+    if (setCall)
+    {
+      Check(setCall->request.method == "POST", "setData 走 POST");
+      Check(setCall->request.body.find("\"key\":\"mdb:list:setting\"") != std::string::npos &&
+                setCall->request.body.find("\"mdb_guid\":\"lib1\"") != std::string::npos,
+            "setData body：key/mdb_guid", setCall->request.body);
+      // value 是字符串字段，内部的引号必须是转义的（不能是裸的 "sort_type":"DESC"）。
+      Check(setCall->request.body.find("\\\"sort_type\\\"") != std::string::npos,
+            "setData body：value 为 JSON 字符串（内部引号已转义）", setCall->request.body);
+    }
+
+    // 合并写：按旧串只改一个字段，其余保留。
+    {
+      std::string oldValue =
+          "{\"sort_type\":\"DESC\",\"sort_field\":\"vote_average\",\"view_type\":\"list\"}";
+      auto merged = MergeListField(oldValue, "sort_type", "ASC");
+      Check(merged.sortType == "ASC" && merged.sortField == "vote_average" &&
+                merged.viewType == "list",
+            "合并写：只改 sort_type，sort_field/view_type 保留");
+      auto formatted = ParseListPreference(SerializeListPreference(merged));
+      Check(formatted.sortType == "ASC" && formatted.sortField == "vote_average" &&
+                formatted.viewType == "list",
+            "合并写：序列化后回读一致");
+      auto card = MergeCardField("{\"score\":false,\"watched\":true,\"resolution\":true}",
+                                 "resolution", false);
+      Check(!card.score && card.watched && !card.resolution, "卡片样式合并写：只改 resolution");
+      auto cardDefault = ParseCardStyle("");
+      Check(cardDefault.score && cardDefault.watched && cardDefault.resolution &&
+                !cardDefault.hasValue,
+            "卡片样式：空串非法 JSON → 默认全开（hasValue=false）");
+      Check(ParseListPreference("{\"sort_type\":\"asc\"}").sortType == "ASC",
+            "sort_type 归一化：小写 asc 也认");
+      Check(ParseListPreference("{}", true).sortType == "ASC" &&
+                ParseListPreference("{}", true).sortField == "sort_title",
+            "目录默认：ASC / sort_title");
+      Check(ParseListPreference("{}").sortType == "DESC" &&
+                ParseListPreference("{}").sortField == "create_time",
+            "库根默认：DESC / create_time");
+      Check(FavoriteKey("") == "favorite:list:setting:all" &&
+                FavoriteKey("Movie") == "favorite:list:setting:movie" &&
+                FavoriteKey("LiveChannel") == "favorite:list:setting:livechannel",
+            "收藏 key：favorite:list:setting:<小写 type / all>");
+    }
+    services.http.handler = savedHandler;
   }
 
   // token 失效：每个登录周期只处理一次；token 变化后复位。
