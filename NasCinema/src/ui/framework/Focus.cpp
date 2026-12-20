@@ -244,13 +244,6 @@ void FocusManager::PopModal()
             static_cast<int>(m_modalScopes.size()));
 }
 
-void FocusManager::AddChild(std::string id, Rect rect, std::string parentId,
-                            std::function<void()> activate, float ringRadius, float zoom)
-{
-  Add(std::move(id), rect, true, std::move(activate), {}, ringRadius, {}, false, zoom);
-  if (!m_frame.empty()) m_frame.back().parent = std::move(parentId);
-}
-
 void FocusManager::AddControl(Control& control)
 {
   FocusEntry entry;
@@ -326,14 +319,8 @@ void FocusManager::Apply(std::vector<FocusEntry>& list, FocusEntry* entry, bool 
     SetFocusedControl(old->control, false);
   }
   // 官方在同一处回调里起动画：旧项缩回 1.0，新项放大到自己的档位（150 ms）。
-  // 卡片 ↔ 卡片内按钮之间移动时父项不算「失焦」（Android 里子项拿到焦点，父项仍是 focused），
-  // 所以不缩回父项；回父项时 StartZoom 的目标没变，会自己跳过。
   const std::string oldId = m_focusId;
-  if (!oldId.empty() && oldId != entry->id)
-  {
-    const bool enteringChild = !entry->parent.empty() && entry->parent == oldId;
-    if (!enteringChild) StartZoom(oldId, 1.0f);
-  }
+  if (!oldId.empty() && oldId != entry->id) StartZoom(oldId, 1.0f);
   m_focusId = entry->id;
   StartZoom(m_focusId, entry->zoom);
   // 行记忆（Leanback 行为）：记住这一行最后一次的焦点，从别的行回来时优先回到它。
@@ -445,9 +432,7 @@ bool FocusManager::IsFocused(std::string_view id) const
   FocusEntry const* focused = Find(m_active, m_focusId);
   // 焦点在模态层时，页面条目一律不算 focused（模态层尚未解析的那一帧也一样）。
   if (!focused || !InActiveLayer(*focused)) return false;
-  if (std::string_view(m_focusId) == id) return true;
-  // Android 语义：子项拿到焦点时父项仍是 focused（这样卡片的边框/缩放不会掉）。
-  return !focused->parent.empty() && focused->parent == id;
+  return std::string_view(m_focusId) == id;
 }
 
 Rect FocusManager::FocusedRect() const
@@ -501,8 +486,6 @@ void FocusManager::BuildRows()
     FocusEntry const& entry = m_active[i];
     if (!InActiveLayer(entry)) continue;
     if (!entry.enabled || entry.rect.IsEmpty()) continue;
-    // 子项不进行：它只是父项内部的一层，不该参与行间/行内的几何竞争。
-    if (!entry.parent.empty()) continue;
     const std::string key = entry.row.empty() ? ("@" + entry.id) : entry.row;
     RowInfo* row = nullptr;
     for (auto& candidate : m_rows)
@@ -655,35 +638,6 @@ bool FocusManager::Move(Key key)
                   : (dy < 0.0f) ? Dir::Up
                                 : Dir::Down;
 
-  // 子项（卡片内动作按钮）：只在父项聚焦时存在。
-  //  - 其它方向：先回父项（不回父项就只能困在按钮上）；
-  //  - DOWN：交给下面的正常搜索（离开子项，去下一行）。
-  if (!current->parent.empty())
-  {
-    if (dir != Dir::Down)
-    {
-      if (FocusEntry* parent = FindInActiveLayer(m_active, current->parent))
-      {
-        Apply(m_active, parent, true);
-        return true;
-      }
-    }
-  }
-  else if (dir == Dir::Down)
-  {
-    // 父项有自己的子项（卡片内按钮）时，DOWN 先进子项 —— 子项在父矩形内部，
-    // 几何搜索找不到（它不在父项「下面」），必须显式进。
-    for (auto& entry : m_active)
-    {
-      if (InActiveLayer(entry) && entry.enabled && !entry.rect.IsEmpty() &&
-          entry.parent == current->id)
-      {
-        Apply(m_active, &entry, true);
-        return true;
-      }
-    }
-  }
-
   const int dirIndex = static_cast<int>(dir);
   RowInfo* currentRow = RowOf(*current);
 
@@ -699,7 +653,6 @@ bool FocusManager::Move(Key key)
       {
         if (&entry == current || !InActiveLayer(entry) || !entry.enabled || entry.rect.IsEmpty())
           continue;
-        if (!entry.parent.empty()) continue; // 子项只在父项内部可达，不参与同级竞争
         if (!IsBetterCandidate(dir, current->rect, entry.rect, bestRect)) continue;
         bestRect = entry.rect;
         best = &entry;

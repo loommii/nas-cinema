@@ -7,9 +7,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ui
@@ -17,6 +19,22 @@ namespace ui
 
 inline constexpr float kDesignWidth = 1920.0f;
 inline constexpr float kDesignHeight = 1080.0f;
+
+// 账号名比较：与持久层 AccountStore（EqualsIgnoreCase）同一口径——ASCII 忽略大小写。
+// 官方侧比的是 user guid；本应用以 username 为键，当前数据流里会话/簿记/服务端回写的
+// 名字同源，但历史脏数据或手工改 LocalState 可能出现仅大小写不同的条目（issue #68）。
+// 屏层、会话门面与存储层都用这一个函数，避免「屏判为非当前、簿记却按同一账号处理」。
+inline bool SameUser(std::string_view a, std::string_view b)
+{
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+  {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i])))
+      return false;
+  }
+  return true;
+}
 
 struct Point
 {

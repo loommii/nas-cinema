@@ -144,9 +144,11 @@ public:
     m_error.clear();
     m_toast.clear();
     m_vscroll = ScrollAnim{};
-    // 官方进首页没有焦点（`temp_focus_view` 那个 1×1 占位拿着焦点），首屏停在滚动 0。
-    // 自动聚焦第一张卡不行：数据还没回来时会落到「收藏」卡上，把整页滚 264px。
-    Host().Focus().SetFocusById("home-surface");
+    // issue #70：进入首页直接聚焦顶栏「搜索」按钮，让用户一眼看到当前选中项
+    // （官方是 1×1 的不可见 `temp_focus_view` 占位，用户要按方向键才知道焦点在哪）。
+    // 顶栏在 Layout 里注册，SetFocusById 记为 pending 等下一帧解析；不自动聚焦首张卡，
+    // 否则数据回来时会落到「收藏」卡上把整页滚 264px。
+    Host().Focus().SetFocusById("home-search");
     m_lastFocus.clear();
     Load(ctx);
   }
@@ -325,10 +327,8 @@ public:
 
     // 顶栏四项：几何在 LayoutTopBar 里算一次（右锚 → 从右往左串），这里不再存第二份坐标。
     LayoutTopBar(tm);
-    // 官方 `temp_focus_view`：1×1 可聚焦占位，进页面拿着焦点、什么都不画（在左侧，不在中间）。
-    // 首按 DOWN 会按几何落到第一行的第一张卡（占位 x≈0，离第一张最近），与官方一致。
-    Host().Focus().Add("home-surface", Rect{0.0f, 0.0f, 1.0f, 1.0f}, true, []() {}, {}, -1.0f,
-                       "home-top");
+    // issue #70：不再注册不可见的 1×1 `home-surface` 占位；焦点直接落顶栏「搜索」。
+    // 顶栏按钮在 `home-topbar` 一行，UP 从卡片行进顶栏、DOWN 进第一行卡片，几何都可达。
     if (!m_error.empty())
     {
       Host().Focus().Add("home-retry", m_retryRect, true, [this]() { Reload(); }, {}, -1.0f);
@@ -569,8 +569,7 @@ private:
       button.rect = Rect{right - button.w, kTopY, button.w, kTopButton};
       right = button.rect.x - kTopGap;
       // ringRadius < 0 = 自绘焦点态（白胶囊），FocusManager 不再叠外框。
-      // 行 id 必须与占位 `home-surface` 不同：同属一行时 UP 会按「行记忆」回到占位
-      // （1×1、什么都不画），顶栏永远进不去；分两行后 UP 按几何落在最近的顶栏按钮上。
+      // 顶栏是一行（UP/DOWN 按行几何落到卡片行；左右在本行内走）。
       Host().Focus().Add(button.id, button.rect, true, [this, i]() { ActivateTopBar(i); }, {},
                          -1.0f, "home-topbar");
     }
@@ -834,7 +833,8 @@ private:
     m_posterFailed.clear();
     m_vscroll = ScrollAnim{};
     ++m_epoch;
-    Host().Focus().SetFocusById("home-surface");
+    // 刷新后焦点回到顶栏「搜索」（不再落到不可见的占位项）。
+    Host().Focus().SetFocusById("home-search");
     Load(Host().Context());
   }
 

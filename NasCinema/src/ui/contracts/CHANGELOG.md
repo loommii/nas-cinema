@@ -3,6 +3,22 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-20（输入框架债，issue #68）`InputEvent` 补 `synthetic`；`UiTypes.h` 补 `SameUser`；新增 `framework/LongPressGesture.h`**
+  - `IInputSource.h`：`InputEvent` 追加 `bool synthetic = false`。非重复键的 KeyUp 丢失时，
+    `InputSource` 在按住过期（1500 ms，可配置）后向队列补发一条该键的 `KeyUp` 并置 `synthetic=true`。
+    消费者按普通 KeyUp 同等复位按下状态机；`LongPressGesture` 对合成 KeyUp 只复位、不产生短按（fail-closed）。
+    实现方影响：`InputSource.cpp` 补发；现有构造 `InputEvent{}` 的代码不受影响（默认值聚合初始化仍成立）。
+  - `UiTypes.h`：新增 `ui::SameUser(a,b)`（ASCII 忽略大小写）。统一账号名比较口径：
+    `AccountScreen` 的当前账号判定/提示条/焦点恢复、`IAccountBook::TokenFor`/`Add(host,user)`、
+    `UiHostImpl::TryRestorePendingPlay` 的 pending_play 账号校验、`AccountStore` 的 `EqualsIgnoreCase`。
+    官方比的是 user guid，本项目以 username 为键；生产数据同源，仅防脏数据/手工改 LocalState 的大小写漂移。
+  - 新增 `ui/framework/LongPressGesture.h`（header-only，无契约变化）：A/Enter 短按/长按互斥状态机——
+    KeyDown 锁定目标并消费、帧 dt 累计 800 ms 到点立即触发长按、长按后抬手不短按、按住期重复 DOWN 吞掉、
+    合成 KeyUp 只复位不短按、`Reset()` 清空。`AccountScreen`（账号卡/动作按钮）与 `PlayerScreen`
+    （外挂字幕行删除）改用它；`UiHostImpl::Dispatch` 的 A/Enter 注释随之更新（行为不变：屏先拿、未消费才 ActivateFocus）。
+  - `PlayerScreen` 字幕删除从「墙钟计时 + KeyUp 时比较 + KeyDown 放行给焦点激活」改为统一组件：
+    长按到点立即弹删除框（不等抬手），短按在 KeyUp 时补发 `Focus().Activate()`；自检不再真 sleep。
+
 - **2026-12-19（账号级列表偏好，补丁）本地兜底键按账号隔离（无接口变化）**
   - 实机换账号验收发现：列表偏好/卡片样式的本机 LocalSettings 兜底键没有账号维度
     （`pref_list_<key>|<guid>`、`pref_card_*`），换账号后在服务端无记录（code=-6）时会读到上一个账号留下的值。

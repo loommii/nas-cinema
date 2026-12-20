@@ -60,6 +60,10 @@ struct InputEvent
   float dx = 0.0f;
   float dy = 0.0f;
   uint32_t codepoint = 0;  // InputKind::Char 时有效（UTF-32）
+  // 非重复键的 KeyUp 丢失兜底（issue #68）：InputSource 在按住过期（1500ms）时会补发一条
+  // 该键的 KeyUp 并置此标记。消费者按普通 KeyUp 同等对待（让按下状态机确定性复位）；
+  // 区分它只为日志/自测断言。
+  bool synthetic = false;
 };
 
 // 文本输入的两条来源（都在 UI 线程送达，不需要额外同步）：

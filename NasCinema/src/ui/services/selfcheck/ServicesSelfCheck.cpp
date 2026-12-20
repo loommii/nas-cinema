@@ -2567,6 +2567,20 @@ void TestTokenCheck()
     // 全部无 token 时返回空凭据（调用方回落登录页）。
     accounts->ClearToken(host, "bob");
     Check(accounts->FirstCredential(host).token.empty(), "无带 token 账号 → 空凭据");
+
+    // 账号身份口径统一（issue #68）：簿记去重与门面查询都忽略大小写（SameUser），
+    // 避免「屏判为非当前、簿记却按同一账号处理」。
+    accounts->Add(host, "Dave", "tok-dave");
+    const size_t beforeCase = accounts->List(host).size();
+    Check(accounts->TokenFor(host, "dave") == "tok-dave",
+          "TokenFor 忽略大小写命中簿记条目（Dave/dave）");
+    accounts->Add(host, "dave", "tok-dave2");
+    Check(accounts->List(host).size() == beforeCase && accounts->TokenFor(host, "DAVE") == "tok-dave2",
+          "Add 忽略大小写去重（dave 覆盖 Dave，不新增条目）");
+    session->Set(host, "DAVE", "tok-dave2");
+    accounts->Add(host, "dave");  // 旧重载：当前会话与账号仅大小写不同也应写入
+    Check(accounts->TokenFor(host, "dave") == "tok-dave2",
+          "旧 Add(host,user) 忽略大小写匹配当前会话并写入");
   }
 }
 

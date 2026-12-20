@@ -1,0 +1,28 @@
+Fluent UI System Icons — https://github.com/microsoft/fluentui-system-icons
+Copyright (c) Microsoft Corporation.
+
+The following icons are used in this directory (recolored and rasterized to PNG):
+  gamepad_a.png       <- assets/Game Controller Button A/SVG/ic_fluent_game_controller_button_a_20_filled.svg
+  gamepad_b.png       <- assets/Game Controller Button B/SVG/ic_fluent_game_controller_button_b_20_filled.svg
+  gamepad_x.png       <- assets/Game Controller Button X/SVG/ic_fluent_game_controller_button_x_20_filled.svg
+  gamepad_arrows.png  <- assets/Arrow Bidirectional Left Right/SVG/ic_fluent_arrow_bidirectional_left_right_20_filled.svg
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

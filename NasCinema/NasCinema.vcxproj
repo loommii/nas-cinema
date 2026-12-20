@@ -315,6 +315,22 @@
     <AppxPackagePayload Include="Assets\fn\player_icon_selected.png" Condition="Exists('Assets\fn\player_icon_selected.png')">
       <TargetPath>Assets\fn\player_icon_selected.png</TargetPath>
     </AppxPackagePayload>
+    <!-- 账号管理页手柄提示徽标（Fluent UI System Icons，MIT；许可证随资产放 Assets\fn） -->
+    <AppxPackagePayload Include="Assets\fn\gamepad_a.png" Condition="Exists('Assets\fn\gamepad_a.png')">
+      <TargetPath>Assets\fn\gamepad_a.png</TargetPath>
+    </AppxPackagePayload>
+    <AppxPackagePayload Include="Assets\fn\gamepad_b.png" Condition="Exists('Assets\fn\gamepad_b.png')">
+      <TargetPath>Assets\fn\gamepad_b.png</TargetPath>
+    </AppxPackagePayload>
+    <AppxPackagePayload Include="Assets\fn\gamepad_x.png" Condition="Exists('Assets\fn\gamepad_x.png')">
+      <TargetPath>Assets\fn\gamepad_x.png</TargetPath>
+    </AppxPackagePayload>
+    <AppxPackagePayload Include="Assets\fn\gamepad_arrows.png" Condition="Exists('Assets\fn\gamepad_arrows.png')">
+      <TargetPath>Assets\fn\gamepad_arrows.png</TargetPath>
+    </AppxPackagePayload>
+    <AppxPackagePayload Include="Assets\fn\FluentUI-Icons-LICENSE.txt" Condition="Exists('Assets\fn\FluentUI-Icons-LICENSE.txt')">
+      <TargetPath>Assets\fn\FluentUI-Icons-LICENSE.txt</TargetPath>
+    </AppxPackagePayload>
   </ItemGroup>
 
   <!--

@@ -3,6 +3,7 @@
 // 视频画面由 App/播放桥在 UI 之前渲染，本屏只画 HUD（背景透明）。
 #include "ui/framework/Focus.h"
 #include "ui/framework/Animator.h"
+#include "ui/framework/LongPressGesture.h"
 #include "ui/framework/ScrollModel.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/Navigation.h"
@@ -24,7 +25,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -282,6 +282,7 @@ public:
     m_record.itemGuid = m_guid;
     m_reporter.Begin(m_guid);
     // 抽屉与倍速：都随进页重置。倍速每次进来都是 1.0（重开 = 新会话，见文件头说明）。
+    m_subPress.Reset();
     m_drawerOpen = false;
     m_drawerH = 0.0f;
     m_drawerRemain = 0.0;
@@ -1641,6 +1642,7 @@ public:
     if (m_token) m_token->alive = false;
     ++m_epoch;
     ++m_epPrefSeq;
+    m_subPress.Reset();
     m_subtitle.EndPlayback();
     m_subtitleResetInFlight = 0;
     m_subtitleResetOp = 0;
@@ -1723,6 +1725,7 @@ public:
   {
     // 单调时钟：退出确认的 2 秒窗口与提示倒计时都用它，不依赖系统时间（可离线自测）。
     m_nowSeconds += dtSeconds;
+    UpdateSubPress(dtSeconds);
     // 所有字幕推进都从 Coordinator 快照派生；帧内兜底重试（如等待媒体就续后发起）。
     PumpSubtitleActions();
     // 抽屉高度动画（官方 `C1511jT.a()`：ValueAnimator 300ms DecelerateInterpolator，
@@ -3518,6 +3521,29 @@ public:
   }
 
   // ---- 长按删除外挂字幕（官方 `SubtitleDeleteDialog`，仅 `isExternal && !isPgs` 可删）----
+  // 长按计时由帧 dt 推进（LongPressGesture）：到点立即打开删除框。目标在按下时已锁定
+  // （`player-subrow-N`），按住期间只剩该行仍可删时才动作。
+  void UpdateSubPress(double dtSeconds)
+  {
+    if (m_subDeleteOpen) return;
+    if (!m_subPress.Frame(dtSeconds)) return;
+    const int index = DeletableSubtitleRow(m_subPress.Target());
+    if (index < 0) return;
+    FnTv::Log("UI 播放：长按外挂字幕行 %s", m_subPress.Target().c_str());
+    OpenSubDeleteDialog(index);
+  }
+
+  // 外挂字幕行（`player-subrow-N`，isExternal && !isPgs）在 `m_subtitleTracks` 里的下标；
+  // 其它焦点（关闭行/内置轨/添加字幕等）返回 -1。
+  int DeletableSubtitleRow(std::string const& focusedId) const
+  {
+    if (focusedId.rfind("player-subrow-", 0) != 0) return -1;
+    const int index = std::atoi(focusedId.c_str() + 14);
+    if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return -1;
+    const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(index)];
+    return (track.isExternal && !track.isPgs) ? index : -1;
+  }
+
   void OpenSubDeleteDialog(int index)
   {
     if (index < 0 || index >= static_cast<int>(m_subtitleTracks.size())) return;
@@ -3553,6 +3579,7 @@ public:
 
   void ConfirmSubDelete()
   {
+    m_subPress.Reset();
     if (m_subDeleteIndex < 0 || m_subDeleteIndex >= static_cast<int>(m_subtitleTracks.size()))
     {
       CloseSubDeleteDialog();
@@ -5540,39 +5567,30 @@ public:
   {
     (void)ctx;
     // 播完页 / 错误页是整页覆盖：方向键归焦点系统（三个按钮间的几何导航）。
-    if (m_endPanel || !m_error.empty()) return false;
+    if (m_endPanel || !m_error.empty())
+    {
+      m_subPress.Reset();  // 按住期间弹出了结束页/错误页：丢弃手势，恢复后不残留按下态
+      return false;
+    }
     // ---- 长按列表行删除外挂字幕（官方 `AS.java` 的长按 → `SubtitleDeleteDialog`）----
-    // 焦点在 `player-subrow-N` 且该轨可删（isExternal && !isPgs）时，A/Enter 按住 ≥800ms
-    // 当长按；短按照常放行给焦点系统的激活。计时模式同账号页（AccountScreen::OnInput）。
-    if (!m_subDeleteOpen && (ev.key == Key::A || ev.key == Key::Enter))
+    // 外挂字幕行（`player-subrow-N`，isExternal && !isPgs）上的 A/Enter 走框架统一长按组件
+    // （issue #68，与账号页同一套）：KeyDown 先消费并锁定行，帧 dt 推进到 800ms 立即弹删除框，
+    // 抬手不补选中；未到阈值抬手时在这里补发焦点激活（短按照常选中该轨）。
+    if (ev.key == Key::A || ev.key == Key::Enter)
     {
       const std::string& focused = Host().Focus().FocusedId();
-      if (focused.rfind("player-subrow-", 0) == 0)
+      const bool canStart = !m_subDeleteOpen && DeletableSubtitleRow(focused) >= 0;
+      const LongPressGesture::Action action = m_subPress.OnInput(ev, canStart, focused);
+      switch (action)
       {
-        const int index = std::atoi(focused.c_str() + 14);
-        if (index >= 0 && index < static_cast<int>(m_subtitleTracks.size()))
-        {
-          const SubtitleTrack& track = m_subtitleTracks[static_cast<size_t>(index)];
-          if (track.isExternal && !track.isPgs)
-          {
-            if (ev.kind == InputKind::KeyDown)
-            {
-              m_subPressStart = std::chrono::steady_clock::now();
-              m_subPressing = true;
-              return false;
-            }
-            if (ev.kind == InputKind::KeyUp && m_subPressing)
-            {
-              m_subPressing = false;
-              const auto held = std::chrono::steady_clock::now() - m_subPressStart;
-              if (std::chrono::duration_cast<std::chrono::milliseconds>(held).count() >= 800)
-              {
-                OpenSubDeleteDialog(index);
-                return true;
-              }
-            }
-          }
-        }
+      case LongPressGesture::Action::None:
+        break;
+      case LongPressGesture::Action::Swallowed:
+        return true;
+      case LongPressGesture::Action::Tap:
+        // 按下时锁定的行仍是当前焦点才激活；按住期间焦点变了不误触发别的控件。
+        if (Host().Focus().FocusedId() == m_subPress.Target()) Host().Focus().Activate();
+        return true;
       }
     }
     // ---- 快进/快退（官方 `TrimPlayerView.dispatchKeyEvent` + `x(keyCode, up)`）----
@@ -6063,6 +6081,7 @@ private:
     m_drawerOpen = false;
     m_drawerRemain = kDrawerSeconds;
     m_drawerFocusPending = false;
+    m_subPress.Reset();  // 抽屉收起后字幕行不可见：丢弃按住中的手势，避免残余状态
     FnTv::Log("UI 播放：抽屉收起");
   }
 
@@ -6556,8 +6575,8 @@ private:
   Rect m_subDeletePanel{};
   Rect m_subDeleteConfirmRect{};
   Rect m_subDeleteCancelRect{};
-  std::chrono::steady_clock::time_point m_subPressStart{};
-  bool m_subPressing = false;
+  // 外挂字幕行上的 A/Enter 短按/长按互斥（框架统一组件，见 OnInput/UpdateSubPress）。
+  LongPressGesture m_subPress;
   // 「添加字幕」管理员分支（官方 `AddSubtitleActionDialog`）：非管理员直接进搜索，
   // 管理员先弹三按钮（搜索 / 添加 NAS 文件 / 取消）。
   bool m_subAddActionOpen = false;

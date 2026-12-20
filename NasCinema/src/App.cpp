@@ -726,6 +726,14 @@ namespace FnTv
     void App::OnCharacterReceived(CoreWindow const&, CharacterReceivedEventArgs const& args)
     {
         if (!m_uiInput) return;
+        // 非编辑态的空格 = 确认（host 当 A 激活焦点）。CoreWindow 会把按住空格的 typematic
+        // 重复逐条送成 Char：若不拦截，按住约 500ms 后会重复激活，把刚弹出的确认框主按钮
+        // 再次按下（issue #68）。编辑态的空格是文本，照常放行。
+        if (args.KeyCode() == 0x20 && m_uiTextInput && !m_uiTextInput->Editing())
+        {
+            const auto status = args.KeyStatus();
+            if (status.RepeatCount > 1 || status.WasKeyDown) return;
+        }
         ui::InputEvent event;
         event.kind = ui::InputKind::Char;
         event.codepoint = args.KeyCode();
