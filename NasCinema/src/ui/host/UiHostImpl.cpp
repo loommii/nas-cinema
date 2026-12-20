@@ -585,8 +585,8 @@ void UiHostImpl::Dispatch(InputEvent const& ev)
 
   if (ev.key == Key::A || ev.key == Key::Enter)
   {
-    // 屏先有机会：账号页要靠「按住的时长」区分短按(激活) 与长按(官方 long_press_ok_exit
-    // 退出登录)。屏只在长按的 KeyUp 上返回 true，短按一律放行到 ActivateFocus。
+    // 屏先有机会：需要区分短按/长按的屏（如账号页）在 KeyDown 就消费事件并自行在 KeyUp
+    // 补发短按，避免这里在 KeyDown 当帧 ActivateFocus 把长按吞掉；不消费则走默认焦点激活。
     if (top->OnInput(*m_context, ev)) return;
     if (firstPress) ActivateFocus();
     return;

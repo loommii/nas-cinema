@@ -82,6 +82,8 @@ struct CheckTokenCall
   std::string token;
 };
 std::vector<CheckTokenCall> g_checkTokenCalls;
+// issue #66：账号页「当前账号短按 → 退出确认 → 确认」应触发一次 logout（区别于非当前账号的本地移除）。
+int g_logoutCalls = 0;
 // 第二个 UiHostImpl 启动前种入 FakeSession 的初始会话（模拟冷启动已存 token）。
 std::string g_seedSessionHost;
 std::string g_seedSessionUser;
@@ -1271,6 +1273,7 @@ public:
   }
   void LogoutAsync(ResultCallback cb) override
   {
+    ++g_logoutCalls;
     if (cb) cb(ApiResult{true, 0, {}, false});
   }
   void CheckTokenAsync(std::string const& host, std::string const& token,
@@ -8041,7 +8044,7 @@ int main()
     resetFixtures();
   }
 
-  // 账号：服务器名/IP + 账号卡 + 移除确认（X 键；长按 OK 宿主不转发）。
+  // 账号：服务器名/IP + 账号卡 + 非当前账号的移除确认（X 快捷入口；A 长按见 G 组）。
   {
     EnterScreen("account", ScreenParams{});
     for (int i = 0; i < 3; ++i) Step(host, input);  // GetUserInfo/GetServerConfig 回投
@@ -8064,13 +8067,30 @@ int main()
           "按钮聚焦时父卡片仍算 focused（边框与 1.10 缩放不掉）");
     TapKey(host, input, Key::DPadUp);
     Check(host.Focus().FocusedId() == "account-card-guest", "UP 从动作按钮回卡片");
-    TapKey(host, input, Key::DPadDown);
-    TapKey(host, input, Key::Enter);
-    // 对话框的焦点条目在 Layout 里注册，必须先渲染一帧再断言焦点。
+
+    // 顶部操作提示条只在「非当前账号」聚焦时出现（官方 tv_other_account_hint）。
+    Check(probe && probe->DebugState().find("hint=guest") != std::string::npos,
+          "非当前账号聚焦：显示「长按移除账号」提示");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"24b-account-hint.png");
+    host.Focus().SetFocusById("account-card-tester");
     Settle(host, input, drawContext, context.Get(), target);
+    Check(probe && probe->DebugState().find("hint=guest") == std::string::npos &&
+                      probe->DebugState().find("hint= armed=") != std::string::npos,
+          "当前账号聚焦：不显示长按移除提示");
+    host.Focus().SetFocusById("account-card-guest");
+    Settle(host, input, drawContext, context.Get(), target);
+
+    // 非当前账号的移除确认框：X 快捷入口（A 长按路径在 G 组用独立 host 覆盖）。
+    PushKey(input, Key::X);
+    Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
     Check(probe && probe->DebugState().find("dialog=1") != std::string::npos,
-          "动作按钮 A → 打开确认框");
-    Check(host.Focus().FocusedId() == "account-dialog-primary", "确认框默认焦点在「确定」");
+          "X 打开移除账号确认框");
+    Check(probe && probe->DebugState().find("kind=remove") != std::string::npos &&
+                      probe->DebugState().find("dlguser=guest") != std::string::npos,
+          "移除框标记为 remove 且目标是 guest（不是当前账号）");
+    Check(host.Focus().FocusedId() == "account-dialog-primary", "确认框默认焦点在「移除」");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"25-account-remove.png");
     TapKey(host, input, Key::DPadLeft);
     TapKey(host, input, Key::DPadUp);
     Check(host.Focus().FocusedId().rfind("account-dialog-", 0) == 0,
@@ -8078,17 +8098,6 @@ int main()
     TapKey(host, input, Key::B);
     Settle(host, input, drawContext, context.Get(), target);
     Check(host.Focus().FocusedId() == "account-card-guest", "账号确认框 B 关闭：焦点回账号卡");
-
-    host.Focus().SetFocusById("account-card-guest");
-    Settle(host, input, drawContext, context.Get(), target);
-    PushKey(input, Key::X);
-    Step(host, input);
-    RenderOnly(host, drawContext, context.Get(), target);
-    Check(probe && probe->DebugState().find("dialog=1") != std::string::npos,
-          "X 打开移除账号确认框");
-    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"25-account-remove.png");
-    PushKey(input, Key::B);
-    Step(host, input);
 
     // #39 添加用户：卡片打开登录子屏（扫码 tab、绑定当前服务器）。
     host.Focus().SetFocusById("account-add");
@@ -8271,13 +8280,15 @@ int main()
     Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "D1：进入账号管理");
     h.Focus().SetFocusById("account-card-guest");
     Settle(h, input, drawContext, context.Get(), target);
-    TapKey(h, input, Key::Enter); // 卡片 → 打开切换确认框
-    Settle(h, input, drawContext, context.Get(), target);
-    Check(h.Focus().FocusedId() == "account-dialog-primary", "D1：确认框默认焦点在确认");
-    TapKey(h, input, Key::Enter); // 确认 → SwitchAccount → status/check(valid)
-    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "D1：切账号校验通过 → home");
+    // issue #66：非当前账号短按不再弹「移除」确认框，单次 Enter 直接 status/check 切换。
+    g_checkTokenCalls.clear();
+    TapKey(h, input, Key::Enter);
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "D1：短按直接切账号校验通过 → home");
     Check(h.Context().session.User() == "guest" && h.Context().session.Token() == "guest-token",
           "D1：会话切换到目标账号");
+    Check(g_checkTokenCalls.size() == 1 && g_checkTokenCalls[0].host == kSeedHost &&
+              g_checkTokenCalls[0].token == "guest-token",
+          "D1：只发一次 status/check（没有确认框的第二次 Enter）");
     h.Shutdown();
   }
   // D2：无种子 token 启动（直接 login 根屏），手动建立会话并导航账号页，切账号回 invalid。
@@ -8295,9 +8306,8 @@ int main()
     for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
     h.Focus().SetFocusById("account-card-guest");
     Settle(h, input, drawContext, context.Get(), target);
+    // issue #66：单次短按直接走 status/check（invalid），不再经过 Switch 确认框。
     TapKey(h, input, Key::Enter);
-    Settle(h, input, drawContext, context.Get(), target);
-    TapKey(h, input, Key::Enter); // 确认切换 → check invalid
     Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "D2：切账号 invalid → 打开登录页");
     Check(h.Context().accounts.TokenFor(kSeedHost, "guest").empty(),
           "D2：失效账号留卡但 token 已清空");
@@ -8491,8 +8501,244 @@ int main()
     h.Shutdown();
   }
 
+  // ================= issue #66 G：账号卡短按/长按互斥状态机（独立 host）=================
+  // 每个 host 自带默认 FakeAccountBook（tester/guest 两行、均无簿记 token）；会话由种子种入。
+  g_checkTokenMode = 0;
+  g_seedSessionHost = kSeedHost;
+  g_seedSessionUser = "tester";
+  g_seedSessionToken = "seed-token";
+  auto holdDown = [&](Key k) { PushKey(input, k, false); };  // 只发 KeyDown，模拟按住
+  auto releaseKey = [&](Key k) {
+    InputEvent up;
+    up.kind = InputKind::KeyUp;
+    up.key = k;
+    input.Push(up);
+  };
+
+  // G1：非当前账号长按 ≥0.8s → 到点立即弹 Remove 框；抬手不补切换；确认只删簿记、不动当前会话。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G1：host 初始化");
+    Step(h, input);  // startup valid → home
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    auto* p = Probe(h);
+
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);  // 分发 KeyDown：进入 armed（屏消费，不当场激活）
+    Check(p && p->DebugState().find("armed=1") != std::string::npos &&
+                      p->DebugState().find("longfired=0") != std::string::npos,
+          "G1：KeyDown 进入按住态且长按尚未触发");
+    Step(h, input, 0.8);  // 帧推进越过阈值 → 立即 OpenDialog(Remove)
+    Settle(h, input, drawContext, context.Get(), target);  // 注册模态条目并落焦点
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos &&
+                      p->DebugState().find("kind=remove") != std::string::npos &&
+                      p->DebugState().find("dlguser=guest") != std::string::npos,
+          "G1：非当前账号长按到点弹移除框（kind=remove,user=guest）");
+    Check(h.Focus().FocusedId() == "account-dialog-primary", "G1：移除框默认焦点在主按钮");
+    // 长按不松手：InputSource 的非重复键 held 会在 1500ms 后过期（Flush 等价清掉其按住记录），
+    // 此后系统重复 DOWN 会被当成新事件送达；屏侧 m_pressArmed 仍在等 UP，必须吞掉，
+    // 不能落到 host 的 ActivateFocus 在未二次确认前触发「移除」。
+    input.Flush();
+    holdDown(Key::Enter);
+    Step(h, input);
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos,
+          "G1：按住期间重放 DOWN 被吞，移除框仍在（不提前确认）");
+    {
+      auto stillThere = h.Context().accounts.List(kSeedHost);
+      Check(std::find(stillThere.begin(), stillThere.end(), "guest") != stillThere.end(),
+            "G1：重放 DOWN 未误触发移除（guest 仍在簿记）");
+    }
+    releaseKey(Key::Enter);
+    Step(h, input);  // 抬手：longFired 已成立，不得再补短按切换
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "G1：长按抬手不触发切换/跳屏");
+    Check(h.Context().session.User() == "tester" && h.Context().session.Token() == "seed-token",
+          "G1：长按阶段不改当前会话");
+
+    TapKey(h, input, Key::Enter);  // 焦点在主按钮 → 确认 RemoveAccount
+    for (int i = 0; i < 3; ++i) Step(h, input);
+    auto users = h.Context().accounts.List(kSeedHost);
+    Check(std::find(users.begin(), users.end(), "guest") == users.end(),
+          "G1：确认后 guest 从本地簿记移除");
+    Check(h.Context().session.User() == "tester" && h.Context().session.Token() == "seed-token",
+          "G1：移除非当前账号不动当前会话");
+    h.Shutdown();
+  }
+
+  // G2：当前账号短按 → Logout 确认框；确认走 LogoutAsync（与非当前账号的本地 Remove 区分）。
+  g_logoutCalls = 0;
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G2：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-tester");
+    Settle(h, input, drawContext, context.Get(), target);
+
+    TapKey(h, input, Key::Enter);  // down arm + up 短按 → Activate(tester) → Logout 框
+    Settle(h, input, drawContext, context.Get(), target);
+    auto* p = Probe(h);
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos &&
+                      p->DebugState().find("kind=logout") != std::string::npos &&
+                      p->DebugState().find("dlguser=tester") != std::string::npos,
+          "G2：当前账号短按弹退出确认框（kind=logout,user=tester）");
+    Check(h.Focus().FocusedId() == "account-dialog-primary", "G2：退出框默认焦点在主按钮");
+
+    TapKey(h, input, Key::Enter);  // 确认 → Logout() → LogoutAsync（回调在同帧 Drain）
+    for (int i = 0; i < 3; ++i) Step(h, input);
+    Check(g_logoutCalls == 1, "G2：当前账号确认退出调用一次 logout（而非只删本地簿记）");
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0,
+          "G2：登出回调收敛到账号页（login 垫底 + account）");
+    h.Shutdown();
+  }
+
+  // G3：当前账号长按无动作（官方 W1.a），抬手不补弹；状态复位后普通短按仍能开 Logout 框。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G3：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-tester");
+    Settle(h, input, drawContext, context.Get(), target);
+    auto* p = Probe(h);
+
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);  // 当前账号：到点只置 longFired，不开框
+    Check(p && p->DebugState().find("dialog=0") != std::string::npos &&
+                      p->DebugState().find("longfired=1") != std::string::npos,
+          "G3：当前账号长按不弹任何框（官方长按无动作）");
+    releaseKey(Key::Enter);
+    Step(h, input);
+    Check(p && p->DebugState().find("dialog=0") != std::string::npos,
+          "G3：当前账号长按抬手不补弹退出框");
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "G3：仍停留在账号页");
+
+    // 上一次按压状态必须已复位：普通短按照常打开 Logout 框。
+    TapKey(h, input, Key::Enter);
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos &&
+                      p->DebugState().find("kind=logout") != std::string::npos,
+          "G3：长按复位后普通短按仍打开退出框");
+    TapKey(h, input, Key::B);
+    Settle(h, input, drawContext, context.Get(), target);
+    h.Shutdown();
+  }
+
+  // G4：X 键严格只管非当前账号 —— 当前账号按 X 无动作（正确出口是短按 Logout）。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G4：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-tester");
+    Settle(h, input, drawContext, context.Get(), target);
+    auto* p = Probe(h);
+
+    PushKey(input, Key::X);
+    Step(h, input);
+    Check(p && p->DebugState().find("dialog=0") != std::string::npos,
+          "G4：X 对当前账号不弹移除框（避免只删簿记不退登录的不一致）");
+
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    PushKey(input, Key::X);
+    Step(h, input);
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos &&
+                      p->DebugState().find("kind=remove") != std::string::npos &&
+                      p->DebugState().find("dlguser=guest") != std::string::npos,
+          "G4：X 对非当前账号仍打开移除框");
+    TapKey(h, input, Key::B);
+    Step(h, input);
+    h.Shutdown();
+  }
+
+  // G5：非当前账号簿记无 token 时，短按直接进登录页（不弹框、不发 status/check）。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G5：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-guest");  // 默认 FakeAccountBook 的 guest 无 token
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(h.Context().accounts.TokenFor(kSeedHost, "guest").empty(), "G5 前置：guest 无簿记 token");
+
+    const size_t checksBeforeTap = g_checkTokenCalls.size();  // startup 校验可能已记一条
+    TapKey(h, input, Key::Enter);  // up → SwitchAccount 见空 token → AddAccount → login
+    for (int i = 0; i < 3; ++i) Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0,
+          "G5：无 token 的非当前账号短按直接打开登录页");
+    Check(g_checkTokenCalls.size() == checksBeforeTap,
+          "G5：空 token 分支不新增 status/check");
+    h.Shutdown();
+  }
+
+  // G7：卡内动作按钮 account-action-<user> 上的长按走同一互斥状态机。该前缀剥离在 OnInput
+  // 长按路径上是关键（短按另有 FocusEntry.activate 捕获正确 user 兜底，长按没有），故必须覆盖。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G7：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadDown);  // DOWN 从卡片进入卡内动作按钮（child 需上一帧已注册）
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(h.Focus().FocusedId() == "account-action-guest", "G7 前置：焦点在 guest 卡内动作按钮");
+    auto* p = Probe(h);
+
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);  // 在动作按钮上按住到阈值 → 长按语义
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(p && p->DebugState().find("dialog=1") != std::string::npos &&
+                      p->DebugState().find("kind=remove") != std::string::npos &&
+                      p->DebugState().find("dlguser=guest") != std::string::npos,
+          "G7：卡内动作按钮长按弹出 guest 移除框（action 前缀正确映射到账号）");
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::B);  // 取消：不删账号，回到账号页
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(p && p->DebugState().find("dialog=0") != std::string::npos, "G7：B 关闭移除框");
+    Check(std::strcmp(h.CurrentScreenName(), "account") == 0, "G7：取消后仍在账号页");
+    h.Shutdown();
+  }
+
+  // G8：卡内动作按钮短按 Enter 激活（覆盖 action 前缀的短按 arm/KeyUp 路径）；guest 无 token → 登录页。
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue66 G8：host 初始化");
+    Step(h, input);
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("account-card-guest");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadDown);
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(h.Focus().FocusedId() == "account-action-guest", "G8 前置：焦点在 guest 卡内动作按钮");
+
+    TapKey(h, input, Key::Enter);  // DOWN arm 消费、UP 未长按 → Activate(guest)
+    for (int i = 0; i < 3; ++i) Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "login") == 0,
+          "G8：卡内动作按钮短按（无 token）直接打开登录页");
+    h.Shutdown();
+  }
+
+  // 注：KeyUp 真丢失（InputSource 对非重复键 1500ms 过期但不补发 KeyUp）时，屏侧按压态保留到
+  // 配对 UP，armed 期间吞掉一切重复/重放 DOWN（G1 的「重放 DOWN 不提前确认」覆盖该 fail-closed
+  // 契约）；代价是丢 UP 后第一次确认按压被吞、再按一次即可，B 始终能关框。框架层在键过期时
+  // 补发合成 KeyUp、以及统一长按组件，属于独立的框架债（另开 issue），不在本屏修复内。
+
   // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。
   g_checkTokenMode = 0;
+  g_logoutCalls = 0;
   g_seedSessionHost.clear();
   g_seedSessionUser.clear();
   g_seedSessionToken.clear();
