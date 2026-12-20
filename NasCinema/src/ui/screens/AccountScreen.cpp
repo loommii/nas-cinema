@@ -4,7 +4,9 @@
 //   · 添加用户 = 带当前服务器打开登录页，登录成功由登录页重建栈进首页；
 //   · 切换账号 = 簿记里有 token 直接换会话，没有则打开登录页重新登；
 //   · 退出登录 = 登出接口 + 从本地簿记删除该账号，还有其它账号就留在本页。
-// 差异：C# 的长按 OK 退出在纯 CoreWindow 宿主里拿不到 A 长按，改成可聚焦的「退出登录」按钮。
+// 手势对齐官方 W1：当前账号短按弹退出确认；非当前账号短按直接切换（无 token 进登录页）；
+// 长按只对非当前账号弹移除确认，当前账号长按无动作。宿主对「KeyDown 未被屏消费」的 A 会在
+// 当帧激活焦点，因此短按/长按互斥状态机放在本屏 OnInput（KeyDown 先消费）+ Frame（按住计时）。
 #include "ui/framework/Focus.h"
 #include "ui/framework/FocusZoom.h"
 #include "ui/framework/Navigation.h"
@@ -17,16 +19,20 @@
 
 #include "Log.h"
 
-#include <chrono>
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ui::screens
 {
 namespace
 {
+
+// 长按阈值：与播放页外挂字幕删除（PlayerScreen 的 800ms）保持同一手柄手感。
+// 官方走 Android ViewConfiguration 长按超时（系统值，未在 APK 写死），这里取项目既有的防误触值。
+constexpr double kLongPressSeconds = 0.8;
 
 // 官方 `getRealHost()` 只显示到主机（不带端口，形如 `fnv 192.168.1.10`）；
 // 我们的会话 host 是 `ip:port`，这里把纯数字端口剥掉。IPv6 带方括号时不处理（本项目不用）。
@@ -37,6 +43,19 @@ std::wstring HostLabel(std::string const& host)
       host.find_first_not_of("0123456789", colon + 1) == std::string::npos)
     return Wide(host.substr(0, colon));
   return Wide(host);
+}
+
+// 焦点 id → 账号名：卡片 `account-card-<user>` 与卡内动作按钮 `account-action-<user>` 都算。
+// 其它焦点（添加用户卡、切换服务器、对话框按钮）返回空串。
+std::string AccountFromFocusId(std::string const& focusedId)
+{
+  static constexpr std::string_view kCardPrefix = "account-card-";
+  static constexpr std::string_view kActionPrefix = "account-action-";
+  if (focusedId.rfind(kCardPrefix, 0) == 0)
+    return focusedId.substr(kCardPrefix.size());
+  if (focusedId.rfind(kActionPrefix, 0) == 0)
+    return focusedId.substr(kActionPrefix.size());
+  return {};
 }
 
 class AccountScreen final : public Screen, public ScreenProbe
@@ -73,7 +92,6 @@ public:
     m_serverName.clear();
     m_admin = false;
     m_dialogOpen = false;
-    m_error.clear();
     m_status.clear();
     RefreshServerConfig();
     RefreshUserInfo();
@@ -142,10 +160,15 @@ public:
     (void)ctx;
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    m_pressArmed = false;
+    m_pressLongFired = false;
+    m_pressUser.clear();
+    m_pressHeld = 0.0;
   }
 
   void Frame(ScreenContext&, double dtSeconds) override
   {
+    UpdatePress(dtSeconds);
     // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）。
     // issue #61：该服务器簿记里有带 token 的账号时，先经 startup 屏校验复用，对齐官方
     // ConnectDeviceActivity；没有可复用凭据才打开该服务器的登录页（原流程）。
@@ -241,6 +264,9 @@ public:
   void Render(ScreenContext&, RenderFrame& rf) override
   {
     IDrawContext& dc = rf.Draw();
+    // 焦点在「非当前账号」卡/按钮上时，服务器行右侧显示官方操作提示（当前账号不显示）。
+    const std::string focusedUser = AccountFromFocusId(Host().Focus().FocusedId());
+    m_hintUser = (!focusedUser.empty() && focusedUser != m_current) ? focusedUser : std::string();
     dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent1);
     TextStyle title = Text(48.0f, color::textProse);
     dc.DrawText(L"账号管理", Rect{96.0f, 96.0f, 600.0f, 64.0f}, title);
@@ -259,6 +285,13 @@ public:
     TextStyle ip = Text(36.0f, style::textDesc);
     dc.DrawText(HostLabel(m_viewHost),
                 Rect{96.0f + nameWidth + 10.0f, 222.0f, 1200.0f, 52.0f}, ip);
+    // 官方 tv_other_account_hint（36sp text_desc）：与服务器名同一行带，右缘对齐切换胶囊右端
+    // 内缩 50dp（1824-50=1774）。仅非当前账号聚焦时可见（C0866c2 case 0 的可见性逻辑）。
+    if (!m_hintUser.empty())
+    {
+      TextStyle hint = Text(36.0f, style::textDesc, 400.0f, HAlign::Right, VAlign::Middle);
+      dc.DrawText(L"长按【OK 键】移除账号", Rect{1000.0f, 222.0f, 774.0f, 52.0f}, hint);
+    }
 
     for (size_t i = 0; i < m_accountRects.size() && i < m_accounts.size(); ++i)
       DrawAccountCard(dc, m_accounts[i], m_accountRects[i]);
@@ -278,44 +311,76 @@ public:
 
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
-    // 官方账号卡是「长按 OK 退出登录」（strings.long_press_ok_exit）。
-    // A/Enter 的短按仍走正常激活（切换账号），按住 ≥800ms 才当长按。
-    if (!m_dialogOpen && (ev.key == Key::A || ev.key == Key::Enter) &&
-        Host().Focus().FocusedId().rfind("account-card-", 0) == 0)
+    // A/Enter 的短按/长按互斥状态机（对齐官方 W1.f 短按 / W1.a 长按）。
+    // KeyDown 先于焦点激活到达本屏（host 对未消费的 KeyDown 会当帧 ActivateFocus），
+    // 因此卡片上的 KeyDown 必须消费并自行在 KeyUp 补发短按，否则长按判定会被短按激活吞掉。
+    if (ev.key == Key::A || ev.key == Key::Enter)
     {
+      // KeyUp 的复位无条件执行：长按到点可能已在 Frame 里弹出对话框（m_dialogOpen 变 true），
+      // 不能再被下面的「无对话框」门控跳过，否则按压状态会残留到下一次按键。
+      if (ev.kind == InputKind::KeyUp && m_pressArmed)
+      {
+        const std::string pressed = m_pressUser;
+        const bool longFired = m_pressLongFired;
+        m_pressArmed = false;
+        m_pressLongFired = false;
+        m_pressUser.clear();
+        m_pressHeld = 0.0;
+        // 长按已在到点时立即执行（或当前账号长按被官方语义吞掉），抬手不得再补短按。
+        if (!longFired && !m_dialogOpen) Activate(pressed);
+        return true;
+      }
       if (ev.kind == InputKind::KeyDown)
       {
-        m_pressStart = std::chrono::steady_clock::now();
-        m_pressing = true;
-        return false;
-      }
-      if (ev.kind == InputKind::KeyUp && m_pressing)
-      {
-        m_pressing = false;
-        const auto held = std::chrono::steady_clock::now() - m_pressStart;
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(held).count() >= 800)
+        // 一次按压还没收到配对 KeyUp：系统重复 DOWN、或 InputSource 在 1500ms 后因 KeyUp 丢失
+        // 过期重放的 DOWN，都必须吞掉。否则长按已弹出模态框时，重放 DOWN 会因本屏不消费而落到
+        // host 的 ActivateFocus，在用户未二次确认前误触「移除/退出」主按钮。
+        if (m_pressArmed) return true;
+        if (!m_dialogOpen)
         {
-          // 目标必须是聚焦卡片对应的账号：固定用 m_current 会在别的卡上长按却删掉当前账号。
-          const std::string prefix = "account-card-";
-          const std::string& focusedId = Host().Focus().FocusedId();
-          if (focusedId.rfind(prefix, 0) == 0)
-            OpenDialog(DialogKind::Remove, focusedId.substr(prefix.size()));
-          return true;
+          const std::string user = AccountFromFocusId(Host().Focus().FocusedId());
+          if (!user.empty())
+          {
+            // 锁定按下时的目标：按住期间焦点变化也不改写删除/切换对象。
+            m_pressUser = user;
+            m_pressHeld = 0.0;
+            m_pressArmed = true;
+            m_pressLongFired = false;
+            return true;
+          }
         }
+        // 对话框打开且是上一按压已结束后的全新 DOWN：不消费，交给 host 激活模态主按钮。
       }
-      return false;
     }
+    // X 是我们自加的手柄快捷入口（官方无 X 手势，遥控器也没有该键）：只对非当前账号打开
+    // 移除框。当前账号的正确出口是短按 → Logout（成对清会话+删簿记），不能用只删簿记的 Remove。
     if (!m_dialogOpen && ev.kind == InputKind::KeyDown && ev.key == Key::X)
     {
-      const std::string& focused = Host().Focus().FocusedId();
-      const std::string prefix = "account-card-";
-      if (focused.rfind(prefix, 0) == 0)
+      const std::string user = AccountFromFocusId(Host().Focus().FocusedId());
+      if (!user.empty())
       {
-        OpenDialog(DialogKind::Remove, focused.substr(prefix.size()));
+        if (user != m_current) OpenDialog(DialogKind::Remove, user);
         return true;
       }
     }
     return false;
+  }
+
+  // 按住计时由帧推进（而非墙钟睡眠）：离线自测可用一次大 dt 确定性触发长按。
+  // 按压态保留到配对 KeyUp（见 OnInput）：armed 期间 InputSource 因 1500ms 丢 UP 过期而重放的
+  // DOWN 也必须被吞，否则会在用户仍按住时落到 host 的 ActivateFocus 误确认破坏性对话框。
+  void UpdatePress(double dtSeconds)
+  {
+    if (!m_pressArmed || m_pressLongFired || m_dialogOpen) return;
+    m_pressHeld += dtSeconds;
+    if (m_pressHeld < kLongPressSeconds) return;
+    m_pressLongFired = true;
+    const std::string user = m_pressUser;
+    if (user.empty()) return;
+    FnTv::Log("UI 账号：长按 %s（当前=%s）", user.c_str(), m_current.c_str());
+    // 官方 W1.a：非当前账号弹移除确认（确认只删本地簿记）；当前账号长按无动作，
+    // 仅靠 longFired 吞掉本次抬手，避免又触发短按 Logout。
+    if (user != m_current) OpenDialog(DialogKind::Remove, user);
   }
 
   bool OnBack(ScreenContext&) override
@@ -327,17 +392,22 @@ public:
 
   std::string DebugState() const override
   {
+    // m_hintUser 由 Render 按当前焦点刷新：仅当焦点在非当前账号卡/按钮上时为该账号。
+    const char* kind = m_dialogKind == DialogKind::Remove ? "remove" : "logout";
     return "accounts=" + std::to_string(m_accounts.size()) + " current=" + m_current +
            " server=" + m_serverName + " admin=" + (m_admin ? "1" : "0") +
-           " dialog=" + (m_dialogOpen ? "1" : "0");
+           " dialog=" + (m_dialogOpen ? "1" : "0") + " kind=" + kind + " dlguser=" +
+           m_dialogUser + " hint=" + m_hintUser + " armed=" + (m_pressArmed ? "1" : "0") +
+           " longfired=" + (m_pressLongFired ? "1" : "0");
   }
 
 private:
-  // 账号页的三种确认（官方只有 LogoutDialog 一种视觉，这里复用到移除）
+  // 账号页的两种确认，视觉共用官方唯一的 LogoutDialog（同一套「移除」文案）：
+  //   Logout = 当前账号短按确认（logout 接口 + 清会话 + 删簿记）；
+  //   Remove = 非当前账号长按/X 确认（只删本地簿记，不碰当前会话）。
   enum class DialogKind
   {
     Logout,
-    Switch,
     Remove,
   };
 
@@ -351,14 +421,25 @@ private:
     Host().Nav().Push("login", std::move(params));
   }
 
-  // 官方：卡片或卡片内按钮激活 → LogoutDialog（当前账号）/ 切换确认（其它账号）。
+  // 官方 W1.f 短按分流：当前账号弹 LogoutDialog；非当前账号有 token 直接切换、无 token 进登录页，
+  // 都不弹确认框（旧实现给切换也套了移除文案的确认框，是 #66 的缺陷）。
   void Activate(std::string const& user)
   {
-    OpenDialog(user == m_current ? DialogKind::Logout : DialogKind::Switch, user);
+    if (user == m_current)
+      OpenDialog(DialogKind::Logout, user);
+    else
+      SwitchAccount(user);
   }
 
   void OpenDialog(DialogKind kind, std::string const& user)
   {
+    // 幂等：任何通道（A/Enter 状态机、焦点激活、PC 空格 Char）在对话框已开时重复进入，
+    // 只把焦点送回主按钮，不重复 PushModal（否则会残留无条目的模态作用域，PopModal 只弹一层）。
+    if (m_dialogOpen)
+    {
+      Host().Focus().SetFocusById("account-dialog-primary");
+      return;
+    }
     m_dialogOpen = true;
     m_dialogKind = kind;
     m_dialogUser = user;
@@ -384,7 +465,6 @@ private:
     switch (kind)
     {
       case DialogKind::Logout: Logout(); break;
-      case DialogKind::Switch: SwitchAccount(user); break;
       case DialogKind::Remove: RemoveAccount(user); break;
     }
   }
@@ -633,14 +713,18 @@ private:
   bool m_dialogOpen = false;
   DialogKind m_dialogKind = DialogKind::Logout;
   std::string m_dialogUser;
+  // 每帧 Render 按焦点刷新：非当前账号聚焦时为该账号，驱动顶部提示条与 DebugState。
+  std::string m_hintUser;
   bool m_switchBusy = false;
   std::wstring m_status;
   double m_statusSeconds = 0.0;
-  std::string m_error;
   Rect m_switchRect{};
   Rect m_addRect{};
-  std::chrono::steady_clock::time_point m_pressStart{};
-  bool m_pressing = false;
+  // A/Enter 按住互斥状态机（见 OnInput/UpdatePress）。
+  std::string m_pressUser;
+  double m_pressHeld = 0.0;
+  bool m_pressArmed = false;
+  bool m_pressLongFired = false;
   Rect m_dialogPrimaryRect{};
   Rect m_dialogSecondaryRect{};
 };

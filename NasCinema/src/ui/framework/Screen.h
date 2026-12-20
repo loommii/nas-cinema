@@ -112,8 +112,10 @@ public:
 
   virtual void Render(ScreenContext& ctx, RenderFrame& rf) = 0;
 
-  // 返回 true = 已消费。框架已先处理：文本输入、A（只激活焦点）、方向键；这里处理
-  // X/Y/Menu/View/B 等。B 未消费时框架 Pop（栈底则退出）。
+  // 返回 true = 已消费。分发顺序（见 UiHostImpl::Dispatch）：文本输入最前；A/Enter、方向键、
+  // B 都是屏的 OnInput 先拿到，未消费再走框架（A 激活焦点、方向键移焦点、B 层级返回）；
+  // X/Y/Menu/View 等其余键只交给屏。屏可在 A 的 KeyDown 消费事件并自行实现短按/长按互斥
+  // （账号页即如此：否则 KeyDown 未消费会被框架当帧 ActivateFocus，长按永远走不到）。
   virtual bool OnInput(ScreenContext& ctx, InputEvent const& ev)
   {
     (void)ctx;
