@@ -19,6 +19,7 @@
 #include "ui/backend/d2d/D2DDrawContext.h"
 #include "ui/framework/Containers.h"
 #include "ui/framework/InputSource.h"
+#include "ui/framework/LongPressGesture.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
@@ -45,6 +46,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace ui;
@@ -1166,6 +1168,108 @@ int main()
     addBase();
     scope.EndFrame();
     Check(scope.FocusedId() == "base", "作用域：关闭 m1 恢复 base 的焦点");
+  }
+
+  // 框架统一长按手势（issue #68）：短按/长按互斥、到点立即触发、目标锁定、重复 DOWN 吞掉、
+  // 合成 KeyUp（KeyUp 丢失兜底）只复位不短按。
+  {
+    LongPressGesture g;
+    InputEvent down{};
+    down.kind = InputKind::KeyDown;
+    down.key = Key::Enter;
+    Check(g.OnInput(down, true, "guest") == LongPressGesture::Action::Swallowed &&
+              g.Active() && g.Target() == "guest",
+          "LongPress：KeyDown 接管并锁定目标");
+    // 按住期间再来的 DOWN（系统重复/重放）被吞，不重启计时、不改目标。
+    Check(g.Frame(0.5) == false, "LongPress：未到阈值不触发");
+    Check(g.OnInput(down, true, "other") == LongPressGesture::Action::Swallowed &&
+              g.Target() == "guest" && g.HeldSeconds() == 0.5,
+          "LongPress：按住期重复 DOWN 被吞且不重启计时/不改目标");
+    Check(g.Frame(0.3) == true && g.LongFired(), "LongPress：累计到 800ms 立即触发");
+    Check(g.Frame(1.0) == false, "LongPress：长按只触发一次");
+    InputEvent up{};
+    up.kind = InputKind::KeyUp;
+    up.key = Key::Enter;
+    Check(g.OnInput(up, true) == LongPressGesture::Action::Swallowed && g.Active() == false &&
+              g.LongFired() == false,
+          "LongPress：长按后抬手只复位、不产生短按");
+
+    // 短按：KeyUp 未到阈值 → Tap，目标仍在 Target() 里。
+    Check(g.OnInput(down, true, "alice") == LongPressGesture::Action::Swallowed &&
+              g.Frame(0.2) == false,
+          "LongPress：短按按住 200ms");
+    Check(g.OnInput(up, true) == LongPressGesture::Action::Tap && g.Target() == "alice",
+          "LongPress：未到阈值抬手 → Tap（保留锁定目标）");
+
+    // 合成 KeyUp（InputSource 补发，KeyUp 丢失兜底）：复位但不产生 Tap（fail-closed）。
+    Check(g.OnInput(down, true, "bob") == LongPressGesture::Action::Swallowed, "LongPress：再次按下");
+    InputEvent syntheticUp = up;
+    syntheticUp.synthetic = true;
+    Check(g.OnInput(syntheticUp, true) == LongPressGesture::Action::Swallowed &&
+              g.Active() == false,
+          "LongPress：合成 KeyUp 只复位、不产生短按");
+    Check(g.OnInput(up, true) == LongPressGesture::Action::None && g.Active() == false,
+          "LongPress：空闲时 KeyUp 不消费（走宿主默认）");
+
+    // 无法起手势（canStart=false）：KeyDown 不消费，交给宿主 ActivateFocus。
+    Check(g.OnInput(down, false, "x") == LongPressGesture::Action::None && g.Active() == false,
+          "LongPress：canStart=false 时不接管 KeyDown");
+
+    // 键不匹配的 KeyUp 不复位（防 A/Enter 串态）。
+    Check(g.OnInput(down, true, "carol") == LongPressGesture::Action::Swallowed, "LongPress：按下");
+    InputEvent wrongUp = up;
+    wrongUp.key = Key::A;
+    Check(g.OnInput(wrongUp, true) == LongPressGesture::Action::None && g.Active(),
+          "LongPress：键不匹配的 KeyUp 不消费也不复位");
+    g.Reset();
+    Check(!g.Active() && g.Target().empty(), "LongPress：Reset 清空状态");
+  }
+
+  // InputSource：非重复键 KeyUp 丢失 → 过期后补发合成 KeyUp（issue #68）。
+  // 注入短超时（50ms）避免测试真睡 1.5s。
+  {
+    InputSource shortInput(20, 10, 50);
+    InputEvent held{};
+    held.kind = InputKind::KeyDown;
+    held.key = Key::Enter;
+    shortInput.Push(held);
+    InputEvent out;
+    Check(shortInput.Poll(out) && out.kind == InputKind::KeyDown && !out.synthetic,
+          "InputSource：KeyDown 原样出队");
+    Check(!shortInput.Poll(out), "InputSource：无事件时 Poll 返回 false");
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    Check(shortInput.Poll(out) && out.kind == InputKind::KeyUp && out.key == Key::Enter &&
+              out.synthetic,
+          "InputSource：非重复键过期 → 补发合成 KeyUp（synthetic=1）");
+    Check(!shortInput.Poll(out), "InputSource：合成 KeyUp 只发一次");
+
+    // 正常 KeyUp 到达后不再补发合成事件。
+    shortInput.Push(held);
+    InputEvent up{};
+    up.kind = InputKind::KeyUp;
+    up.key = Key::Enter;
+    shortInput.Push(up);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    bool sawSynthetic = false;
+    while (shortInput.Poll(out))
+    {
+      if (out.kind == InputKind::KeyUp && out.synthetic) sawSynthetic = true;
+    }
+    Check(!sawSynthetic, "InputSource：正常 KeyUp 已到达则不补合成 KeyUp");
+
+    // 可重复键（方向）不补合成 KeyUp：按住状态由 KeyUp/Flush 清。
+    InputEvent dir{};
+    dir.kind = InputKind::KeyDown;
+    dir.key = Key::DPadDown;
+    shortInput.Push(dir);
+    while (shortInput.Poll(out)) {}  // 清掉 KeyDown/Repeat
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    bool sawDirUp = false;
+    while (shortInput.Poll(out))
+    {
+      if (out.kind == InputKind::KeyUp) sawDirUp = true;
+    }
+    Check(!sawDirUp, "InputSource：可重复键不补合成 KeyUp");
   }
 
   // 方向键：从列表（最左列）按 Down 到底，应能离开列表进入按钮行（几何寻路）。

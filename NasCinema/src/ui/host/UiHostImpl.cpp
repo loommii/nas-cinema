@@ -455,7 +455,7 @@ bool UiHostImpl::TryRestorePendingPlay()
   const std::string host = m_session->Host();
   const std::string user = m_session->User();
   if (count <= 5 || lines[4].empty() || lines[5].empty() || lines[4] != host ||
-      lines[5] != user)
+      !SameUser(lines[5], user))
   {
     FnTv::Log("UI：跳过未完成的播放记录（账号不匹配：记录 %s@%s，当前 %s@%s）",
               count > 5 ? lines[5].c_str() : "(缺)", count > 4 ? lines[4].c_str() : "(缺)",
@@ -576,6 +576,8 @@ void UiHostImpl::Dispatch(InputEvent const& ev)
     if (ev.codepoint == 0x20)
     {
       // 空格 = A：只接 Char 通道，App 不额外发 KeyDown，保证「按一次只激活一次」。
+      // 按住空格的 typematic 重复由 App 拦掉（非编辑态循环会误触破坏性对话框，issue #68）。
+      // 注：已确认的 Char 不是手势键——长按用 A/Enter（LongPressGesture 只认它们）。
       ActivateFocus();
       return;
     }
@@ -585,8 +587,9 @@ void UiHostImpl::Dispatch(InputEvent const& ev)
 
   if (ev.key == Key::A || ev.key == Key::Enter)
   {
-    // 屏先有机会：需要区分短按/长按的屏（如账号页）在 KeyDown 就消费事件并自行在 KeyUp
-    // 补发短按，避免这里在 KeyDown 当帧 ActivateFocus 把长按吞掉；不消费则走默认焦点激活。
+    // 屏先有机会：需要区分短按/长按的屏（账号页、播放页字幕行）用 framework/LongPressGesture
+    // 在 KeyDown 就消费事件并在 KeyUp 返回 Tap 时自行补发激活，避免这里在 KeyDown 当帧
+    // ActivateFocus 把长按吞掉；不消费则走默认焦点激活。
     if (top->OnInput(*m_context, ev)) return;
     if (firstPress) ActivateFocus();
     return;

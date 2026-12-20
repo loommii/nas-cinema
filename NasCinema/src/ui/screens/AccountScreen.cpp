@@ -6,13 +6,16 @@
 //   · 退出登录 = 登出接口 + 从本地簿记删除该账号，还有其它账号就留在本页。
 // 手势对齐官方 W1：当前账号短按弹退出确认；非当前账号短按直接切换（无 token 进登录页）；
 // 长按只对非当前账号弹移除确认，当前账号长按无动作。宿主对「KeyDown 未被屏消费」的 A 会在
-// 当帧激活焦点，因此短按/长按互斥状态机放在本屏 OnInput（KeyDown 先消费）+ Frame（按住计时）。
+// 当帧激活焦点，因此短按/长按互斥由 `LongPressGesture` 在 OnInput（KeyDown 先消费）+
+// Frame（帧 dt 推进，issue #68 统一组件）里完成。
 #include "ui/framework/Focus.h"
 #include "ui/framework/FocusZoom.h"
+#include "ui/framework/LongPressGesture.h"
 #include "ui/framework/Navigation.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
+#include "ui/screens/AssetView.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
@@ -20,6 +23,7 @@
 #include "Log.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -29,10 +33,6 @@ namespace ui::screens
 {
 namespace
 {
-
-// 长按阈值：与播放页外挂字幕删除（PlayerScreen 的 800ms）保持同一手柄手感。
-// 官方走 Android ViewConfiguration 长按超时（系统值，未在 APK 写死），这里取项目既有的防误触值。
-constexpr double kLongPressSeconds = 0.8;
 
 // 官方 `getRealHost()` 只显示到主机（不带端口，形如 `fnv 192.168.1.10`）；
 // 我们的会话 host 是 `ip:port`，这里把纯数字端口剥掉。IPv6 带方括号时不处理（本项目不用）。
@@ -45,16 +45,115 @@ std::wstring HostLabel(std::string const& host)
   return Wide(host);
 }
 
-// 焦点 id → 账号名：卡片 `account-card-<user>` 与卡内动作按钮 `account-action-<user>` 都算。
+// 焦点 id → 账号名：只认卡片 `account-card-<user>`（卡内动作按钮只是视觉，不参与焦点）。
 // 其它焦点（添加用户卡、切换服务器、对话框按钮）返回空串。
 std::string AccountFromFocusId(std::string const& focusedId)
 {
   static constexpr std::string_view kCardPrefix = "account-card-";
-  static constexpr std::string_view kActionPrefix = "account-action-";
-  if (focusedId.rfind(kCardPrefix, 0) == 0)
-    return focusedId.substr(kCardPrefix.size());
-  if (focusedId.rfind(kActionPrefix, 0) == 0)
-    return focusedId.substr(kActionPrefix.size());
+  if (focusedId.rfind(kCardPrefix, 0) == 0) return focusedId.substr(kCardPrefix.size());
+  return {};
+}
+
+// 对话框布局常量：宽/内边距/按钮尺寸来自官方 `dialog_logout.xml`，纵向节奏为 8 的倍数：
+// 标题→提示 24、提示→按钮 32、按钮间 12（比官方 6 宽，1.04 聚焦放大后仍清晰分离）。
+// 高度与 y 不写死，由内容实测高度撑开并垂直居中（issue #70）。
+constexpr float kDialogW = 534.0f;
+constexpr float kDialogPad = 32.0f;
+constexpr float kDialogBtnH = 68.0f;
+constexpr float kDialogBtnGap = 12.0f;
+constexpr float kTitleHintGap = 24.0f;
+constexpr float kHintActionGap = 32.0f;
+constexpr float kDialogRadius = 24.0f;
+constexpr float kDialogBtnRadius = 50.0f;
+
+// 手柄提示条（右下角、单行、随焦点变化）：右缘 1824（与「切换服务器」胶囊右缘一致）、
+// 底边 1000（下留 80，同首页 pageMargin）；不注册焦点。徽标 40、徽标↔标签 12、项间距 40、
+// 标签 26sp textDesc（对 bgContent1 对比度约 8:1，XAG 101 最小 26px / 102 ≥4.5:1）。
+constexpr float kHintBadge = 40.0f;
+constexpr float kHintBadgeGap = 12.0f;
+constexpr float kHintItemGap = 40.0f;
+constexpr float kHintRowH = 48.0f;
+constexpr float kHintRight = 1824.0f;
+constexpr float kHintBottom = 1000.0f;
+
+enum class HintKey
+{
+  Arrows,
+  A,
+  B,
+  X,
+};
+
+struct HintItem
+{
+  HintKey key;
+  wchar_t const* label;
+};
+
+enum class HintState
+{
+  Default,
+  Current,
+  Other,
+  Switch,
+};
+
+char const* HintStateName(HintState state)
+{
+  switch (state)
+  {
+  case HintState::Default: return "default";
+  case HintState::Current: return "current";
+  case HintState::Other: return "other";
+  case HintState::Switch: return "switch";
+  }
+  return "default";
+}
+
+struct HintList
+{
+  HintItem const* items = nullptr;
+  size_t count = 0;
+};
+
+HintList HintItems(HintState state)
+{
+  static constexpr HintItem kDefault[] = {
+      {HintKey::Arrows, L"选择"}, {HintKey::A, L"确认"}, {HintKey::B, L"返回"}};
+  static constexpr HintItem kCurrent[] = {
+      {HintKey::Arrows, L"选择"}, {HintKey::A, L"退出登录"}, {HintKey::B, L"返回"}};
+  // 移除账号有两个入口：长按 A（官方）与 X（自加快捷）——两条都列出来。
+  static constexpr HintItem kOther[] = {{HintKey::Arrows, L"选择"},
+                                        {HintKey::A, L"切换账号"},
+                                        {HintKey::A, L"长按移除账号"},
+                                        {HintKey::X, L"移除账号"},
+                                        {HintKey::B, L"返回"}};
+  static constexpr HintItem kSwitch[] = {{HintKey::A, L"切换服务器"}, {HintKey::B, L"返回"}};
+  switch (state)
+  {
+  case HintState::Current: return {kCurrent, sizeof(kCurrent) / sizeof(kCurrent[0])};
+  case HintState::Other: return {kOther, sizeof(kOther) / sizeof(kOther[0])};
+  case HintState::Switch: return {kSwitch, sizeof(kSwitch) / sizeof(kSwitch[0])};
+  case HintState::Default:
+  default: return {kDefault, sizeof(kDefault) / sizeof(kDefault[0])};
+  }
+}
+
+// 账号列表里是否已有该账号（忽略大小写，与 AccountStore 的去重口径一致）。
+bool AccountsContain(std::vector<std::string> const& accounts, std::string const& user)
+{
+  return std::any_of(accounts.begin(), accounts.end(),
+                     [&user](std::string const& entry) { return SameUser(entry, user); });
+}
+
+// 取列表里与 user 匹配的条目原名（用于焦点 id：`account-card-<列表里的名字>`）；
+// 匹配不到返回空串。忽略大小写的原因见 SameUser。
+std::string FindAccountName(std::vector<std::string> const& accounts, std::string const& user)
+{
+  for (std::string const& entry : accounts)
+  {
+    if (SameUser(entry, user)) return entry;
+  }
   return {};
 }
 
@@ -84,14 +183,19 @@ public:
     m_current = (!m_viewingOtherServer && ctx.session.HasToken()) ? ctx.session.User()
                                                                   : std::string();
     // 用 dev-session 免登录进来的账号不在 AccountStore 里，但它是当前账号，卡片必须显示。
-    if (!m_current.empty() &&
-        std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
+    if (!m_current.empty() && !AccountsContain(m_accounts, m_current))
       m_accounts.insert(m_accounts.begin(), m_current);
     FnTv::Log("UI 账号：host=%s current=%s accounts=%zu", m_viewHost.c_str(), m_current.c_str(),
               m_accounts.size());
     m_serverName.clear();
     m_admin = false;
     m_dialogOpen = false;
+    m_dialogCardRect = Rect{};
+    m_dialogTitleRect = Rect{};
+    m_dialogHintRect = Rect{};
+    m_dialogPrimaryRect = Rect{};
+    m_dialogSecondaryRect = Rect{};
+    m_hintState = HintState::Default;
     m_status.clear();
     RefreshServerConfig();
     RefreshUserInfo();
@@ -108,8 +212,7 @@ public:
     m_accounts = ctx.accounts.List(m_viewHost);
     m_current = (!m_viewingOtherServer && ctx.session.HasToken()) ? ctx.session.User()
                                                                   : std::string();
-    if (!m_current.empty() &&
-        std::find(m_accounts.begin(), m_accounts.end(), m_current) == m_accounts.end())
+    if (!m_current.empty() && !AccountsContain(m_accounts, m_current))
       m_accounts.insert(m_accounts.begin(), m_current);
     m_autoFocus = true;
     FnTv::Log("UI 账号：返回刷新 host=%s current=%s accounts=%zu", m_viewHost.c_str(),
@@ -160,10 +263,7 @@ public:
     (void)ctx;
     if (m_token) m_token->alive = false;
     ++m_epoch;
-    m_pressArmed = false;
-    m_pressLongFired = false;
-    m_pressUser.clear();
-    m_pressHeld = 0.0;
+    m_press.Reset();
   }
 
   void Frame(ScreenContext&, double dtSeconds) override
@@ -215,33 +315,26 @@ public:
     m_addRect = cardRect(0);
     // 官方卡片聚焦缩放：`AbstractC1454ik0.G()` → `C1865nb0(1)` = `lb_focus_zoom_factor_small`
     // = 109.99756% ≈ 1.10，150ms AccelerateDecelerate（与我们 FocusManager 的缩放同一条曲线）。
-    Host().Focus().Add("account-add", m_addRect, true, [this]() { AddAccount(); }, {}, -1.0f, {},
-                       false, style::focusZoomSmall);
+    // 卡片行：同一 row，LEFT/RIGHT 只在卡片间走；DOWN 无下方区域 → 停住（不进入卡内动作按钮，
+    // 按钮只是视觉，每张卡只有一个动作）。UP 由行几何落到右上角「切换服务器」（issue #70）。
+    // 超过 5 个账号的横向滚动与首尾环绕留到后续 issue。
+    Host().Focus().Add("account-add", m_addRect, true, [this]() { AddAccount(); }, {}, -1.0f,
+                       "account-cards", false, style::focusZoomSmall);
     for (size_t i = 0; i < m_accounts.size(); ++i)
     {
       const Rect rect = cardRect(i + 1);
       m_accountRects.push_back(rect);
       const std::string user = m_accounts[i];
       Host().Focus().Add("account-card-" + user, rect, true, [this, user]() { Activate(user); },
-                         {}, -1.0f, {}, false, style::focusZoomSmall);
-      // 官方 `tv_account_login`：只在卡片聚焦时显示的动作按钮（当前账号「退出登录」/其它「切换到该账号」）。
-      // 注册成卡片的子项 —— 卡片聚焦时 DOWN 进入；子项有焦点时父项 IsFocused 仍为 true，卡片不会闪。
-      if (Host().Focus().IsFocused("account-card-" + user))
-      {
-        Host().Focus().AddChild("account-action-" + user, ActionRect(rect, user == m_current),
-                                "account-card-" + user, [this, user]() { Activate(user); },
-                                -1.0f, style::focusZoomSmall);
-      }
+                         {}, -1.0f, "account-cards", false, style::focusZoomSmall);
     }
     // 进入时把焦点落在当前账号卡上（官方 `rlUserList.requestFocus()` + 选中第 1 位）。
     // 账号列表是异步填充的，所以等它至少有一张卡再落焦点。
     if (m_autoFocus && !m_accounts.empty())
     {
       m_autoFocus = false;
-      const std::string current =
-          std::find(m_accounts.begin(), m_accounts.end(), m_current) != m_accounts.end()
-              ? m_current
-              : m_accounts.front();
+      const std::string existing = FindAccountName(m_accounts, m_current);
+      const std::string current = existing.empty() ? m_accounts.front() : existing;
       Host().Focus().SetFocusById("account-card-" + current);
     }
 
@@ -249,9 +342,29 @@ public:
     {
       // 官方 `dialog_logout.xml`：534 宽、24 圆角、2dp #26FFFFFF；两枚 26sp / 68 高胶囊按钮，
       // 聚焦才白底 + 1.04 缩放（ZOOM_FACTOR_XXSMALL），默认焦点在「移除」。
-      const Rect card = DialogRect();
-      m_dialogPrimaryRect = Rect{card.x + 32.0f, card.y + 200.0f, card.w - 64.0f, 68.0f};
-      m_dialogSecondaryRect = Rect{card.x + 32.0f, card.y + 274.0f, card.w - 64.0f, 68.0f};
+      // 高度/位置由内容实测撑开并垂直居中（不再写死 534×420 与内部偏移）；矩形存成员，
+      // RenderDialog 与 AddModal / FocusZoomScope 共用同一份，焦点框与绘制不会错位。
+      const TextStyle titleStyle = Text(24.0f, style::textDesc);
+      const TextStyle hintStyle = Text(28.0f, style::textTitle, style::weightBold);
+      const float titleH =
+          std::max(tm.MeasureText(L"移除账号", titleStyle).h,
+                   titleStyle.size * titleStyle.lineSpacing);
+      const float hintH =
+          std::max(tm.MeasureText(L"确定移除 " + Wide(m_dialogUser) + L" 账号？", hintStyle).h,
+                   hintStyle.size * hintStyle.lineSpacing);
+      const float cardH = kDialogPad + titleH + kTitleHintGap + hintH + kHintActionGap +
+                          kDialogBtnH + kDialogBtnGap + kDialogBtnH + kDialogPad;
+      const float cardX = (kDesignWidth - kDialogW) * 0.5f;
+      const float cardY = (kDesignHeight - cardH) * 0.5f;
+      m_dialogCardRect = Rect{cardX, cardY, kDialogW, cardH};
+      const float innerX = cardX + kDialogPad;
+      const float innerW = kDialogW - 2.0f * kDialogPad;
+      m_dialogTitleRect = Rect{innerX, cardY + kDialogPad, innerW, titleH};
+      m_dialogHintRect = Rect{innerX, m_dialogTitleRect.Bottom() + kTitleHintGap, innerW, hintH};
+      m_dialogPrimaryRect = Rect{innerX, m_dialogHintRect.Bottom() + kHintActionGap, innerW,
+                                 kDialogBtnH};
+      m_dialogSecondaryRect = Rect{innerX, m_dialogPrimaryRect.Bottom() + kDialogBtnGap, innerW,
+                                   kDialogBtnH};
       Host().Focus().AddModal("account-dialog-primary", m_dialogPrimaryRect, true,
                               [this]() { ConfirmDialog(); }, {}, -1.0f, {}, false,
                               style::focusZoomXXSmall);
@@ -264,9 +377,17 @@ public:
   void Render(ScreenContext&, RenderFrame& rf) override
   {
     IDrawContext& dc = rf.Draw();
-    // 焦点在「非当前账号」卡/按钮上时，服务器行右侧显示官方操作提示（当前账号不显示）。
-    const std::string focusedUser = AccountFromFocusId(Host().Focus().FocusedId());
-    m_hintUser = (!focusedUser.empty() && focusedUser != m_current) ? focusedUser : std::string();
+    // 焦点在「非当前账号」卡上时，服务器行右侧显示官方操作提示（当前账号不显示）。
+    const std::string focusedId = Host().Focus().FocusedId();
+    const std::string focusedUser = AccountFromFocusId(focusedId);
+    m_hintUser =
+        (!focusedUser.empty() && !SameUser(focusedUser, m_current)) ? focusedUser : std::string();
+    // 右下角手柄提示条按焦点状态切换（弹窗/状态条期间不画，提示失效或会与 toast 重叠）。
+    m_hintState = HintState::Default;
+    if (focusedId == "account-switch")
+      m_hintState = HintState::Switch;
+    else if (!focusedUser.empty())
+      m_hintState = SameUser(focusedUser, m_current) ? HintState::Current : HintState::Other;
     dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent1);
     TextStyle title = Text(48.0f, color::textProse);
     dc.DrawText(L"账号管理", Rect{96.0f, 96.0f, 600.0f, 64.0f}, title);
@@ -290,14 +411,14 @@ public:
     if (!m_hintUser.empty())
     {
       TextStyle hint = Text(36.0f, style::textDesc, 400.0f, HAlign::Right, VAlign::Middle);
-      dc.DrawText(L"长按【OK 键】移除账号", Rect{1000.0f, 222.0f, 774.0f, 52.0f}, hint);
+      dc.DrawText(L"长按【A 键】移除账号", Rect{1000.0f, 222.0f, 774.0f, 52.0f}, hint);
     }
 
     for (size_t i = 0; i < m_accountRects.size() && i < m_accounts.size(); ++i)
       DrawAccountCard(dc, m_accounts[i], m_accountRects[i]);
     DrawAddCard(dc, m_addRect);
 
-
+    if (!m_dialogOpen && m_status.empty()) DrawHintBar(dc, rf);
 
     if (!m_status.empty())
     {
@@ -311,46 +432,28 @@ public:
 
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
-    // A/Enter 的短按/长按互斥状态机（对齐官方 W1.f 短按 / W1.a 长按）。
+    // A/Enter 的短按/长按互斥（对齐官方 W1.f 短按 / W1.a 长按），由框架 LongPressGesture 统一：
     // KeyDown 先于焦点激活到达本屏（host 对未消费的 KeyDown 会当帧 ActivateFocus），
     // 因此卡片上的 KeyDown 必须消费并自行在 KeyUp 补发短按，否则长按判定会被短按激活吞掉。
     if (ev.key == Key::A || ev.key == Key::Enter)
     {
-      // KeyUp 的复位无条件执行：长按到点可能已在 Frame 里弹出对话框（m_dialogOpen 变 true），
-      // 不能再被下面的「无对话框」门控跳过，否则按压状态会残留到下一次按键。
-      if (ev.kind == InputKind::KeyUp && m_pressArmed)
+      // 对话框打开时不再起新手势（此时的新 DOWN 应交给 host 激活模态主按钮）；
+      // 已在按住中的手势仍由手势对象接管到配对 KeyUp / 合成 KeyUp，确保状态复位。
+      const bool canStart = !m_dialogOpen;
+      const std::string user = AccountFromFocusId(Host().Focus().FocusedId());
+      const LongPressGesture::Action action =
+          m_press.OnInput(ev, canStart && !user.empty(), user);
+      switch (action)
       {
-        const std::string pressed = m_pressUser;
-        const bool longFired = m_pressLongFired;
-        m_pressArmed = false;
-        m_pressLongFired = false;
-        m_pressUser.clear();
-        m_pressHeld = 0.0;
-        // 长按已在到点时立即执行（或当前账号长按被官方语义吞掉），抬手不得再补短按。
-        if (!longFired && !m_dialogOpen) Activate(pressed);
+      case LongPressGesture::Action::None:
+        break;
+      case LongPressGesture::Action::Swallowed:
+        return true;
+      case LongPressGesture::Action::Tap:
+        if (!m_dialogOpen) Activate(m_press.Target());
         return true;
       }
-      if (ev.kind == InputKind::KeyDown)
-      {
-        // 一次按压还没收到配对 KeyUp：系统重复 DOWN、或 InputSource 在 1500ms 后因 KeyUp 丢失
-        // 过期重放的 DOWN，都必须吞掉。否则长按已弹出模态框时，重放 DOWN 会因本屏不消费而落到
-        // host 的 ActivateFocus，在用户未二次确认前误触「移除/退出」主按钮。
-        if (m_pressArmed) return true;
-        if (!m_dialogOpen)
-        {
-          const std::string user = AccountFromFocusId(Host().Focus().FocusedId());
-          if (!user.empty())
-          {
-            // 锁定按下时的目标：按住期间焦点变化也不改写删除/切换对象。
-            m_pressUser = user;
-            m_pressHeld = 0.0;
-            m_pressArmed = true;
-            m_pressLongFired = false;
-            return true;
-          }
-        }
-        // 对话框打开且是上一按压已结束后的全新 DOWN：不消费，交给 host 激活模态主按钮。
-      }
+      // 对话框打开且是上一按压已结束后的全新 DOWN：不消费，交给 host 激活模态主按钮。
     }
     // X 是我们自加的手柄快捷入口（官方无 X 手势，遥控器也没有该键）：只对非当前账号打开
     // 移除框。当前账号的正确出口是短按 → Logout（成对清会话+删簿记），不能用只删簿记的 Remove。
@@ -359,7 +462,7 @@ public:
       const std::string user = AccountFromFocusId(Host().Focus().FocusedId());
       if (!user.empty())
       {
-        if (user != m_current) OpenDialog(DialogKind::Remove, user);
+        if (!SameUser(user, m_current)) OpenDialog(DialogKind::Remove, user);
         return true;
       }
     }
@@ -367,20 +470,18 @@ public:
   }
 
   // 按住计时由帧推进（而非墙钟睡眠）：离线自测可用一次大 dt 确定性触发长按。
-  // 按压态保留到配对 KeyUp（见 OnInput）：armed 期间 InputSource 因 1500ms 丢 UP 过期而重放的
-  // DOWN 也必须被吞，否则会在用户仍按住时落到 host 的 ActivateFocus 误确认破坏性对话框。
+  // 手势对象在 KeyUp / InputSource 合成 KeyUp 之前一直保持按下态：其间重复 DOWN 一律被吞，
+  // 不会在用户仍按住时落到 host 的 ActivateFocus 误确认破坏性对话框（issue #68）。
   void UpdatePress(double dtSeconds)
   {
-    if (!m_pressArmed || m_pressLongFired || m_dialogOpen) return;
-    m_pressHeld += dtSeconds;
-    if (m_pressHeld < kLongPressSeconds) return;
-    m_pressLongFired = true;
-    const std::string user = m_pressUser;
+    if (m_dialogOpen) return;
+    if (!m_press.Frame(dtSeconds)) return;
+    const std::string user = m_press.Target();
     if (user.empty()) return;
     FnTv::Log("UI 账号：长按 %s（当前=%s）", user.c_str(), m_current.c_str());
     // 官方 W1.a：非当前账号弹移除确认（确认只删本地簿记）；当前账号长按无动作，
     // 仅靠 longFired 吞掉本次抬手，避免又触发短按 Logout。
-    if (user != m_current) OpenDialog(DialogKind::Remove, user);
+    if (!SameUser(user, m_current)) OpenDialog(DialogKind::Remove, user);
   }
 
   bool OnBack(ScreenContext&) override
@@ -392,13 +493,24 @@ public:
 
   std::string DebugState() const override
   {
-    // m_hintUser 由 Render 按当前焦点刷新：仅当焦点在非当前账号卡/按钮上时为该账号。
+    // m_hintUser 由 Render 按当前焦点刷新：仅当焦点在非当前账号卡上时为该账号。
     const char* kind = m_dialogKind == DialogKind::Remove ? "remove" : "logout";
+    char card[64] = {};
+    char title[64] = {};
+    char hintRect[64] = {};
+    snprintf(card, sizeof(card), "%.1f,%.1f,%.1f,%.1f", m_dialogCardRect.x, m_dialogCardRect.y,
+             m_dialogCardRect.w, m_dialogCardRect.h);
+    snprintf(title, sizeof(title), "%.1f,%.1f,%.1f,%.1f", m_dialogTitleRect.x, m_dialogTitleRect.y,
+             m_dialogTitleRect.w, m_dialogTitleRect.h);
+    snprintf(hintRect, sizeof(hintRect), "%.1f,%.1f,%.1f,%.1f", m_dialogHintRect.x,
+             m_dialogHintRect.y, m_dialogHintRect.w, m_dialogHintRect.h);
     return "accounts=" + std::to_string(m_accounts.size()) + " current=" + m_current +
            " server=" + m_serverName + " admin=" + (m_admin ? "1" : "0") +
            " dialog=" + (m_dialogOpen ? "1" : "0") + " kind=" + kind + " dlguser=" +
-           m_dialogUser + " hint=" + m_hintUser + " armed=" + (m_pressArmed ? "1" : "0") +
-           " longfired=" + (m_pressLongFired ? "1" : "0");
+           m_dialogUser + " hint=" + m_hintUser + " hintstate=" + HintStateName(m_hintState) +
+           " dlgcard=" + card + " dlgtitle=" + title + " dlghint=" + hintRect +
+           " armed=" + (m_press.Active() ? "1" : "0") +
+           " longfired=" + (m_press.LongFired() ? "1" : "0");
   }
 
 private:
@@ -425,7 +537,7 @@ private:
   // 都不弹确认框（旧实现给切换也套了移除文案的确认框，是 #66 的缺陷）。
   void Activate(std::string const& user)
   {
-    if (user == m_current)
+    if (SameUser(user, m_current))
       OpenDialog(DialogKind::Logout, user);
     else
       SwitchAccount(user);
@@ -443,6 +555,7 @@ private:
     m_dialogOpen = true;
     m_dialogKind = kind;
     m_dialogUser = user;
+    // 打开者只可能是卡片（卡内动作按钮不再参与焦点），取消后 PopModal 会回到原焦点项。
     // 官方 LogoutDialog 是独立 Dialog 窗口：打开后账号卡不可聚焦，B 只关对话框。
     Host().Focus().PushModal("account-confirm");
     Host().Focus().SetFocusById("account-dialog-primary");
@@ -452,7 +565,11 @@ private:
   {
     m_dialogOpen = false;
     Host().Focus().PopModal();
-    if (!m_dialogUser.empty()) Host().Focus().SetFocusById("account-card-" + m_dialogUser);
+    // 回打开者：优先列表里该账号的原名（大小写可能与 m_dialogUser 不同），
+    // 卡片不存在时退回 m_dialogUser。
+    const std::string cardName = FindAccountName(m_accounts, m_dialogUser);
+    const std::string target = cardName.empty() ? m_dialogUser : cardName;
+    if (!target.empty()) Host().Focus().SetFocusById("account-card-" + target);
   }
 
   void ConfirmDialog()
@@ -601,9 +718,8 @@ private:
 
   void DrawAccountCard(IDrawContext& dc, std::string const& user, Rect const& rect)
   {
-    const bool current = (user == m_current);
+    const bool current = SameUser(user, m_current);
     const bool focused = Host().Focus().IsFocused("account-card-" + user);
-    const bool actionFocused = Host().Focus().IsFocused("account-action-" + user);
     // 官方 `C1951ob0`：聚焦时整卡（含边框）放到 1.10，150ms AccelerateDecelerate。
     FocusZoomScope zoom(dc, Host().Focus(), "account-card-" + user, rect);
     dc.FillRoundedRect(rect, 24.0f, style::fillFill2);
@@ -611,7 +727,9 @@ private:
                          focused ? style::borderBorder4 : style::borderBorder1);
     // 官方是纵向 packed 链、整体居中：头像圆 142（图标 66 + 内边距 38×2）→ 26 → 名字 → 4 → 账号类型。
     // 「当前账号」只有当前账号卡上有（官方 `tv_account_type` 对其它账号 gone），链短 38。
-    const bool showAction = focused; // 卡片聚焦（或卡内按钮聚焦）时才出现
+    // 卡内动作按钮（tv_account_login）只在卡片聚焦时显示，是视觉提示而不单独拿焦点
+    // （issue #70：每张卡只有一个动作，上下键不应进入按钮）。
+    const bool showAction = focused;
     const float chainH = 142.0f + 26.0f + 52.0f + (current ? 4.0f + 34.0f : 0.0f) +
                          (showAction ? 26.0f + 60.0f : 0.0f);
     const float top = rect.y + (rect.h - chainH) * 0.5f;
@@ -638,13 +756,11 @@ private:
     }
     if (showAction)
     {
-      // 官方 `tv_account_login`：26sp 白底黑字、圆角 100、220×60。按钮自己聚焦时加粗并放大 1.10。
+      // 官方 `tv_account_login`：26sp 白底黑字、圆角 100、220×60（与卡同缩放，不再单独放大/加粗）。
       const Rect button = ActionRect(rect, current);
-      FocusZoomScope actionZoom(dc, Host().Focus(), "account-action-" + user, button);
       dc.FillRoundedRect(button, 50.0f, style::bgTabFocus);
-      TextStyle text = Text(26.0f, style::textTitleFix,
-                            actionFocused ? style::weightBold : style::weightRegular,
-                            HAlign::Center, VAlign::Middle);
+      TextStyle text = Text(26.0f, style::textTitleFix, style::weightRegular, HAlign::Center,
+                            VAlign::Middle);
       dc.DrawText(current ? L"退出登录" : L"切换到该账号", button, text);
     }
   }
@@ -655,6 +771,10 @@ private:
     const bool focused = Host().Focus().IsFocused("account-add");
     FocusZoomScope zoom(dc, Host().Focus(), "account-add", rect); // 官方同一套 1.10 缩放
     dc.FillRoundedRect(rect, 24.0f, style::fillFill2);
+    // 官方 `item_account_manager` 根背景 `bg_border_24` 对「添加用户」卡同样生效：
+    // 常态 2dp border_border_1，聚焦 4dp border_border_4（与账号卡同一套描边规则，issue #70）。
+    dc.StrokeRoundedRect(rect, 24.0f, focused ? 4.0f : 2.0f,
+                         focused ? style::borderBorder4 : style::borderBorder1);
     // 官方 `iv_add_user` 143×143（`ic_add_video_server`：灰圆底 + 白色加号）→ 48 → 32sp 粗体「添加用户」，
     // 整链 packed 居中。清单里没有那张 mipmap，用同尺寸圆底 + 66sp 加号复现（形状一致、无位图依赖）。
     const float chainH = 143.0f + 48.0f + 44.0f;
@@ -668,28 +788,109 @@ private:
     dc.DrawText(L"添加用户", Rect{rect.x, top + 143.0f + 48.0f, rect.w, 44.0f}, label);
   }
 
-  static Rect DialogRect() { return Rect{(kDesignWidth - 534.0f) * 0.5f, 330.0f, 534.0f, 420.0f}; }
+  // 右下角手柄提示条：不可聚焦、无底板（纯展示）；右侧锚定，从右往左排。
+  void DrawHintBar(IDrawContext& dc, TextMetrics& tm)
+  {
+    struct Row
+    {
+      HintItem item;
+      std::wstring label;
+      float labelW = 0.0f;
+      Rect badge{};
+      Rect text{};
+    };
+    const TextStyle labelStyle =
+        Text(26.0f, style::textDesc, style::weightRegular, HAlign::Left, VAlign::Middle,
+             Overflow::Clip);
+    const HintList hint = HintItems(m_hintState);
+    std::vector<Row> rows;
+    rows.reserve(hint.count);
+    float totalW = 0.0f;
+    for (size_t i = 0; i < hint.count; ++i)
+    {
+      Row row;
+      row.item = hint.items[i];
+      row.label = row.item.label;
+      row.labelW = tm.MeasureText(row.label, labelStyle).w;
+      totalW += kHintBadge + kHintBadgeGap + row.labelW;
+      rows.push_back(std::move(row));
+    }
+    if (rows.size() > 1) totalW += kHintItemGap * static_cast<float>(rows.size() - 1);
+    const float rowY = kHintBottom - kHintRowH;
+    const float badgeY = rowY + (kHintRowH - kHintBadge) * 0.5f;
+    float x = kHintRight - totalW;
+    for (Row& row : rows)
+    {
+      row.badge = Rect{x, badgeY, kHintBadge, kHintBadge};
+      row.text = Rect{x + kHintBadge + kHintBadgeGap, rowY, row.labelW, kHintRowH};
+      x = row.text.Right() + kHintItemGap;
+    }
+    for (Row const& row : rows)
+    {
+      char const* asset = nullptr;
+      switch (row.item.key)
+      {
+      case HintKey::A: asset = kAssetGamepadA; break;
+      case HintKey::B: asset = kAssetGamepadB; break;
+      case HintKey::X: asset = kAssetGamepadX; break;
+      case HintKey::Arrows: asset = kAssetGamepadArrows; break;
+      }
+      auto bitmap = asset ? Asset(Host().Context(), asset) : nullptr;
+      if (bitmap)
+      {
+        dc.DrawBitmap(bitmap, row.badge, Rect{}, 1.0f);
+      }
+      else
+      {
+        // 资源缺失（包内缺图/自测替身）时画几何兜底，保证提示条仍可读：
+        // 方向用深色圆底 + 官方 icon.ttf 的左右箭头（U+E868）；ABX 用彩色圆 + 白色字母。
+        if (row.item.key == HintKey::Arrows)
+        {
+          dc.FillRoundedRect(row.badge, 20.0f, style::popBg);
+          IconStyle arrow;
+          arrow.size = 24.0f;
+          arrow.color = style::textTitle;
+          dc.DrawIcon(L"\uE868", row.badge, arrow);
+        }
+        else
+        {
+          const Color fill = row.item.key == HintKey::A   ? Color::FromBytes(0x10, 0x7C, 0x10)
+                             : row.item.key == HintKey::B ? Color::FromBytes(0xE8, 0x11, 0x23)
+                                                          : Color::FromBytes(0x00, 0x78, 0xD7);
+          dc.FillRoundedRect(row.badge, 20.0f, fill);
+          wchar_t const* letter = row.item.key == HintKey::A   ? L"A"
+                                  : row.item.key == HintKey::B ? L"B"
+                                                               : L"X";
+          TextStyle glyph = Text(26.0f, style::textTitle, style::weightBold, HAlign::Center,
+                                 VAlign::Middle);
+          dc.DrawText(letter, row.badge, glyph);
+        }
+      }
+      dc.DrawText(row.label, row.text, labelStyle);
+    }
+  }
 
   void RenderDialog(IDrawContext& dc)
   {
     dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::dialogScrim);
-    const Rect card = DialogRect();
+    const Rect& card = m_dialogCardRect;
+    if (card.IsEmpty()) return;
     // 官方对话框底是 `bg_pop_1`（不透明 #2F3035）：用 90% 的浮条色会让下面的卡片透出来。
-    dc.FillRoundedRect(card, 24.0f, style::popBg);
-    dc.StrokeRoundedRect(card, 24.0f, 2.0f, style::borderBorder1);
+    dc.FillRoundedRect(card, kDialogRadius, style::popBg);
+    dc.StrokeRoundedRect(card, kDialogRadius, 2.0f, style::borderBorder1);
     // 官方 `dialog_logout.xml`：24sp 小标题「移除账号」+ 28sp 加粗「确定移除 %s 账号？」，
     // 两枚 26sp / 68 高胶囊按钮（`tv_exit` / `tv_canle`）。按钮未聚焦时没有底色
     // （XML 只配了 `stv_bg_color_focus`），聚焦才是白底黑字 + 1.04 缩放。
-    TextStyle caption = Text(24.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Top);
-    dc.DrawText(L"移除账号", Rect{card.x, card.y + 32.0f, card.w, 34.0f}, caption);
+    // 矩形全部来自 Layout 存下的成员（与焦点/缩放同一份），这里不重新计算坐标。
+    TextStyle caption = Text(24.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+    dc.DrawText(L"移除账号", m_dialogTitleRect, caption);
     TextStyle hint = Text(28.0f, style::textTitle, style::weightBold, HAlign::Center,
-                          VAlign::Top);
-    dc.DrawText(L"确定移除 " + Wide(m_dialogUser) + L" 账号？",
-                Rect{card.x + 32.0f, card.y + 96.0f, card.w - 64.0f, 44.0f}, hint);
+                          VAlign::Middle);
+    dc.DrawText(L"确定移除 " + Wide(m_dialogUser) + L" 账号？", m_dialogHintRect, hint);
     const auto drawButton = [&](Rect const& rect, char const* id, wchar_t const* label) {
       const bool focused = Host().Focus().IsFocused(id);
       FocusZoomScope zoom(dc, Host().Focus(), id, rect);
-      if (focused) dc.FillRoundedRect(rect, 50.0f, style::bgTabFocus);
+      if (focused) dc.FillRoundedRect(rect, kDialogBtnRadius, style::bgTabFocus);
       TextStyle text = Text(26.0f, focused ? style::textTitleFix : color::textProse, 400.0f,
                             HAlign::Center, VAlign::Middle);
       dc.DrawText(label, rect, text);
@@ -720,13 +921,16 @@ private:
   double m_statusSeconds = 0.0;
   Rect m_switchRect{};
   Rect m_addRect{};
-  // A/Enter 按住互斥状态机（见 OnInput/UpdatePress）。
-  std::string m_pressUser;
-  double m_pressHeld = 0.0;
-  bool m_pressArmed = false;
-  bool m_pressLongFired = false;
+  // A/Enter 短按/长按互斥（框架统一组件，见 OnInput/UpdatePress）。
+  LongPressGesture m_press;
+  // 对话框布局矩形：Layout 按内容实测高度算一次，RenderDialog 与 AddModal 共用。
+  Rect m_dialogCardRect{};
+  Rect m_dialogTitleRect{};
+  Rect m_dialogHintRect{};
   Rect m_dialogPrimaryRect{};
   Rect m_dialogSecondaryRect{};
+  // 右下角提示条状态（Render 按焦点刷新，供 DebugState/自测）。
+  HintState m_hintState = HintState::Default;
 };
 
 UI_REGISTER_SCREEN("account", AccountScreen, false);

@@ -173,7 +173,8 @@ public:
   {
     // 契约只给 host+user；C# AccountStore 还要 token。只有「当前会话正是这个账号」时
     // 才拿得到 token，其它情况忽略（不写一条永远无法探测的坏记录）。
-    if (!ui::SameHost(m_session.Host(), host) || m_session.User() != user ||
+    // 账号名按 SameUser（忽略大小写）比较，与 AccountStore 去重口径一致（issue #68）。
+    if (!ui::SameHost(m_session.Host(), host) || !ui::SameUser(m_session.User(), user) ||
         m_session.Token().empty())
       return;
     m_store.Add(ToBaseUrl(host), user, m_session.Token(), false);
@@ -198,7 +199,8 @@ public:
     const std::string wanted = StripScheme(host);
     for (auto const& entry : m_store.Load())
     {
-      if (ui::SameHost(entry.host, wanted) && entry.user == user) return entry.token;
+      if (ui::SameHost(entry.host, wanted) && ui::SameUser(entry.user, user))
+        return entry.token;
     }
     return {};
   }

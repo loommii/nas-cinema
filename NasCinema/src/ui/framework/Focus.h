@@ -72,9 +72,6 @@ struct FocusEntry
   float zoom = 1.0f;
   // 放大动画的时长与曲线（官方首页与 Leanback 页不同，见 ZoomTiming）。
   ZoomTiming zoomTiming = ZoomTiming::Leanback;
-  // 父项 id（空 = 顶层）。卡片内动作按钮这类「只在父项聚焦时才有意义」的子项：
-  // 只能从父项按 DOWN 进入、其它方向先回父项；不参与行的几何竞争。
-  std::string parent;
 };
 
 class FocusManager
@@ -101,11 +98,6 @@ public:
   void PushModal(std::string_view id);
   void PopModal();
   bool HasModal() const { return !m_modalScopes.empty(); }
-  // 子项：只在父项聚焦时可用（卡片内「退出登录」这类按钮）。
-  // 父项聚焦时按 DOWN 进入子项；子项上按 UP/LEFT/RIGHT 先回父项；子项不参与行的几何搜索。
-  // 父项存在子项时 `IsFocused(父项)` 仍为 true（对齐 Android：子项有焦点时父项也是 focused）。
-  void AddChild(std::string id, Rect rect, std::string parentId, std::function<void()> activate,
-                float ringRadius = -1.0f, float zoom = 1.0f);
   void AddControl(Control& control);
   // 帧内所有注册完成后调用：解析焦点（优先 pending id → 保持原焦点 → 第一个可用项）。
   void EndFrame();

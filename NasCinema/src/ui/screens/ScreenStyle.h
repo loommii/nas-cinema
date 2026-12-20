@@ -172,5 +172,11 @@ inline constexpr char const* kAssetPlayerError = "Assets/fn/player_error.png";
 // 播放器抽屉列表的「已选中」勾（官方 mipmap `player_icon_selected`，148px = 37dp；
 // `item_routine_resolution.xml` 按 32dp 用，选中态由 `TrimListTile` 的 check 模式显示）。
 inline constexpr char const* kAssetSelectedCheck = "Assets/fn/player_icon_selected.png";
+// 账号管理页手柄提示条的 ABXY / 方向徽标：Fluent UI System Icons（MIT，© Microsoft Corporation）
+// 20×20 filled 图标预渲染为 80px PNG（色已烘入；许可证与来源见 Assets/fn/FluentUI-Icons-LICENSE.txt）。
+inline constexpr char const* kAssetGamepadA = "Assets/fn/gamepad_a.png";
+inline constexpr char const* kAssetGamepadB = "Assets/fn/gamepad_b.png";
+inline constexpr char const* kAssetGamepadX = "Assets/fn/gamepad_x.png";
+inline constexpr char const* kAssetGamepadArrows = "Assets/fn/gamepad_arrows.png";
 
 } // namespace ui::screens

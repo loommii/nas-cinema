@@ -159,7 +159,9 @@ Xbox Series 实机验证；One 系列与 4K60 未实机验证。
 
 - [飞牛影视（fnOS）](https://www.fnnas.com/) —— 官方 APK 提供了接口语义与全部视觉基准
 - [Kodi](https://kodi.tv/) —— 播放层（`NasCinema/src/kodi/`）移植自 Kodi 21.1-Omega
-- Microsoft —— UWP / MSBuild / Device Portal 文档；Xbox 系统虚拟键盘与 D2D 渲染平台事实
+- Microsoft —— UWP / MSBuild / Device Portal 文档；Xbox 系统虚拟键盘与 D2D 渲染平台事实；
+  手柄提示图标来自 [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons)（MIT，© Microsoft Corporation，
+  许可证见 `NasCinema/Assets/fn/FluentUI-Icons-LICENSE.txt`）
 
 # License
 

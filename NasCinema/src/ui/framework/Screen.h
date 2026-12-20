@@ -114,8 +114,9 @@ public:
 
   // 返回 true = 已消费。分发顺序（见 UiHostImpl::Dispatch）：文本输入最前；A/Enter、方向键、
   // B 都是屏的 OnInput 先拿到，未消费再走框架（A 激活焦点、方向键移焦点、B 层级返回）；
-  // X/Y/Menu/View 等其余键只交给屏。屏可在 A 的 KeyDown 消费事件并自行实现短按/长按互斥
-  // （账号页即如此：否则 KeyDown 未消费会被框架当帧 ActivateFocus，长按永远走不到）。
+  // X/Y/Menu/View 等其余键只交给屏。屏要做 A/Enter 的短按/长按互斥，用 framework/LongPressGesture：
+  // 在 KeyDown 就消费事件并锁定目标，在它返回 Tap 时自行补发激活（账号页、播放页字幕行即如此；
+  // 否则 KeyDown 未消费会被框架当帧 ActivateFocus，长按永远走不到）。
   virtual bool OnInput(ScreenContext& ctx, InputEvent const& ev)
   {
     (void)ctx;
