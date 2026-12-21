@@ -3,6 +3,12 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-21（启动校验屏加载转圈，issue #77）`IDrawContext` 追加可选旋转 `PushRotate/PopRotate`**
+  - 新增 `PushRotate(float radians, Point const& origin)` 与 `PopRotate()`，均带空默认实现：
+    启动校验屏加载态要让官方 `ic_loading` 旋转，而 `PushTransform` 只做平移+缩放。
+  - 实现方影响：`backend/d2d/D2DDrawContext`（`Matrix3x2F::Rotation` 叠在设计画布空间）与
+    `host/UiHostImpl` 的 `DrawProxy` 转发；其它桩不覆写也保持原行为。
+
 - **2026-12-20（输入框架债，issue #68）`InputEvent` 补 `synthetic`；`UiTypes.h` 补 `SameUser`；新增 `framework/LongPressGesture.h`**
   - `IInputSource.h`：`InputEvent` 追加 `bool synthetic = false`。非重复键的 KeyUp 丢失时，
     `InputSource` 在按住过期（1500 ms，可配置）后向队列补发一条该键的 `KeyUp` 并置 `synthetic=true`。

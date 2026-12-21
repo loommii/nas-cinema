@@ -350,8 +350,7 @@ public:
     else if (!m_dialogOpen)
     {
       // 相机是焦点单调序号的纯函数；HandleRailDirection 负责推进序号与滑动窗口。
-      m_railScroll.Aim(RailTargetForOrdinal(m_railOrdinal), kRailViewportWidth, m_railClock,
-                      ScrollCurve::Quint);
+      m_railScroll.Aim(RailTargetForOrdinal(m_railOrdinal), m_railClock, ScrollCurve::Quint);
     }
     m_railScroll.Step(m_railClock);
     // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）。

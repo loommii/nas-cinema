@@ -169,6 +169,10 @@ inline constexpr char const* kAssetSeekForward = "Assets/fn/player_icon_forward.
 inline constexpr char const* kAssetPausePlay = "Assets/fn/player_icon_play_big.png";
 // 播放器错误页的图标（官方 mipmap `ic_player_error2`，280dp）。
 inline constexpr char const* kAssetPlayerError = "Assets/fn/player_error.png";
+// 启动校验屏：网络不可用图标（官方 mipmap `ic_net_unavailable`，`dialog_net_unavailable.xml`
+// 按 180dp 用，启动屏按 160dp）与加载转圈（官方 mipmap `ic_loading`，启动屏按 96dp 旋转）。
+inline constexpr char const* kAssetNetUnavailable = "Assets/fn/net_unavailable.png";
+inline constexpr char const* kAssetLoading = "Assets/fn/loading.png";
 // 播放器抽屉列表的「已选中」勾（官方 mipmap `player_icon_selected`，148px = 37dp；
 // `item_routine_resolution.xml` 按 32dp 用，选中态由 `TrimListTile` 的 check 模式显示）。
 inline constexpr char const* kAssetSelectedCheck = "Assets/fn/player_icon_selected.png";

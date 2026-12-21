@@ -54,6 +54,10 @@ public:
   // 在当前坐标系上再叠加「平移 + 等比缩放」；用于作品墙滚动、卡片缩放
   virtual void PushTransform(float translateX, float translateY, float scale, Point const& origin) = 0;
   virtual void PopTransform() = 0;
+  // 在当前坐标系上绕 origin 旋转 radians（正 = 顺时针，设计画布坐标）。只给「旋转加载环」这类
+  // 位图/矢量自转用；PushTransform 保持纯平移+缩放，不把它扩成通用仿射变换。
+  virtual void PushRotate(float radians, Point const& origin) { (void)radians; (void)origin; }
+  virtual void PopRotate() {}
   // 整层透明度（转场淡入用）：作用域内所有图元的 alpha 再乘 opacity（0..1），可嵌套相乘
   virtual void PushOpacity(float opacity) = 0;
   virtual void PopOpacity() = 0;

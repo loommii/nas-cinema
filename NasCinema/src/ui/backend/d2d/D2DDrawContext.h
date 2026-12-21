@@ -70,6 +70,8 @@ public:
   void PopClip() override;
   void PushTransform(float translateX, float translateY, float scale, Point const& origin) override;
   void PopTransform() override;
+  void PushRotate(float radians, Point const& origin) override;
+  void PopRotate() override;
   void PushOpacity(float opacity) override;
   void PopOpacity() override;
 

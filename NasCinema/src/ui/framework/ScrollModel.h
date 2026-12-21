@@ -32,7 +32,7 @@ struct ScrollModel
   float viewportExtent = 0.0f;
   float contentExtent = 0.0f;
 
-  // 动画复用 `ScrollAnim`（官方时长公式 + 曲线），别在这里另写一条缓动：
+  // 动画复用 `ScrollAnim`（时长公式 + 曲线），别在这里另写一条缓动：
   // 列表竖滚的曲线是 `DecelerateInterpolator(2.0)`，见 ScrollAnim.h 头注释。
   ScrollAnim anim;
   double clock = 0.0;
@@ -56,7 +56,7 @@ struct ScrollModel
 
   void SetTarget(float value)
   {
-    anim.Aim(std::clamp(value, 0.0f, MaxOffset()), viewportExtent, clock, ScrollCurve::Quad);
+    anim.Aim(std::clamp(value, 0.0f, MaxOffset()), clock, ScrollCurve::Quad);
     Sync();
   }
 
@@ -69,6 +69,13 @@ struct ScrollModel
     if (itemStart < target) SetTarget(itemStart);
     else if (itemStart + itemSize > target + viewportExtent)
       SetTarget(itemStart + itemSize - viewportExtent);
+  }
+
+  // 立即完成进行中的滚动动画：自测/截图前用（等价 FocusManager::FinishAnimations）。
+  void Finish()
+  {
+    anim.Finish();
+    Sync();
   }
 
   // 每帧推进。调用方必须在 Frame 里调；不调的话 offset 永远停在旧值，滚动等于没写。
