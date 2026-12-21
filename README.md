@@ -5,6 +5,9 @@
   <b>NAS 影院</b> —— 连上家里的 NAS，好片开场。兼容 <a href="https://www.fnnas.com/">飞牛影视（fnOS）</a> 媒体服务器
 </p>
 <p align="center">
+  <b>官网</b>：<a href="https://loommii.github.io/nas-cinema/zh/">中文</a> | <a href="https://loommii.github.io/nas-cinema/">English</a>
+</p>
+<p align="center">
 <b><a href="#产品介绍">产品介绍</a></b>
 |
 <b><a href="#安装">安装</a></b>
