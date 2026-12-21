@@ -362,8 +362,8 @@ public:
     // Aim 对「目标未变」是空操作，不会重启动画。
     const int index = CardIndexOf(focused);
     if (index >= 0 && m_panel == PanelKind::None)
-      m_scroll.Aim(m_grid.TargetOffset(static_cast<size_t>(index), m_cards.size()), kDesignHeight,
-                   m_clock, ScrollCurve::Quad);
+      m_scroll.Aim(m_grid.TargetOffset(static_cast<size_t>(index), m_cards.size()), m_clock,
+                   ScrollCurve::Quad);
     m_scroll.Step(m_clock);
     m_scroll.Clamp(m_grid.ContentHeight(m_cards.size()), kDesignHeight);
 

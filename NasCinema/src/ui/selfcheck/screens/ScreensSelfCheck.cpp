@@ -487,11 +487,28 @@ void RenderOnly(UiHostImpl& host, d2d::CDrawContext& drawContext,
 }
 
 void Step(UiHostImpl& host, InputSource& input, double dt = 0.016);
+ui::screens::ScreenProbe* Probe(UiHostImpl& host);
 
 void Settle(UiHostImpl& host, InputSource& input, d2d::CDrawContext& drawContext,
                 ID3D11DeviceContext* context, Target const& target)
 {
   Step(host, input);
+  RenderOnly(host, drawContext, context, target);
+}
+
+// 推进到滚动动画稳定：固定 16 ms 帧，状态连续两帧不变（或到 60 帧 = 960 ms 上限）即停。
+// 滚动是缓动动画，断言坐标前必须等它到位；不能按一帧写死（同 Kodi 的 Reset 立即落位思路）。
+void SettleScroll(UiHostImpl& host, InputSource& input, d2d::CDrawContext& drawContext,
+                  ID3D11DeviceContext* context, Target const& target, int maxFrames = 60)
+{
+  std::string prev = Probe(host) ? Probe(host)->DebugState() : std::string();
+  for (int i = 0; i < maxFrames; ++i)
+  {
+    Step(host, input);
+    std::string cur = Probe(host) ? Probe(host)->DebugState() : std::string();
+    if (i >= 2 && cur == prev) break;
+    prev = cur;
+  }
   RenderOnly(host, drawContext, context, target);
 }
 
@@ -7012,8 +7029,9 @@ int main()
 
     // 首段：标题 590（头像底 554 + 36）、作品行 666（标题 44 + 32）；
     // 整行底 1144.8 超出视口 → 官方最小滚动把整张卡滚进来（offset 64.8）。
+    // 最小滚动走缓动动画（≤400ms，见 ScrollAnim.h），推进到滚动稳定再断言，不能只推一帧。
     host.Focus().SetFocusById("person-card-0-0");
-    Settle(host, input, drawContext, context.Get(), target);
+    SettleScroll(host, input, drawContext, context.Get(), target);
     const Rect card0 = host.Focus().FocusedRect();
     std::printf("  person card0=(%.1f,%.1f) scroll=%s\n", card0.x, card0.y,
                 probe ? probe->DebugState().c_str() : "");
@@ -7112,7 +7130,7 @@ int main()
       PushKey(input, Key::DPadDown);
       Step(host, input);
     }
-    // 滚动动画 ~353 ms（官方时长公式），16 ms/帧 → 30 帧足够落位。
+    // 滚动动画 ≤ 400 ms（见 ScrollAnim.h 时长公式），16 ms/帧 → 30 帧（480 ms）足够落位。
     for (int i = 0; i < 30; ++i) Step(host, input);
     std::printf("  search scrolled: focus=%s entries=%zu %s\n", host.Focus().FocusedId().c_str(),
                 host.Focus().Entries().size(),
@@ -8532,12 +8550,15 @@ int main()
     }
     Check(hasRetry && hasExit, "F1：错误态注册「重试」与「返回登录」两个焦点项");
     Check(h.Focus().FocusedId() == "startup-retry", "F1：错误态默认焦点在重试（主操作）");
-    // 手柄方向导航：重试正下方即出口按钮，DPadDown 必须能到达（不能只靠 SetFocusById）。
+    // 方案 A 把两枚按钮改为横排（issue #77）：重试右侧即出口按钮，DPadRight 必须能到达。
     h.Focus().SetFocusById("startup-retry");
     Settle(h, input, drawContext, context.Get(), target);
-    TapKey(h, input, Key::DPadDown);
-    Check(h.Focus().FocusedId() == "startup-exit", "F1：DPadDown 从重试移到逃生出口");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target, L"39-startup-error.png");
+    TapKey(h, input, Key::DPadRight);
+    Check(h.Focus().FocusedId() == "startup-exit", "F1：DPadRight 从重试移到逃生出口");
     Settle(h, input, drawContext, context.Get(), target);
+    // 出口焦点截图（同一屏、不同焦点）：验证聚焦态白底黑字与默认焦点视觉一致。
+    RenderPng(h, drawContext, device.Get(), context.Get(), target, L"39b-startup-error-exit.png");
     TapKey(h, input, Key::Enter);
     Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F1：逃生出口 → 登录页（可切换服务器）");
     Check(h.Context().session.HasToken() && h.Context().session.Token() == "seed-token",
@@ -8578,6 +8599,83 @@ int main()
     TapKey(h, input, Key::Enter);
     Check(std::strcmp(h.CurrentScreenName(), "login") == 0, "F3：服务器模式逃生 → Pop 回 login");
     Check(h.Nav().Depth() == 1, "F3：Pop 后栈深度收敛为 1（回到来源根屏）");
+    h.Shutdown();
+  }
+
+  // H) issue #77 启动校验屏布局（方案 A）：加载/错误共用骨架、横排居中按钮、方向键左右可达。
+  //    必须种入会话：无 token 时根屏是 login（选择服务器页），不是 startup。
+  g_checkTokenMode = 2;
+  g_seedSessionHost = kSeedHost;
+  g_seedSessionUser = "tester";
+  g_seedSessionToken = "seed-token";
+  {
+    UiHostImpl h;
+    Check(initHost(h), "issue77 H：host 初始化");
+    // 初始帧仍是 Checking（失败回包还在消息队列里）：加载态截图与断言。
+    RenderPng(h, drawContext, device.Get(), context.Get(), target, L"39c-startup-loading.png");
+    bool busyDisabled = false;
+    for (auto const& entry : h.Focus().Entries())
+    {
+      if (entry.id == "startup-busy" && !entry.enabled) busyDisabled = true;
+    }
+    Check(busyDisabled, "H：加载态注册 disabled 的 startup-busy（无按钮可聚焦）");
+    Step(h, input); // drain 失败回包 → Error
+    Settle(h, input, drawContext, context.Get(), target);
+    Rect retryRect{}, exitRect{};
+    for (auto const& entry : h.Focus().Entries())
+    {
+      if (entry.id == "startup-retry") retryRect = entry.rect;
+      if (entry.id == "startup-exit") exitRect = entry.rect;
+    }
+    Check(retryRect.w > 0 && exitRect.w > 0, "H：错误态注册重试与出口两个焦点项");
+    Check(std::fabs(retryRect.y - exitRect.y) < 0.5f && retryRect.h == 80.0f && exitRect.h == 80.0f,
+          "H：两枚按钮同 y、同高 80（横排统一规格）");
+    Check(retryRect.Right() < exitRect.x, "H：出口按钮在重试右侧（横排）");
+    const float groupCenter = (retryRect.x + exitRect.Right()) * 0.5f;
+    Check(std::fabs(groupCenter - 960.0f) <= 1.0f, "H：按钮组按总宽居中于 x=960");
+    // 焦点仍自绘（ringRadius=-1）：外环不叠双框。
+    bool ringSelfDrawn = true;
+    for (auto const& entry : h.Focus().Entries())
+      if (entry.id.rfind("startup-", 0) == 0 && entry.ringRadius >= 0.0f) ringSelfDrawn = false;
+    Check(ringSelfDrawn, "H：启动屏焦点项 ringRadius=-1 自绘（无外环双框）");
+    h.Focus().SetFocusById("startup-retry");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadLeft);
+    Check(h.Focus().FocusedId() == "startup-retry", "H：DPadLeft 在重试上保持在重试（行首无环绕）");
+    TapKey(h, input, Key::DPadRight);
+    Check(h.Focus().FocusedId() == "startup-exit", "H：DPadRight 从重试移到出口");
+    TapKey(h, input, Key::DPadLeft);
+    Check(h.Focus().FocusedId() == "startup-retry", "H：DPadLeft 从出口回到重试");
+    h.Shutdown();
+  }
+  // H2：服务器复用模式错误态：出口文案「返回上一页」、按钮收窄并重新居中（截图）。
+  {
+    g_seedSessionHost.clear();
+    g_seedSessionUser.clear();
+    g_seedSessionToken.clear();
+    UiHostImpl h;
+    Check(initHost(h), "issue77 H2：host 初始化（无种子 → login 根）");
+    ScreenParams sp;
+    sp.extra.emplace_back("mode", "server");
+    sp.extra.emplace_back("host", "srv-offline:5667");
+    sp.extra.emplace_back("user", "alice");
+    sp.extra.emplace_back("token", "saved-token");
+    Check(h.NavigateTo("startup", std::move(sp)), "issue77 H2：Push startup(server)");
+    Step(h, input);
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(std::strcmp(h.CurrentScreenName(), "startup") == 0, "H2：停在 startup 错误态");
+    h.Nav().FinishTransition(); // 落地后再截图：否则拍到的是转场中间态（来源页叠在下层）
+    Settle(h, input, drawContext, context.Get(), target);
+    RenderPng(h, drawContext, device.Get(), context.Get(), target, L"39d-startup-server-error.png");
+    Rect retryRect{}, exitRect{};
+    for (auto const& entry : h.Focus().Entries())
+    {
+      if (entry.id == "startup-retry") retryRect = entry.rect;
+      if (entry.id == "startup-exit") exitRect = entry.rect;
+    }
+    Check(retryRect.Right() < exitRect.x &&
+              std::fabs((retryRect.x + exitRect.Right()) * 0.5f - 960.0f) <= 1.0f,
+          "H2：服务器复用出口收窄后整组仍居中");
     h.Shutdown();
   }
 

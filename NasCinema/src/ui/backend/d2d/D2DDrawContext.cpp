@@ -595,6 +595,23 @@ void CDrawContext::PopTransform()
   m_transforms.pop_back();
 }
 
+void CDrawContext::PushRotate(float radians, Point const& origin)
+{
+  if (!m_d2d)
+    return;
+  D2D1_MATRIX_3X2_F current;
+  m_d2d->GetTransform(&current);
+  m_transforms.push_back(current);
+
+  // 与 PushTransform 同一顺序约束：delta 先在设计画布空间生效，再乘基础 letterbox 变换。
+  const D2D1_MATRIX_3X2_F delta =
+      D2D1::Matrix3x2F::Rotation(radians * 180.0f / 3.14159265358979323846f,
+                                 D2D1::Point2F(origin.x, origin.y));
+  m_d2d->SetTransform(delta * current);
+}
+
+void CDrawContext::PopRotate() { PopTransform(); }
+
 void CDrawContext::PushOpacity(float opacity)
 {
   m_opacities.push_back(m_opacityMul);

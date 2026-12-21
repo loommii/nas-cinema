@@ -91,8 +91,8 @@ public:
     // Aim 对「目标未变」是空操作，重复调用不会重启动画。
     const int index = ResultIndexOf(Host().Focus().FocusedId());
     if (index >= 0)
-      m_scroll.Aim(m_grid.TargetOffset(static_cast<size_t>(index), m_results.size()), kSearchGridH,
-                   m_clock, ScrollCurve::Quad);
+      m_scroll.Aim(m_grid.TargetOffset(static_cast<size_t>(index), m_results.size()), m_clock,
+                   ScrollCurve::Quad);
     m_scroll.Step(m_clock);
   }
 

@@ -24,13 +24,22 @@ constexpr float kThumbDeadzone = 0.55f;
 constexpr int kThumbRepeatMs = 180;
 
 #ifdef DEVHOOKS
+// 联调 Apifox 本地 Mock（issue #76）：Mock 路径固定在 /mock/<项目 ID> 下，而 4523 是 Apifox 桌面端
+// 本地 Mock 的默认端口。这里只认端口 4523，写 host 时不必手写路径前缀。
+bool IsApifoxMockHost(std::string const& host)
+{
+  const size_t colon = host.rfind(':');
+  if (colon == std::string::npos) return false;
+  return host.compare(colon + 1, std::string::npos, "4523") == 0;
+}
+
 // 维护者联调：LocalState\dev-session.txt 三行（host / user / token）直接填进会话，
 // 主机走查就不必每次扫码 —— 与 C# 侧同名文件的约定一致。只在 DEVHOOKS 构建里编入，
 // 两个发行版都不含这段（AGENTS.md「调试钩子只存在于维护者构建」）。
 // 文件里的 host 可能带 scheme（C# SessionStore 的写法），会话里统一存不带 scheme 的主机。
+// 存在 dev-session.txt 时覆盖已有会话（联调 Mock / 换服务器时不必删 LocalSettings）。
 void ApplyDevSession(IStorage& storage, ISession& session)
 {
-  if (session.HasToken()) return;
   std::string text;
   if (!storage.ReadFile("dev-session.txt", text)) return;
 
@@ -54,6 +63,8 @@ void ApplyDevSession(IStorage& storage, ISession& session)
   else if (host.rfind("http://", 0) == 0) host = host.substr(7);
   while (!host.empty() && host.back() == '/') host.pop_back();
   if (host.empty()) return;
+  if (IsApifoxMockHost(host) && host.find('/') == std::string::npos)
+    host += "/mock/9082842";
 
   session.Set(host, lines[1], lines[2]);
   FnTv::Log("UI 开发入口：dev-session.txt 载入会话（host=%s user=%s）", host.c_str(),
@@ -150,6 +161,11 @@ public:
     if (m_target) m_target->PushTransform(tx, ty, scale, origin);
   }
   void PopTransform() override { if (m_target) m_target->PopTransform(); }
+  void PushRotate(float radians, Point const& origin) override
+  {
+    if (m_target) m_target->PushRotate(radians, origin);
+  }
+  void PopRotate() override { if (m_target) m_target->PopRotate(); }
   void PushOpacity(float opacity) override { if (m_target) m_target->PushOpacity(opacity); }
   void PopOpacity() override { if (m_target) m_target->PopOpacity(); }
 

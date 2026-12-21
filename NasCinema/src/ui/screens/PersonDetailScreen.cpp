@@ -120,7 +120,7 @@ public:
 
     const std::string& focused = Host().Focus().FocusedId();
     // 横向照官方 `TrBoxListRecyclerView`（Leanback 语义）：焦点卡中心对到视口 1/2，两端 clamp；
-    // 竖向照 `TrBoxScrollView` 的最小滚动：只把整张卡滚进视口，不居中、不缓动。
+    // 竖向照 `TrBoxScrollView` 的最小滚动：只把整张卡滚进视口，不居中，同样走缓动动画。
     for (size_t si = 0; si < kSectionCount; ++si)
     {
       CreditSection& section = m_sections[si];
@@ -129,7 +129,7 @@ public:
       {
         const float center = kPadX + static_cast<float>(index) * (kCardW + kCardGap) + kCardW * 0.5f;
         section.scroll.Aim(std::clamp(center - kDesignWidth * 0.5f, 0.0f, RowMaxScroll(section)),
-                           kDesignWidth, m_clock, ScrollCurve::Quad);
+                           m_clock, ScrollCurve::Quad);
         m_scroll.EnsureItemVisible(section.rowY, kCardH + kCardTextH);
       }
       section.scroll.Step(m_clock);

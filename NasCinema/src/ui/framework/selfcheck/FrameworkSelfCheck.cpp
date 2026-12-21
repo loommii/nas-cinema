@@ -22,6 +22,7 @@
 #include "ui/framework/LongPressGesture.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
+#include "ui/framework/ScrollAnim.h"
 #include "ui/framework/Style.h"
 #include "ui/framework/Widgets.h"
 #include "NullPlaybackBridge.h"
@@ -1464,6 +1465,29 @@ int main()
       textInput.SetSink(nullptr);
       Check(!textInput.Editing(), "EndEdit 后编辑会话结束");
     }
+  }
+
+  // 滚动动画时长公式与 Finish（自测/截图用）：时长 = min(150ms + |Δ|×0.14ms/px, 400ms)，
+  // 不依赖视口尺寸；Finish() 立即落位到目标。
+  {
+    ScrollAnim a;
+    a.Aim(100.0f, 0.0, ScrollCurve::Quad);
+    Check(std::fabs(a.seconds - 0.164) < 0.001, "ScrollAnim：Δ=100px 时长 164ms");
+    a.Step(0.05);
+    const float mid = a.value;
+    Check(mid > 0.0f && mid < 100.0f, "ScrollAnim：动画中途在 0 与目标之间");
+    a.Aim(100.0f, 0.05, ScrollCurve::Quad);
+    a.Step(0.05);
+    Check(a.start == 0.0 && std::fabs(a.value - mid) < 0.01f,
+          "ScrollAnim：同目标重复 Aim 不重启动画");
+    a.Finish();
+    Check(std::fabs(a.value - 100.0f) < 0.001f && !a.Running(0.05), "ScrollAnim：Finish 立即落位");
+    ScrollAnim b;
+    b.Aim(5000.0f, 0.0, ScrollCurve::Quad);
+    Check(std::fabs(b.seconds - 0.400) < 0.001, "ScrollAnim：长位移封顶 400ms");
+    ScrollAnim c;
+    c.Aim(3.0f, 0.0, ScrollCurve::Quad);
+    Check(std::fabs(c.seconds - 0.15042) < 0.001, "ScrollAnim：微小位移按 150ms 基座");
   }
 
   // 单帧耗时：120 帧，只计 host.Render（布局+绘制，不含 EndFrame/合成）。

@@ -312,6 +312,13 @@
     <AppxPackagePayload Include="Assets\fn\player_error.png" Condition="Exists('Assets\fn\player_error.png')">
       <TargetPath>Assets\fn\player_error.png</TargetPath>
     </AppxPackagePayload>
+    <!-- 启动校验屏错误态 / 加载态图标（官方 mipmap ic_net_unavailable / ic_loading，issue #77） -->
+    <AppxPackagePayload Include="Assets\fn\net_unavailable.png" Condition="Exists('Assets\fn\net_unavailable.png')">
+      <TargetPath>Assets\fn\net_unavailable.png</TargetPath>
+    </AppxPackagePayload>
+    <AppxPackagePayload Include="Assets\fn\loading.png" Condition="Exists('Assets\fn\loading.png')">
+      <TargetPath>Assets\fn\loading.png</TargetPath>
+    </AppxPackagePayload>
     <AppxPackagePayload Include="Assets\fn\player_icon_selected.png" Condition="Exists('Assets\fn\player_icon_selected.png')">
       <TargetPath>Assets\fn\player_icon_selected.png</TargetPath>
     </AppxPackagePayload>

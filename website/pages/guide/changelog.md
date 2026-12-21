@@ -1,0 +1,218 @@
+---
+title: Changelog
+---
+
+Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
+
+## v1.5.4.0 {#v1-5-4-0}
+
+*2026-12-21* · [Download NasCinema-1.5.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.4.0/NasCinema-1.5.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.4.0)
+
+This release makes list scrolling feel snappier and re-lays out the startup screen shown when the server cannot be reached.
+
+Scroll animations are shorter: small scrolls used to take 300–400 ms and long jumps could drag on for up to two seconds. A single step now takes about 0.2 seconds and the longest jump is capped at 0.4 seconds, so browsing lists and picking titles responds faster while still gliding smoothly into place.
+
+If the server is temporarily unreachable at launch, the verification screen has a new layout: the logo is centered, and the error icon, message, server address and buttons line up in one column, so switching between checking and "can't connect" no longer shifts existing content. "Retry" and "Back to sign-in / switch server" now share the same style and sit side by side, with the direction keys moving focus left and right. A temporary connection failure still never clears your sign-in — tap "Retry" once the network is back.
+
+Upgrade: install directly from 1.5.3.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.5.3.0 {#v1-5-3-0}
+
+*2026-12-21* · [Download NasCinema-1.5.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.3.0/NasCinema-1.5.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.3.0)
+
+This release turns the accounts page into a horizontally scrolling row of cards, making it easier to find an account when you have many.
+
+Accounts used to wrap into two rows beyond five; now they always stay in a single row. Moving focus to an edge card scrolls the row automatically, and the corner of the next card peeks out on the right to show there is more. At either end, pressing the direction key again wraps around — the last account goes right back to "Add user", and the first account goes left to the last one, with no back-and-forth searching.
+
+"Add user" stays first as before; card styling, pressing Up to switch servers, and pressing X or holding A to remove an account are unchanged. Holding a direction key to flip through cards quickly keeps the cards in step with focus, so focus never leaves the screen.
+
+Upgrade: install directly from 1.5.2.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.5.2.0 {#v1-5-2-0}
+
+*2026-12-20* · [Download NasCinema-1.5.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.2.0/NasCinema-1.5.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.2.0)
+
+This release smooths out several awkward spots on the accounts page and home page, and makes long-press handling more reliable.
+
+On the home page, focus now lands directly on "Search" in the top bar when you open the app — no need to press a direction key to find it first.
+
+The accounts page saw several changes: the "Add user" card now shows a white outline when focused; focus moves only left and right between account cards, each card behaving as one unit, with Up meaning "Switch server" and Down doing nothing when there is nothing below; the remove/sign-out confirmation box now sizes to its content and centers vertically for a more balanced look; a gamepad hint bar in the bottom-right now tells you what you can do based on the current focus, and you can remove other accounts with either X or a long press of A; the top hint text changed from "Long press 【OK】 to remove account" to "Long press 【A】 to remove account".
+
+Long-press gestures are more reliable too: a missing button-release event is now re-sent automatically, so the app no longer gets stuck in the pressed state. Also, cancelling a confirmation returns focus to the button that opened it; account names that differ only in letter case are no longer treated as two accounts; holding Space outside editing no longer re-triggers a freshly popped confirmation box; and long-pressing a subtitle row to delete an external subtitle on the playback page now uses the same long-press logic.
+
+Upgrade: install directly from 1.5.1.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.5.1.0 {#v1-5-1-0}
+
+*2026-12-20* · [Download NasCinema-1.5.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.1.0/NasCinema-1.5.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.1.0)
+
+This release mainly fixes a few interaction issues on the accounts page, with gestures and hints now aligned with the official app.
+
+Previously, selecting another account first opened a box saying "Remove account" even though the intent was to switch accounts. Now selecting another account switches to it directly, with no extra layer.
+
+Long-press removal previously did nothing; now holding the controller's A button for about 0.8 seconds pops up the remove confirmation for other accounts. The entry for signing out the current account changed to a short press followed by confirmation, and long-pressing the current account does nothing. When focus is on another account, the top of the page shows the hint "Long press 【OK】 to remove account".
+
+A problem was also fixed where long-pressing or pressing X on the current account could delete its local record while the account was still signed in. The current account can now only be signed out through the regular sign-out confirmation.
+
+Upgrade: install directly from 1.5.0.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.5.0.0 {#v1-5-0-0}
+
+*2026-12-19* · [Download NasCinema-1.5.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.0.0/NasCinema-1.5.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.0.0)
+
+This release makes list sorting, layout, and several preferences follow your account.
+
+Sorting and layout on library, folder, and favorites pages used to need re-adjusting on a new device; they are now saved to your account, so a different Xbox or a fresh install opens with the same settings as before. Each library remembers its own settings without being affected by other libraries.
+
+On season details, all episodes, and the episode list on the playback page, a card / button toggle now appears in the top-right corner — click to switch, and your choice is remembered.
+
+The card style switches in Settings (ratings, watched, quality badges) are now also saved per account; a new "Preferred audio language" joins "Preferred subtitle language" on your account, with options shown according to the languages the server supports.
+
+Also fixed: after switching accounts, list pages could keep the previous account's sorting and layout settings.
+
+Upgrade: install directly from 1.4.3.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.4.3.0 {#v1-4-3-0}
+
+*2026-12-19* · [Download NasCinema-1.4.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.4.3.0/NasCinema-1.4.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.4.3.0)
+
+This release mainly improves the sign-in status check.
+
+The app used to go straight to the home page on launch, and an expired session was only noticed when content failed to load; now the app checks whether your sign-in is still valid first and guides you back to sign in if not.
+
+Switching accounts, or choosing a previously signed-in server from the server list, also checks the saved sign-in first and asks you to sign in again if it has expired.
+
+A temporarily unreachable server no longer clears your sign-in — you can tap Retry, or go back to the sign-in page and try another server.
+
+A few small issues with inconsistent server address formatting (letter case, trailing slash) were fixed along the way.
+
+Upgrade: install directly from 1.4.2.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.4.2.0 {#v1-4-2-0}
+
+*2026-12-18* · [Download NasCinema-1.4.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.4.2.0/NasCinema-1.4.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.4.2.0)
+
+This release fixes some edge cases in subtitle selection; there are no new features.
+
+**Subtitles**
+
+- When the subtitle list on the details page contains an entry whose name cannot be read, the dropdown display, the list check mark, and the subtitle actually used for playback now stay consistent
+- After turning subtitles off, exiting the player back to the details page, the subtitle display shows "Subtitles off", and tapping play again does not restore the previous subtitle; the playback info on the details page shows only "Subtitles off" once subtitles are off
+- A stale subtitle selection left over from a previous viewing is no longer used to request subtitles on replay
+- Fixed an inaccurate log message when reading the transcoding manifest failed in some cases
+
+Upgrade: install directly from 1.4.1.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.4.1.0 {#v1-4-1-0}
+
+*2026-12-17* · [Download NasCinema-1.4.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.4.1.0/NasCinema-1.4.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.4.1.0)
+
+This release mainly fixes subtitle-related issues.
+
+**Subtitles**
+
+- Turning subtitles off, exiting the player and coming back, subtitles no longer turn themselves back on
+- A subtitle selected on the details page is no longer reset after visiting the cast page and returning
+- When an external subtitle download is slow and you pick another subtitle, the late download result no longer switches you back to the original one
+- Switching or cancelling subtitles in transcoding mode is more stable, and an anomalous main manifest is no longer treated as complete
+
+Upgrade: install directly from 1.4.0.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.4.0.0 {#v1-4-0-0}
+
+*2026-12-17* · [Download NasCinema-1.4.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.4.0.0/NasCinema-1.4.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.4.0.0)
+
+This release completes the subtitle feature set.
+
+**Subtitle formats**
+
+- Both embedded and external subtitles now support WebVTT (`.vtt`)
+- Transcoding tiers (480P / 720P / 1080P, etc.) can now show subtitles, and you can switch subtitle languages while transcoding
+- PGS picture subtitles common on Blu-ray discs are fixed and display correctly
+
+**Choosing subtitles**
+
+- Selecting a subtitle track that cannot be played locally now shows "Selected subtitle failed to decode" instead of leaving the check mark on the bad track
+- When a remembered subtitle track is no longer valid, playback falls back to the default subtitle automatically
+- Turning subtitles off and replaying, switching quality, or changing audio track no longer brings back the previous default embedded subtitle
+- After a transcoding session reopens, subtitles no longer get stuck reloading repeatedly
+
+**Playback and details page**
+
+- Fixed the picture freezing when resuming from a non-zero position
+- The details page primary button now shows "Resume" after watching part of a title
+- After finishing or marking as watched, the details page no longer shows "Resume"
+
+Upgrade: install directly from 1.3.1.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.3.1.0 {#v1-3-1-0}
+
+*2026-12-14* · [Download NasCinema-1.3.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.3.1.0/NasCinema-1.3.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.3.1.0)
+
+Fixes a small subtitle list issue.
+
+After deleting the last external subtitle of a title, the subtitle panel only showed "No subtitles to configure" — even the "Add subtitle" row disappeared, so adding a subtitle to that title meant exiting and coming back. "Add subtitle" now stays visible, with the same "No subtitles to configure" hint below when the list is empty.
+
+Also, the language name sent to the server when deleting a subtitle could be empty; it now carries the correct name.
+
+Upgrade: install directly from 1.3.0.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.3.0.0 {#v1-3-0-0}
+
+*2026-12-14* · [Download NasCinema-1.3.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.3.0.0/NasCinema-1.3.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.3.0.0)
+
+This release completes the subtitle feature set.
+
+**Subtitle formats**
+
+- Embedded subtitles now support ASS/SSA in addition to plain-text formats such as SRT
+- External subtitle files now support ASS, SSA, MicroDVD, MPL2, VPlayer and SAMI
+- PGS picture subtitles common on Blu-ray discs can now be displayed
+
+**Subtitle list**
+
+- The list order is now: "Add subtitle", "Off", embedded tracks, external tracks
+- Long-pressing an external subtitle removes it
+- On an administrator account, "Add subtitle" offers "Search subtitles" or "Add NAS subtitle file" to browse subtitle files directly on the server
+
+**Other**
+
+- ASS sources are rendered with the styles defined by the file itself (font, color and position follow the source)
+
+Upgrade: install directly from 1.2.5.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.2.5.0 {#v1-2-5-0}
+
+*2026-12-13* · [Download NasCinema-1.2.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.5.0/NasCinema-1.2.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.2.5.0)
+
+This release lets you sign in to multiple accounts on a single Xbox.
+
+**Sign-in**
+
+- After QR or password sign-in, your real username on the server is shown (previously a placeholder)
+- If the server is temporarily unreachable, you can still enter the app
+
+**Accounts (top-right corner of the home page)**
+
+- Add user: scan with the fnOS mobile app or enter a password to add a second account to this Xbox while keeping the original one
+- Switch account: switch between signed-in accounts directly without scanning again
+- Switch server: sign in to a different server (this entry previously did nothing)
+- Sign out: remove that account from this Xbox without affecting other accounts
+
+Also, after switching accounts or signing out, "watched" marks no longer bleed into other accounts.
+
+Upgrade: install directly from 1.2.4.0 — no uninstall needed, servers and accounts are kept.
+
+## v1.2.4.0 {#v1-2-4-0}
+
+*2026-12-12* · [Download NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.2.4.0)
+
+First public release.
+
+NAS Cinema is a video app for Xbox. It connects to your own fnOS media server at home and plays movies and series from your NAS on the big screen — no extra player or set-top box needed, just an Xbox.
+
+The entire interface is designed for the gamepad: pick titles with the direction keys, confirm with A. Sign in by scanning a QR code with the fnOS mobile app, and switch between multiple accounts at home whenever you like. 4K sources can play directly.
+
+The app contains no video content itself; your library and accounts come from your own server.
+
+Installation: download [NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) for the sideload edition and follow the instructions in the included install notes; Xbox requires developer mode first (free). See the [Installation Guide](/guide/install) for the full steps. The Store edition is under review; once available it can be searched and installed directly from the console store.

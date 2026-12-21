@@ -279,10 +279,10 @@ public:
       const float center =
           size::homeSideInset + static_cast<float>(cardIndex) * (cardW + size::homeCardGap) + cardW * 0.5f;
       row.scroll.Aim(std::clamp(center - kDesignWidth * 0.5f, 0.0f, MaxRowScroll(row)),
-                     kDesignWidth, m_uiClock, ScrollCurve::Quint);
+                     m_uiClock, ScrollCurve::Quint);
       m_vscroll.Aim(
           std::clamp(row.y + row.h * 0.5f - kDesignHeight * 0.5f, 0.0f, MaxContentScroll()),
-          kDesignHeight, m_uiClock, ScrollCurve::Quart);
+          m_uiClock, ScrollCurve::Quart);
     }
     for (auto& row : m_rows) row.scroll.Step(m_uiClock);
     m_vscroll.Step(m_uiClock);
