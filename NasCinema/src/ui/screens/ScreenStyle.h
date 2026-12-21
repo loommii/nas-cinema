@@ -182,5 +182,9 @@ inline constexpr char const* kAssetGamepadA = "Assets/fn/gamepad_a.png";
 inline constexpr char const* kAssetGamepadB = "Assets/fn/gamepad_b.png";
 inline constexpr char const* kAssetGamepadX = "Assets/fn/gamepad_x.png";
 inline constexpr char const* kAssetGamepadArrows = "Assets/fn/gamepad_arrows.png";
+// 应用内隐私政策正文（issue #81）：与官网 `website/pages/zh/privacy.md` 同源，由
+// `tools/gen-privacy-asset.js` 生成的纯文本（极简 Markdown：`## `/`### ` 标题、`- ` 列表、段落）。
+// 文本资源不经过 LoadBitmap，读取走 IAssetLoader::Read；仍登记在此以纳入载荷三方一致性校验。
+inline constexpr char const* kAssetPrivacyPolicy = "Assets/fn/privacy_zh.txt";
 
 } // namespace ui::screens

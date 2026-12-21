@@ -47,6 +47,7 @@ cl %FLAGS% /Fo%OUT%\ /Fd%OUT%\screens-selfcheck.pdb ^
   NasCinema\src\ui\screens\AccountScreen.cpp ^
   NasCinema\src\ui\screens\MoreScreen.cpp ^
   NasCinema\src\ui\screens\AboutScreen.cpp ^
+  NasCinema\src\ui\screens\PrivacyScreen.cpp ^
   NasCinema\src\ui\framework\RenderFrame.cpp ^
   NasCinema\src\ui\framework\Element.cpp ^
   NasCinema\src\ui\framework\Focus.cpp ^
@@ -75,7 +76,7 @@ link /nologo /OUT:%OUT%\screens-selfcheck.exe ^
   %OUT%\LoginScreen.obj %OUT%\StartupScreen.obj %OUT%\ServerListScreen.obj %OUT%\ServerAddScreen.obj ^
   %OUT%\HomeScreen.obj %OUT%\DetailScreen.obj %OUT%\TvDetailScreen.obj %OUT%\SeasonDetailScreen.obj %OUT%\PersonDetailScreen.obj %OUT%\PlayerScreen.obj ^
   %OUT%\LibraryScreen.obj %OUT%\EpisodeListScreen.obj %OUT%\SearchScreen.obj ^
-  %OUT%\SettingsScreen.obj %OUT%\AccountScreen.obj %OUT%\MoreScreen.obj %OUT%\AboutScreen.obj ^
+  %OUT%\SettingsScreen.obj %OUT%\AccountScreen.obj %OUT%\MoreScreen.obj %OUT%\AboutScreen.obj %OUT%\PrivacyScreen.obj ^
   %OUT%\RenderFrame.obj %OUT%\Element.obj %OUT%\Focus.obj %OUT%\Containers.obj ^
   %OUT%\Widgets.obj %OUT%\MessageQueue.obj %OUT%\Animator.obj %OUT%\ScreenRegistry.obj ^
   %OUT%\Navigation.obj %OUT%\InputSource.obj ^

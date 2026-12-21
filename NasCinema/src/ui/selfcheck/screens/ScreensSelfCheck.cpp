@@ -2247,7 +2247,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  std::string AppVersion() override { return "1.1.1.0"; }
+  // 值与清单当前版本一致（1.5.5.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.5.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -2705,6 +2706,35 @@ int main()
   Check(loginProbe && loginProbe->DebugState().find("matrix=") != std::string::npos,
         "扫码二维码矩阵已生成（来自 services QrEncoder）");
   RenderPng(host, drawContext, device.Get(), context.Get(), target, L"04-login-qr.png");
+
+  // issue #81：登录页底部隐私政策入口（扫码 tab 共用）：可聚焦、方向键可达、A 进原生隐私页、B 回登录。
+  {
+    bool hasPrivacyFocus = false;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id == "login-privacy") hasPrivacyFocus = true;
+    Check(hasPrivacyFocus, "登录页底部存在可聚焦的《隐私政策》入口");
+    CheckFocusTraversal(host, input, drawContext, context.Get(), target, "login");
+    host.Focus().SetFocusById("login-privacy");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "login-privacy", "登录页焦点可落到《隐私政策》");
+    // 聚焦态截图（底部高亮可看清）。
+    RenderOnly(host, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(std::string(host.CurrentScreenName()) == "privacy", "登录页隐私入口 A：进入隐私政策屏");
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(std::string(host.CurrentScreenName()) == "login", "隐私政策页 B：返回登录页");
+    Check(host.Focus().FocusedId() == "login-privacy", "返回登录页焦点记忆 = login-privacy");
+    // 回登录页后恢复扫码 tab 状态（进入隐私页前是扫码 tab，未变）。
+    auto* backProbe = Probe(host);
+    Check(backProbe && backProbe->DebugState().find("tab=qr") != std::string::npos,
+          "返回登录页仍在扫码 tab");
+  }
 
   // 账号 tab + 遮挡让位（取消不回滚：系统键盘逐字同步文本）。
   host.Focus().SetFocusById("login-tab-account");
@@ -8238,7 +8268,71 @@ int main()
     EnterScreen("about", ScreenParams{});
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"33-about.png");
     CheckFocusTraversal(host, input, drawContext, context.Get(), target, "about");
-    Check(host.Focus().FocusedId() == "about-back", "关于页只剩返回按钮可聚焦");
+    Check(host.Focus().FocusedId() == "about-privacy",
+          "关于页默认焦点 = 隐私政策按钮（官方默认落隐私协议钮）");
+    // issue #81：A 进原生隐私政策页；首屏 / 滚到底截图；B 回关于。
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(std::string(host.CurrentScreenName()) == "privacy", "关于页 A：进入隐私政策屏");
+    auto* privacyProbe = Probe(host);
+    std::printf("  privacy: %s\n", privacyProbe ? privacyProbe->DebugState().c_str() : "(null)");
+    Check(privacyProbe && privacyProbe->DebugState().find("loaded=1") != std::string::npos &&
+              privacyProbe->DebugState().find("blocks=") != std::string::npos,
+          "隐私政策页：包内正文载入并解析出块");
+    const size_t maxOffsetPos = privacyProbe ? privacyProbe->DebugState().find("max=") : std::string::npos;
+    Check(privacyProbe && std::atoi(privacyProbe->DebugState().c_str() + maxOffsetPos + 4) > 100,
+          "隐私政策页：正文超过一屏（可滚动）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"47-privacy-top.png");
+    // 方向键滚动：DPadDown 连按 3 次 + 等动画落位，scroll 应增大；B 返回到关于页。
+    for (int i = 0; i < 3; ++i)
+    {
+      PushKey(input, Key::DPadDown);
+      Step(host, input);
+    }
+    for (int i = 0; i < 40; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    const int scrolled =
+        privacyProbe ? std::atoi(privacyProbe->DebugState().c_str() +
+                                 privacyProbe->DebugState().find("scroll=") + 7)
+                     : 0;
+    std::printf("  privacy scrolled: %s\n",
+                privacyProbe ? privacyProbe->DebugState().c_str() : "(null)");
+    Check(scrolled > 0, "隐私政策页：DPadDown 滚动（scroll > 0）");
+    // 滚到底：多按几次，scroll 应停在 max 不越界。
+    for (int i = 0; i < 30; ++i)
+    {
+      PushKey(input, Key::DPadDown);
+      Step(host, input);
+    }
+    for (int i = 0; i < 40; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    const size_t scPos =
+        privacyProbe ? privacyProbe->DebugState().find("scroll=") : std::string::npos;
+    const size_t maxPos =
+        privacyProbe ? privacyProbe->DebugState().find("max=") : std::string::npos;
+    const int endScroll = privacyProbe ? std::atoi(privacyProbe->DebugState().c_str() + scPos + 7) : -1;
+    const int endMax = privacyProbe ? std::atoi(privacyProbe->DebugState().c_str() + maxPos + 4) : -1;
+    Check(endScroll == endMax && endMax > 0, "隐私政策页：滚到底停在 max（不越界）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"47b-privacy-bottom.png");
+    // 向上滚回顶部。
+    for (int i = 0; i < 40; ++i)
+    {
+      PushKey(input, Key::DPadUp);
+      Step(host, input);
+    }
+    for (int i = 0; i < 40; ++i) Step(host, input);
+    const size_t topPos =
+        privacyProbe ? privacyProbe->DebugState().find("scroll=") : std::string::npos;
+    Check(privacyProbe && std::atoi(privacyProbe->DebugState().c_str() + topPos + 7) == 0,
+          "隐私政策页：DPadUp 滚回顶部（scroll = 0）");
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(std::string(host.CurrentScreenName()) == "about", "隐私政策页 B：返回关于页");
+    Check(host.Focus().FocusedId() == "about-privacy", "返回关于页焦点记忆 = about-privacy");
     LeaveScreen();
   }
 

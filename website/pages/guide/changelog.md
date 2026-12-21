@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.5.0 {#v1-5-5-0}
+
+*2026-12-22* · [Download NasCinema-1.5.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.5.0/NasCinema-1.5.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.5.0)
+
+This release brings the privacy policy into the app, so you don't have to leave the TV to read it.
+
+The About page has a new layout: the title sits at the top left, the logo, version and description are centered, and a new "Privacy Policy" button sits below. It opens a full-text page you can scroll up and down, with clear headings, effective date, sections and lists, and a scroll indicator on the right showing how far you've read. The direction keys on your remote or controller scroll it, and B goes back.
+
+The sign-in page also has a line at the bottom — "By signing in you agree that you have read the Privacy Policy" — where the Privacy Policy can be selected on its own and opened with A, so it is visible before you enter a server address for the first time. The full policy is shown inside the app: no internet connection needed and no browser jump.
+
+Upgrade: install directly from 1.5.4.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.4.0 {#v1-5-4-0}
 
 *2026-12-21* · [Download NasCinema-1.5.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.4.0/NasCinema-1.5.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.4.0)
