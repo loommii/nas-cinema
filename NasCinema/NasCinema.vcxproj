@@ -335,6 +335,10 @@
     <AppxPackagePayload Include="Assets\fn\gamepad_arrows.png" Condition="Exists('Assets\fn\gamepad_arrows.png')">
       <TargetPath>Assets\fn\gamepad_arrows.png</TargetPath>
     </AppxPackagePayload>
+    <!-- 应用内隐私政策正文（issue #81；与官网中文隐私政策同源，由 tools/gen-privacy-asset.js 生成） -->
+    <AppxPackagePayload Include="Assets\fn\privacy_zh.txt" Condition="Exists('Assets\fn\privacy_zh.txt')">
+      <TargetPath>Assets\fn\privacy_zh.txt</TargetPath>
+    </AppxPackagePayload>
     <AppxPackagePayload Include="Assets\fn\FluentUI-Icons-LICENSE.txt" Condition="Exists('Assets\fn\FluentUI-Icons-LICENSE.txt')">
       <TargetPath>Assets\fn\FluentUI-Icons-LICENSE.txt</TargetPath>
     </AppxPackagePayload>

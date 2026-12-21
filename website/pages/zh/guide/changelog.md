@@ -4,6 +4,18 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.5.5.0 {#v1-5-5-0}
+
+*2026-12-22* · [下载 NasCinema-1.5.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.5.0/NasCinema-1.5.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.5.0)
+
+这版把隐私政策搬进了应用里，不用离开电视就能看。
+
+「关于」页面重新排了版：标题在左上角，logo、版本号和说明文字居中，下面多了一枚「隐私政策」按钮。打开后是一个可以上下滚动的全文页面，标题、生效日期、分节和列表排版清楚，右侧有一条滚动条提示读到哪儿了，遥控器或手柄的方向键就能翻，按 B 返回。
+
+登录页底部也多了一行「登录即表示你已阅读并同意《隐私政策》」，《隐私政策》可以单独选中，按 A 打开同一份全文，第一次填服务器地址之前就能看到。隐私政策全文在应用内直接显示，不需要联网，也不会跳去浏览器。
+
+升级：直接从 1.5.4.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.4.0 {#v1-5-4-0}
 
 *2026-12-21* · [下载 NasCinema-1.5.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.4.0/NasCinema-1.5.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.4.0)

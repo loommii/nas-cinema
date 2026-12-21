@@ -24,6 +24,12 @@ namespace ui::screens
 namespace
 {
 
+// 隐私政策入口（issue #81）：底部一行提示的几何（设计稿 v2：y=1018..1064，整行居中；
+// 链接带左右 10 内边距，聚焦底色是圆角 8 的 fillFill3）。
+constexpr float kPrivacyRowTop = 1018.0f;
+constexpr float kPrivacyGap = 4.0f;
+constexpr float kPrivacyLinkPadX = 10.0f;
+
 class LoginScreen final : public Screen, public ScreenProbe
 {
 public:
@@ -145,6 +151,7 @@ public:
       m_selectRect = Rect{(kDesignWidth - 540.0f) * 0.5f, 520.0f, 540.0f, 88.0f};
       Host().Focus().Add("login-select", m_selectRect, true,
                          [this]() { m_needServerList = true; }, {}, 40.0f);
+      LayoutPrivacy(tm);
       return;
     }
 
@@ -176,6 +183,7 @@ public:
       if (m_qrState == QrState::Error)
         Host().Focus().Add("login-retry", m_retryRect, true, [this]() { StartQr(Host().Context()); },
                            {}, 32.0f);
+      LayoutPrivacy(tm);
       return;
     }
 
@@ -192,7 +200,27 @@ public:
                        [this]() { m_passwordVisible = !m_passwordVisible; }, {}, 16.0f);
     Host().Focus().Add("login-submit", m_submitRect, true, [this]() { SubmitPassword(); }, {},
                        12.0f);
+    LayoutPrivacy(tm);
   }
+
+  // 隐私政策入口（issue #81）：底部一行「登录即表示你已阅读并同意《隐私政策》」，整行居中，
+  // 链接独立可聚焦，A 进原生隐私页（不嵌网页/不跳浏览器）。账号 tab 编辑时表单上移，这行固定
+  // 在屏幕底不动；扫码 tab 状态行底 y≈1017，提示行 y=1018 起。没有服务器（首启）时也显示，
+  // 因为那正是用户第一次填写/选择服务器之前。
+  void LayoutPrivacy(TextMetrics& tm)
+  {
+    const float leadW = tm.MeasureText(L"登录即表示你已阅读并同意", PrivacyLeadStyle()).w;
+    const float linkTextW = tm.MeasureText(L"《隐私政策》", PrivacyLinkStyle(false)).w;
+    const float linkW = linkTextW + kPrivacyLinkPadX * 2.0f;
+    const float totalW = leadW + kPrivacyGap + linkW;
+    const float startX = (kDesignWidth - totalW) * 0.5f;
+    m_privacyLeadX = startX;
+    m_privacyLeadW = leadW;
+    m_privacyRect = Rect{startX + leadW + kPrivacyGap, kPrivacyRowTop + 5.0f, linkW, 36.0f};
+    Host().Focus().Add("login-privacy", m_privacyRect, true,
+                       [this]() { Host().Nav().Push("privacy"); }, {}, -1.0f);
+  }
+
 
   void Render(ScreenContext&, RenderFrame& rf) override
   {
@@ -212,6 +240,7 @@ public:
                   hint);
       DrawPill(dc, m_selectRect, L"选择服务器", Host().Focus().IsFocused("login-select"), false,
                32.0f);
+      DrawPrivacyFooter(dc);
       return;
     }
 
@@ -220,6 +249,7 @@ public:
 
     if (m_tab == Tab::Qr) DrawQr(dc);
     else DrawAccount(dc);
+    DrawPrivacyFooter(dc);
   }
 
   std::wstring InputText() const override
@@ -612,6 +642,32 @@ private:
     }
   }
 
+  // 隐私政策入口的样式与几何（见 LayoutPrivacy）：前文 24sp/42% 白，链接 24sp SemiBold
+  // textDesc，聚焦 fillFill3 底 + 白字、圆角 8；整行 y=1018 起，底边 1064 在 1080 之内。
+  static TextStyle PrivacyLeadStyle()
+  {
+    return Text(24.0f, Color::FromBytes(0xFF, 0xFF, 0xFF, 0x6B), 400.0f, HAlign::Left,
+                VAlign::Middle, Overflow::Clip);
+  }
+  static TextStyle PrivacyLinkStyle(bool focused)
+  {
+    return Text(24.0f, focused ? style::textTitle : style::textDesc, style::weightSemiBold,
+                HAlign::Center, VAlign::Middle, Overflow::Clip);
+  }
+
+  void DrawPrivacyFooter(IDrawContext& dc)
+  {
+    if (!m_privacyRect.IsEmpty())
+    {
+      TextStyle lead = PrivacyLeadStyle();
+      dc.DrawText(L"登录即表示你已阅读并同意",
+                  Rect{m_privacyLeadX, kPrivacyRowTop, m_privacyLeadW, 46.0f}, lead);
+    }
+    const bool focused = Host().Focus().IsFocused("login-privacy");
+    if (focused) dc.FillRoundedRect(m_privacyRect, 8.0f, style::fillFill3);
+    dc.DrawText(L"《隐私政策》", m_privacyRect, PrivacyLinkStyle(focused));
+  }
+
   void DrawAccount(IDrawContext& dc)
   {
     const float panelTop = 330.0f - m_accountShift;
@@ -688,6 +744,10 @@ private:
   Rect m_passRect{};
   Rect m_eyeRect{};
   Rect m_submitRect{};
+  // 隐私政策入口（LayoutPrivacy 算，DrawPrivacyFooter 画）：
+  Rect m_privacyRect{};
+  float m_privacyLeadX = 0.0f;
+  float m_privacyLeadW = 0.0f;
 };
 
 UI_REGISTER_SCREEN("login", LoginScreen, true);
