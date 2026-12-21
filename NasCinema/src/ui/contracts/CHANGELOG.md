@@ -807,3 +807,5 @@
     `Embedded{guid="", streamId=9000}`，重开/换档继续由 Auto 动态兜底。
   - 实现方影响：仅 `ui/screens/PlayerScreen.cpp`（`ResolveActualSubtitleTarget`）与屏幕自检；
     契约签名不变。
+
+- **2026-12-20 输入通道说明更正（无签名变化，issue #73）**：上文 t68「自动化只能注入键盘通道」一句作废——`/ext/remoteinput` 的 `0x01`（KeyboardKeyCodes）同时接收键盘 VK 与手柄键 `VK_GAMEPAD_*`（`0xC3`–`0xDA`），2026-12-20 实机验证（X/B/长按 A/方向键均原样到达）。`Key::Tab` 仍保留，行为与数值不变。
