@@ -75,8 +75,8 @@ namespace FnTv
         };
 
         // CoreWindow 的 VirtualKey → ui::Key（框架语义键）。
-        // t78 结论：自动化注入只能走键盘通道（0x01 = KeyboardKeyCodes），所以键盘语义键
-        // 要与手柄等价：Enter=确认、Escape/Backspace=返回、方向键=DPad、Tab=焦点序。
+        // 主机手柄（Gamepad*）与键盘语义键走同一张映射：Enter=确认、Escape/Backspace=返回、
+        // 方向键=DPad、Tab=焦点序（PC 键盘与 Xbox 远程注入的键盘 VK 因此与手柄等价）。
         // Space 不在这里映射：它走 CharacterReceived → InputKind::Char（编辑态插入空格，
         // 非编辑态由 host 当成 A），避免与 KeyDown 双触发。
         char const* PlaybackStateName(ui::PlaybackState state)

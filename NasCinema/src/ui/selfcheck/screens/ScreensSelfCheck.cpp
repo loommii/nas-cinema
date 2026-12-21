@@ -8064,9 +8064,8 @@ int main()
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"24-account.png");
     CheckFocusTraversal(host, input, drawContext, context.Get(), target, "account");
 
-    // 卡片内动作按钮（官方 `tv_account_login`）只是聚焦时的视觉提示，不再单独拿焦点：
-    // 同一行内 LEFT/RIGHT 在卡片间走，DOWN 没有下方区域 → 停在当前卡；
-    // UP 离开卡片行去「切换服务器」胶囊（issue #70 第 3 条）。
+    // 卡片行始终是同一行：LEFT/RIGHT 在 [添加用户, tester, guest] 中循环（issue #71）。
+    // DOWN 无下方区域 → 停在当前卡；UP 离开卡片行去右上角「切换服务器」（issue #70）。
     host.Focus().SetFocusById("account-card-guest");
     Settle(host, input, drawContext, context.Get(), target);
     Check(host.Focus().FocusedId() == "account-card-guest", "账号卡可聚焦");
@@ -8075,11 +8074,14 @@ int main()
           "卡片聚焦后 DOWN 不进入卡内动作按钮（卡片行只左右）");
     Check(host.Focus().IsFocused("account-card-guest"), "DOWN 后卡片仍为焦点");
     TapKey(host, input, Key::DPadRight);
+    Check(host.Focus().FocusedId() == "account-add",
+          "卡片行最右 guest 再 RIGHT → 环绕回添加用户卡");
+    TapKey(host, input, Key::DPadLeft);
     Check(host.Focus().FocusedId() == "account-card-guest",
-          "卡片行最右再 RIGHT 停住（不环绕）");
+          "添加用户卡 LEFT → 环绕回最后一张账号卡 guest");
     TapKey(host, input, Key::DPadLeft);
     Check(host.Focus().FocusedId() == "account-card-tester",
-          "卡片行 LEFT → 上一张卡");
+          "guest LEFT → 上一张卡 tester");
     TapKey(host, input, Key::DPadUp);
     Check(host.Focus().FocusedId() == "account-switch", "卡片行 UP → 切换服务器");
     TapKey(host, input, Key::DPadDown);
@@ -8924,6 +8926,234 @@ int main()
     g_seedSessionUser = savedSeedUser;
     g_useUserInfoForTest = savedUserInfoForTest;
     g_userInfoForTest = savedUserInfo;
+  }
+
+  // ================= issue #71：账号单行 P1 peek / 自动滚入 / 首尾环绕 =================
+  // 独立 host 种入 5 个账号（连同「添加用户」共 6 项），精确构造 P1：96 左缘、320 卡、32 缝，
+  // 第 6 项左缘 1856，在 1920 右缘露出 64px。
+  {
+    const std::string savedSeedHost = g_seedSessionHost;
+    const std::string savedSeedUser = g_seedSessionUser;
+    const std::string savedSeedToken = g_seedSessionToken;
+    const bool savedUserInfoFlag = g_useUserInfoForTest;
+    const UserInfo savedUserInfo = g_userInfoForTest;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "user1";
+    g_seedSessionToken = "user1-token";
+    g_useUserInfoForTest = true;
+    g_userInfoForTest = UserInfo{"user1", true};
+    g_checkTokenMode = 0;
+    UiHostImpl h;
+    Check(initHost(h), "issue71：host 初始化");
+    Step(h, input);  // startup valid → home
+
+    // FakeAccountBook 默认有 tester/guest；清空后按 user5→user1 倒序 Add，使 List 顺序为 user1..5。
+    for (auto const& name : h.Context().accounts.List(kSeedHost))
+      h.Context().accounts.Remove(kSeedHost, name);
+    for (int i = 5; i >= 1; --i)
+      h.Context().accounts.Add(kSeedHost, "user" + std::to_string(i),
+                               "token" + std::to_string(i));
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    auto* p71 = Probe(h);
+    const std::string state71 = p71 ? p71->DebugState() : std::string();
+    std::printf("  issue71 initial: %s\n", state71.c_str());
+    Check(p71 && state71.find("accounts=5") != std::string::npos,
+          "issue71：独立 host 列出 5 个账号");
+    Check(h.Focus().FocusedId() == "account-card-user1", "issue71：进入焦点在 user1");
+
+    auto railFields = [&](int& ordinal, float& offVal, float& targetVal) {
+      if (!p71) return false;
+      const std::string s = p71->DebugState();
+      const size_t pos = s.find("ordinal=");
+      return pos != std::string::npos &&
+             std::sscanf(s.c_str() + pos, "ordinal=%d off=%f target=%f", &ordinal, &offVal,
+                         &targetVal) == 3;
+    };
+    auto entryRect71 = [&](char const* id) -> Rect {
+      for (auto const& e : h.Focus().Entries())
+        if (e.id == id) return e.rect;
+      return Rect{};
+    };
+    int ordinal = 0;
+    float off = -1.0f, railTarget = -1.0f;
+    Check(railFields(ordinal, off, railTarget) && ordinal == 1 && std::fabs(off) < 0.6f,
+          "issue71：首屏轨道序号=1、偏移=0（P1 初始几何）");
+    const Rect add0 = entryRect71("account-add");
+    const Rect user1 = entryRect71("account-card-user1");
+    const Rect user5 = entryRect71("account-card-user5");
+    Check(std::fabs(add0.x - 96.0f) < 0.6f && std::fabs(add0.w - 320.0f) < 0.6f,
+          "issue71：添加卡 x=96、宽 320");
+    Check(std::fabs(user1.x - 448.0f) < 0.6f, "issue71：user1 聚焦卡 x=448");
+    Check(std::fabs(user5.x - 1856.0f) < 0.6f && user5.Right() > 1920.0f,
+          "issue71：第 6 项 user5 左缘 1856，右缘被 1920 裁掉（露出 64px peek）");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24c-account-rail-p1.png");
+
+    auto settleRail = [&]() {
+      for (int i = 0; i < 40; ++i) Step(h, input, 0.02);
+      RenderOnly(h, drawContext, context.Get(), target);
+    };
+    auto expectRail = [&](char const* focusId, int expectedOrdinal, float expectedOff,
+                          char const* what) {
+      settleRail();
+      int o = 0;
+      float x = 0.0f, t = 0.0f;
+      const bool fieldsOk = railFields(o, x, t);
+      Check(h.Focus().FocusedId() == focusId && fieldsOk && o == expectedOrdinal &&
+                std::fabs(x - expectedOff) < 1.2f,
+            what);
+    };
+
+    // 反向环绕：首屏焦点 user1 先 LEFT 到添加卡（第 0 项），再 LEFT 应绕到最后一张 user5，
+    // 单调序号进入 -1、相机反向移一个卡距；随后两次 RIGHT 回到初始 user1，不影响后续序列。
+    TapKey(h, input, Key::DPadLeft);
+    expectRail("account-add", 0, 0.0f, "issue71：user1 LEFT → 添加卡（序号 0，偏移仍 0）");
+    TapKey(h, input, Key::DPadLeft);
+    expectRail("account-card-user5", -1, -352.0f,
+               "issue71：添加卡 LEFT → 反向环绕到末卡 user5（序号 -1，相机左移一个卡距）");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24f-account-rail-left-wrap.png");
+    TapKey(h, input, Key::DPadRight);
+    expectRail("account-add", 0, 0.0f, "issue71：反向环绕后 RIGHT 回到添加卡");
+    TapKey(h, input, Key::DPadRight);
+    expectRail("account-card-user1", 1, 0.0f, "issue71：再 RIGHT 回到初始 user1");
+
+    TapKey(h, input, Key::DPadRight);  // user1 → user2，仍不需要滚动
+    expectRail("account-card-user2", 2, 0.0f, "issue71：RIGHT user1→user2（偏移仍为 0）");
+    TapKey(h, input, Key::DPadRight);  // user2 → user3
+    expectRail("account-card-user3", 3, 0.0f, "issue71：RIGHT user2→user3");
+    TapKey(h, input, Key::DPadRight);  // user3 → user4，右缘 1824，仍在安全线内
+    expectRail("account-card-user4", 4, 0.0f, "issue71：RIGHT user3→user4（右缘 1824 不滚）");
+    TapKey(h, input, Key::DPadRight);  // user4 → user5，触发最小滚动到 off=280
+    expectRail("account-card-user5", 5, 280.0f,
+               "issue71：RIGHT user4→user5，聚焦卡滚到右安全线 1896");
+    const Rect user5End = entryRect71("account-card-user5");
+    Check(std::fabs(user5End.x - 1576.0f) < 1.2f &&
+              std::fabs(user5End.Right() - 1896.0f) < 1.2f,
+          "issue71：右端聚焦卡矩形 [1576,1896]，缩放/白框不越物理边");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24d-account-rail-end.png");
+
+    // 末项再 RIGHT：单调序号 5→6，逻辑环绕到第 0 项添加卡；轨道继续同向移动一个卡距。
+    TapKey(h, input, Key::DPadRight);
+    expectRail("account-add", 6, 632.0f,
+               "issue71：末项 RIGHT → 添加卡（序号 6，同向横移，不反向长滚）");
+    const Rect addWrapped = entryRect71("account-add");
+    Check(std::fabs(addWrapped.x - 1576.0f) < 1.2f &&
+              std::fabs(addWrapped.Right() - 1896.0f) < 1.2f,
+          "issue71：环绕后的添加卡完整落在右安全区");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24e-account-rail-wrap-add.png");
+
+    // 添加卡 LEFT：回到最后一张账号卡（反向环绕），偏移从 632 回到 280。
+    TapKey(h, input, Key::DPadLeft);
+    expectRail("account-card-user5", 5, 280.0f,
+               "issue71：添加卡 LEFT → 最后账号 user5（反向环绕）");
+
+    // 删除当前右端卡：X 开框 → Enter 确认；列表收缩到 4 账号，轨道复位到首账号和 0 偏移。
+    PushKey(input, Key::X);
+    Step(h, input);
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(p71 && p71->DebugState().find("dialog=1") != std::string::npos,
+          "issue71：X 打开 user5 移除框");
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    settleRail();
+    const std::string afterRemove = p71 ? p71->DebugState() : std::string();
+    std::printf("  issue71 after remove: %s\n", afterRemove.c_str());
+    Check(afterRemove.find("accounts=4") != std::string::npos &&
+              h.Focus().FocusedId() == "account-card-user1",
+          "issue71：删除 user5 后剩 4 账号，焦点回 user1");
+    int oRemoved = 99;
+    float offRemoved = -1.0f, targetRemoved = -1.0f;
+    Check(railFields(oRemoved, offRemoved, targetRemoved) && oRemoved == 1 &&
+              std::fabs(offRemoved) < 0.6f,
+          "issue71：删除后轨道序号/偏移复位");
+
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHost;
+    g_seedSessionUser = savedSeedUser;
+    g_seedSessionToken = savedSeedToken;
+    g_useUserInfoForTest = savedUserInfoFlag;
+    g_userInfoForTest = savedUserInfo;
+  }
+
+  // ================= issue #71 P1 回归：按住方向键的 Repeat 连发不能把聚焦卡甩出裁剪区 =================
+  // 旧实现在 onDirection 里每收到一次 Repeat 就推进序号，但滚动动画每 ~100ms 被重开、追不上
+  // 连发，焦点注册矩形用滞后的动画值，稳态会偏到裁剪区外（审查事件级仿真：x≈2073 / -401）。
+  // 这里完全不做 settle：直接投递 InputKind::Repeat（InputSource 按住时每 100ms 合成的就是它），
+  // 每步只走一次 16ms Frame + Layout/Render，立即检查本帧注册的聚焦矩形是否仍在 P1 安全区。
+  {
+    const std::string savedSeedHostR = g_seedSessionHost;
+    const std::string savedSeedUserR = g_seedSessionUser;
+    const std::string savedSeedTokenR = g_seedSessionToken;
+    const bool savedUserInfoFlagR = g_useUserInfoForTest;
+    const UserInfo savedUserInfoR = g_userInfoForTest;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "user1";
+    g_seedSessionToken = "user1-token";
+    g_useUserInfoForTest = true;
+    g_userInfoForTest = UserInfo{"user1", true};
+
+    UiHostImpl h;
+    Check(initHost(h), "issue71-repeat：host 初始化");
+    Step(h, input);
+    for (auto const& name : h.Context().accounts.List(kSeedHost))
+      h.Context().accounts.Remove(kSeedHost, name);
+    for (int i = 5; i >= 1; --i)
+      h.Context().accounts.Add(kSeedHost, "user" + std::to_string(i), "token" + std::to_string(i));
+    h.NavigateTo("account", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    Check(h.Focus().FocusedId() == "account-card-user1", "issue71-repeat：起点 user1");
+
+    // 连发 n 个 Repeat；每步 Layout 后读 FocusedRect。聚焦卡未缩放矩形必须完整落在
+    // P1 安全区 [96,1896]（裁剪区 [68,1920] 之内），否则 1.10 放大 + 白框会被裁/不可见。
+    auto runRepeatBurst = [&](Key key, int n, bool& allVisible, int& addHits) {
+      allVisible = true;
+      addHits = 0;
+      for (int i = 0; i < n; ++i)
+      {
+        InputEvent rep;
+        rep.kind = InputKind::Repeat;
+        rep.key = key;
+        input.Push(rep);
+        Step(h, input, 0.016);
+        RenderOnly(h, drawContext, context.Get(), target);
+        const Rect fr = h.Focus().FocusedRect();
+        if (fr.w <= 0.0f || fr.x < 96.0f - 1.0f || fr.Right() > 1896.0f + 1.0f)
+        {
+          allVisible = false;
+          std::printf("  repeat visibility fail: step=%d id=%s rect=%.1f,%.1f,%.1f,%.1f\n", i,
+                      h.Focus().FocusedId().c_str(), fr.x, fr.y, fr.w, fr.h);
+        }
+        if (h.Focus().FocusedId() == "account-add") ++addHits;
+      }
+    };
+
+    bool rightVisible = false;
+    int rightAddHits = 0;
+    runRepeatBurst(Key::DPadRight, 16, rightVisible, rightAddHits);  // ordinal 1 → 17，跨两圈
+    Check(rightVisible, "issue71-repeat：16 次 RIGHT 连发，聚焦卡始终完整在右安全区（不被动画滞后甩出）");
+    Check(rightAddHits >= 2, "issue71-repeat：RIGHT 连发经过首尾环绕的添加卡至少 2 次");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24g-account-rail-repeat-right.png");
+
+    bool leftVisible = false;
+    int leftAddHits = 0;
+    runRepeatBurst(Key::DPadLeft, 20, leftVisible, leftAddHits);  // ordinal 17 → -3，覆盖负序号
+    Check(leftVisible, "issue71-repeat：20 次 LEFT 连发（含负序号反向环绕），聚焦卡始终完整在安全区");
+    RenderPng(h, drawContext, device.Get(), context.Get(), target,
+              L"24h-account-rail-repeat-left.png");
+
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHostR;
+    g_seedSessionUser = savedSeedUserR;
+    g_seedSessionToken = savedSeedTokenR;
+    g_useUserInfoForTest = savedUserInfoFlagR;
+    g_userInfoForTest = savedUserInfoR;
   }
 
   // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。

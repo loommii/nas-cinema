@@ -105,7 +105,7 @@ namespace FnTv
 
         // ---- Phase 2 UI（src/ui）----
         // 输入只做「事件 → ui::InputEvent」的翻译；语义（A/方向/B/文本输入）在 UiHost 里，
-        // 这样 PC 键盘与主机手柄走同一条路径（t78：自动化注入只能走键盘通道）。
+        // 这样 PC 键盘与主机手柄走同一条路径。
         void OnKeyUp(winrt::Windows::UI::Core::CoreWindow const& sender,
                      winrt::Windows::UI::Core::KeyEventArgs const& args);
         void OnCharacterReceived(

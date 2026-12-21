@@ -569,7 +569,7 @@ void UiHostImpl::Dispatch(InputEvent const& ev)
   Screen* top = m_nav ? m_nav->Top() : nullptr;
   if (!top) return;
 
-  // 2) 键盘语义键 → 手柄等价（t78/t68：自动化与 PC 调试只能注入键盘通道）。
+  // 2) 键盘语义键 → 手柄等价（PC 键盘与自动化注入的键盘 VK 走同一套分发）。
   const bool firstPress = (ev.kind == InputKind::KeyDown);
   if (ev.kind == InputKind::Char)
   {

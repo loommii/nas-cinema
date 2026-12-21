@@ -14,6 +14,7 @@
 #include "ui/framework/Navigation.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
+#include "ui/framework/ScrollAnim.h"
 #include "ui/framework/Style.h"
 #include "ui/screens/AssetView.h"
 #include "ui/screens/ScreenProbe.h"
@@ -23,6 +24,7 @@
 #include "Log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -75,6 +77,28 @@ constexpr float kHintItemGap = 40.0f;
 constexpr float kHintRowH = 48.0f;
 constexpr float kHintRight = 1824.0f;
 constexpr float kHintBottom = 1000.0f;
+
+// 单行账号轨道（issue #71）：卡尺寸/间距沿用官方账号网格；96 左骨架不变。
+// 右裁剪放到物理右缘，给第 6 张卡保留 64px 的弱 peek；聚焦卡停在 1896 内，
+// 为 1.10 放大和 4px 白框留净空。左裁剪外扩到 68，容纳聚焦卡向左放大的外溢。
+constexpr float kCardW = 320.0f;
+constexpr float kCardH = 440.0f;
+constexpr float kCardGap = 32.0f;
+constexpr float kCardStep = kCardW + kCardGap;
+constexpr float kCardY = 355.0f;
+constexpr float kRailLeft = 96.0f;
+constexpr float kRailClipLeft = 68.0f;
+constexpr float kRailClipTop = 315.0f;
+constexpr float kRailClipRight = 1920.0f;
+constexpr float kRailClipBottom = 835.0f;
+constexpr float kRailViewportWidth = kRailClipRight - kRailLeft;
+// 总项数达到 6（添加卡 + 5 个账号）时，第 6 张恰在右缘露出 64px；更少时整行放得下，
+// 环绕仍在逻辑层成立，但不制造无意义的循环副本和滚动。
+constexpr int kRailPeekItemCount = 6;
+// 聚焦卡的未缩放右缘收口在 1896：1.10 放大与 4px 白框外溢后仍不越过 1920 物理边。
+constexpr float kFocusRight = 1896.0f;
+constexpr float kRailFadeWidth = 96.0f;
+constexpr float kRailCullMargin = 56.0f;
 
 enum class HintKey
 {
@@ -157,6 +181,46 @@ std::string FindAccountName(std::vector<std::string> const& accounts, std::strin
   return {};
 }
 
+// 循环轨道序号取模：单调序号可以为负（向左环绕时），逻辑下标始终落在 [0,count)。
+int ModRailIndex(int value, int count)
+{
+  int result = value % count;
+  if (result < 0) result += count;
+  return result;
+}
+
+// 外部 SetFocusById（自动落焦/关框回焦/删除）后，把焦点序号收敛到 logical 离 pivot 最近的
+// 一份循环副本：向右取 pivot 前方、向左取后方，避免序号无故横跨整条轨道。
+int NearestRailOrdinal(int logical, int pivot, int count)
+{
+  const int canonical = ModRailIndex(logical, count);
+  const int forwardDelta = (canonical - ModRailIndex(pivot, count) + count) % count;
+  const int forward = pivot + forwardDelta;
+  return forwardDelta <= count - forwardDelta ? forward : forward - count;
+}
+
+Rect RailCardRect(int ordinal, float offset)
+{
+  return Rect{kRailLeft + static_cast<float>(ordinal) * kCardStep - offset, kCardY, kCardW,
+              kCardH};
+}
+
+// 轨道相机是遍历序号的纯函数（不依赖当前偏移），保证左右移动严格可逆、环绕方向与按键一致：
+//   · ordinal 0..4（添加卡 + 前 4 账号）在 P1 视口内，偏移恒 0；ordinal=5 的第 6 项左缘 1856，
+//     右缘露出屏幕 64px，正是 P1 的弱 peek 引导；
+//   · 从 ordinal=5 起把聚焦卡右缘锚到安全线 1896（左缘 1576，给 1.10 缩放 + 4px 白框留净空），
+//     之后每越过一个循环序号偏移 +352（一个卡距），末→首环绕时轨道继续同向滑动而非反向长滚；
+//   · 负序号（首项继续按左）对称地把左绕副本锚到左缘 96，偏移允许为负。
+float RailTargetForOrdinal(int ordinal)
+{
+  if (ordinal < 0) return static_cast<float>(ordinal) * kCardStep;
+  constexpr int kFirstRightAnchored = 5;
+  if (ordinal < kFirstRightAnchored) return 0.0f;
+  const float firstLeft = kRailLeft + kFirstRightAnchored * kCardStep; // 1856
+  const float firstOffset = firstLeft - (kFocusRight - kCardW);        // 280
+  return firstOffset + static_cast<float>(ordinal - kFirstRightAnchored) * kCardStep;
+}
+
 class AccountScreen final : public Screen, public ScreenProbe
 {
 public:
@@ -170,6 +234,9 @@ public:
     m_token = std::make_shared<AsyncToken>();
     ++m_epoch;
     m_switchBusy = false;
+    m_railOrdinal = 0;
+    m_railClock = 0.0;
+    m_railScroll.Reset();
     // issue #61：从「选服务器复用校验失败」收敛到本屏时带 host 参数，展示的是目标服务器的账号，
     // 不是当前会话所在服务器；缺省（常规从首页进入）用当前会话 host。统一去掉可能的 scheme。
     const std::string paramHost = NormalizeScreenHost(params.Get("host"));
@@ -215,6 +282,8 @@ public:
     if (!m_current.empty() && !AccountsContain(m_accounts, m_current))
       m_accounts.insert(m_accounts.begin(), m_current);
     m_autoFocus = true;
+    m_railOrdinal = 0;
+    m_railScroll.Reset();
     FnTv::Log("UI 账号：返回刷新 host=%s current=%s accounts=%zu", m_viewHost.c_str(),
               m_current.c_str(), m_accounts.size());
     RefreshServerConfig();
@@ -269,6 +338,22 @@ public:
   void Frame(ScreenContext&, double dtSeconds) override
   {
     UpdatePress(dtSeconds);
+    m_railClock += dtSeconds;
+    const int railCount = static_cast<int>(m_accounts.size()) + 1;
+    const int railItem = RailLogicalFromFocusId(Host().Focus().FocusedId());
+    if (railCount < kRailPeekItemCount)
+    {
+      // 少量账号整行放得下：只做逻辑首尾环绕，轨道位置恒为初始态。
+      if (railItem >= 0) m_railOrdinal = railItem;
+      m_railScroll.JumpTo(0.0f);
+    }
+    else if (!m_dialogOpen)
+    {
+      // 相机是焦点单调序号的纯函数；HandleRailDirection 负责推进序号与滑动窗口。
+      m_railScroll.Aim(RailTargetForOrdinal(m_railOrdinal), kRailViewportWidth, m_railClock,
+                      ScrollCurve::Quint);
+    }
+    m_railScroll.Step(m_railClock);
     // 「切换服务器」选完（服务器列表把结果写进 Pending 再 Pop 回来）。
     // issue #61：该服务器簿记里有带 token 的账号时，先经 startup 屏校验复用，对齐官方
     // ConnectDeviceActivity；没有可复用凭据才打开该服务器的登录页（原流程）。
@@ -299,34 +384,31 @@ public:
       Host().Nav().Push("server-list", ScreenParams{});
     }, {}, -1.0f, {}, false, style::focusZoomXSmall);
 
-    m_accountRects.clear();
-    // 官方 `activity_account_manager.xml` + `item_account_manager.xml`：卡 320×440、
-    // 列表内边距 96/40/96/80，5 列（5×320 + 4×32 = 1728 = 1824-96）。
-    // 顺序是 [添加用户, 账号…]：adapter 第 0 项是 String（添加用户），
-    // 进入时 `setSelectedPositionSmooth(1)` 选中的是第一个账号。
-    const float cardW = 320.0f;
-    const float cardH = 440.0f;
-    const float gapX = 32.0f;
-    const float gapY = 40.0f;
-    const auto cardRect = [&](size_t slot) {
-      return Rect{96.0f + static_cast<float>(slot % 5) * (cardW + gapX),
-                  355.0f + static_cast<float>(slot / 5) * (cardH + gapY), cardW, cardH};
+    const int railCount = static_cast<int>(m_accounts.size()) + 1;
+    const int focusedLogical = RailLogicalFromFocusId(Host().Focus().FocusedId());
+    if (railCount >= kRailPeekItemCount && focusedLogical >= 0 &&
+        ModRailIndex(m_railOrdinal, railCount) != focusedLogical)
+    {
+      // 外部 SetFocusById（自动落焦/关框回焦）后，把单调序号收敛到最近的循环副本。
+      m_railOrdinal = NearestRailOrdinal(focusedLogical, m_railOrdinal, railCount);
+    }
+    const auto addRailFocus = [&](int logical, std::string id,
+                                  std::function<void()> activate) {
+      // 焦点卡注册在当前遍历序号（环绕时是相邻的新序号）；其余卡保持规范序号 0..N-1。
+      // 左右键由 OnInput 统一拦截（需要识别 Repeat），这里不再注册 onDirection。
+      const int ordinal =
+          (railCount >= kRailPeekItemCount && logical == focusedLogical) ? m_railOrdinal : logical;
+      const Rect rect = RailCardRect(ordinal, m_railScroll.value);
+      Host().Focus().Add(std::move(id), rect, true, std::move(activate), {}, -1.0f,
+                         "account-cards", false, style::focusZoomSmall);
     };
-    m_addRect = cardRect(0);
-    // 官方卡片聚焦缩放：`AbstractC1454ik0.G()` → `C1865nb0(1)` = `lb_focus_zoom_factor_small`
-    // = 109.99756% ≈ 1.10，150ms AccelerateDecelerate（与我们 FocusManager 的缩放同一条曲线）。
-    // 卡片行：同一 row，LEFT/RIGHT 只在卡片间走；DOWN 无下方区域 → 停住（不进入卡内动作按钮，
-    // 按钮只是视觉，每张卡只有一个动作）。UP 由行几何落到右上角「切换服务器」（issue #70）。
-    // 超过 5 个账号的横向滚动与首尾环绕留到后续 issue。
-    Host().Focus().Add("account-add", m_addRect, true, [this]() { AddAccount(); }, {}, -1.0f,
-                       "account-cards", false, style::focusZoomSmall);
+
+    addRailFocus(0, "account-add", [this]() { AddAccount(); });
     for (size_t i = 0; i < m_accounts.size(); ++i)
     {
-      const Rect rect = cardRect(i + 1);
-      m_accountRects.push_back(rect);
       const std::string user = m_accounts[i];
-      Host().Focus().Add("account-card-" + user, rect, true, [this, user]() { Activate(user); },
-                         {}, -1.0f, "account-cards", false, style::focusZoomSmall);
+      addRailFocus(static_cast<int>(i) + 1, "account-card-" + user,
+                   [this, user]() { Activate(user); });
     }
     // 进入时把焦点落在当前账号卡上（官方 `rlUserList.requestFocus()` + 选中第 1 位）。
     // 账号列表是异步填充的，所以等它至少有一张卡再落焦点。
@@ -335,6 +417,13 @@ public:
       m_autoFocus = false;
       const std::string existing = FindAccountName(m_accounts, m_current);
       const std::string current = existing.empty() ? m_accounts.front() : existing;
+      const int logical = RailLogicalFromFocusId("account-card-" + current);
+      if (logical >= 0)
+      {
+        m_railOrdinal = logical;
+        m_railScroll.JumpTo(railCount >= kRailPeekItemCount ? RailTargetForOrdinal(logical)
+                                                            : 0.0f);
+      }
       Host().Focus().SetFocusById("account-card-" + current);
     }
 
@@ -414,9 +503,7 @@ public:
       dc.DrawText(L"长按【A 键】移除账号", Rect{1000.0f, 222.0f, 774.0f, 52.0f}, hint);
     }
 
-    for (size_t i = 0; i < m_accountRects.size() && i < m_accounts.size(); ++i)
-      DrawAccountCard(dc, m_accounts[i], m_accountRects[i]);
-    DrawAddCard(dc, m_addRect);
+    RenderRail(dc);
 
     if (!m_dialogOpen && m_status.empty()) DrawHintBar(dc, rf);
 
@@ -455,6 +542,16 @@ public:
       }
       // 对话框打开且是上一按压已结束后的全新 DOWN：不消费，交给 host 激活模态主按钮。
     }
+    // 左右方向在轨道卡上统一处理（含按住连发 Repeat）。必须在屏层拦截而不是用 FocusManager
+    // 的 onDirection：那个钩子只收得到 Key、收不到 InputKind，无法区分连发。消费后 host 不再
+    // 调 Focus.Move，环绕与相机完全由本屏状态机控制。
+    if (!m_dialogOpen && (ev.kind == InputKind::KeyDown || ev.kind == InputKind::Repeat))
+    {
+      const int railLogical = RailLogicalFromFocusId(Host().Focus().FocusedId());
+      if (railLogical >= 0 && HandleRailDirection(ev.key, railLogical,
+                                                  ev.kind == InputKind::Repeat))
+        return true;
+    }
     // X 是我们自加的手柄快捷入口（官方无 X 手势，遥控器也没有该键）：只对非当前账号打开
     // 移除框。当前账号的正确出口是短按 → Logout（成对清会话+删簿记），不能用只删簿记的 Remove。
     if (!m_dialogOpen && ev.kind == InputKind::KeyDown && ev.key == Key::X)
@@ -467,6 +564,52 @@ public:
       }
     }
     return false;
+  }
+
+  int RailLogicalFromFocusId(std::string const& id) const
+  {
+    if (id == "account-add") return 0;
+    const std::string user = AccountFromFocusId(id);
+    if (user.empty()) return -1;
+    const std::string name = FindAccountName(m_accounts, user);
+    if (name.empty()) return -1;
+    for (size_t i = 0; i < m_accounts.size(); ++i)
+      if (SameUser(m_accounts[i], name)) return static_cast<int>(i) + 1;
+    return -1;
+  }
+
+  // 左右键在卡片轨道上统一由 OnInput 调用（onDirection 钩子拿不到事件类型，无法区分
+  // 按住连发）。不能用 FocusManager 的 rowWrap：那是网格行末绕到相邻行，不是同一行首尾循环。
+  // repeat=InputSource 合成的按住连发；burst=上一段滚动动画还没结束又来新方向（摇杆节流/快按）。
+  // 这两种情况直接把相机落到新目标，避免 ScrollAnim 每 ~100ms 被重开、动画追不上连发而把
+  // 聚焦卡滞留在裁剪区外；只有「静止轨道上的首次按下」走 Quint 平滑滚动。
+  bool HandleRailDirection(Key key, int logical, bool repeat)
+  {
+    if (m_dialogOpen) return false;
+    int delta = 0;
+    switch (key)
+    {
+    case Key::DPadLeft:
+    case Key::LeftThumbLeft:
+    case Key::Left: delta = -1; break;
+    case Key::DPadRight:
+    case Key::LeftThumbRight:
+    case Key::Right: delta = 1; break;
+    default: return false;
+    }
+    const int count = static_cast<int>(m_accounts.size()) + 1;
+    if (count <= 1) return true;
+    if (ModRailIndex(m_railOrdinal, count) != logical)
+      m_railOrdinal = NearestRailOrdinal(logical, m_railOrdinal, count);
+    m_railOrdinal += delta;
+    const int targetLogical = ModRailIndex(m_railOrdinal, count);
+    const std::string targetId =
+        targetLogical == 0 ? "account-add"
+                            : "account-card-" + m_accounts[static_cast<size_t>(targetLogical - 1)];
+    Host().Focus().SetFocusById(targetId);
+    if (repeat || m_railScroll.Running(m_railClock))
+      m_railScroll.JumpTo(RailTargetForOrdinal(m_railOrdinal));
+    return true;
   }
 
   // 按住计时由帧推进（而非墙钟睡眠）：离线自测可用一次大 dt 确定性触发长按。
@@ -498,17 +641,20 @@ public:
     char card[64] = {};
     char title[64] = {};
     char hintRect[64] = {};
+    char rail[128] = {};
     snprintf(card, sizeof(card), "%.1f,%.1f,%.1f,%.1f", m_dialogCardRect.x, m_dialogCardRect.y,
              m_dialogCardRect.w, m_dialogCardRect.h);
     snprintf(title, sizeof(title), "%.1f,%.1f,%.1f,%.1f", m_dialogTitleRect.x, m_dialogTitleRect.y,
              m_dialogTitleRect.w, m_dialogTitleRect.h);
     snprintf(hintRect, sizeof(hintRect), "%.1f,%.1f,%.1f,%.1f", m_dialogHintRect.x,
              m_dialogHintRect.y, m_dialogHintRect.w, m_dialogHintRect.h);
+    snprintf(rail, sizeof(rail), " ordinal=%d off=%.1f target=%.1f", m_railOrdinal,
+             m_railScroll.value, m_railScroll.target);
     return "accounts=" + std::to_string(m_accounts.size()) + " current=" + m_current +
            " server=" + m_serverName + " admin=" + (m_admin ? "1" : "0") +
            " dialog=" + (m_dialogOpen ? "1" : "0") + " kind=" + kind + " dlguser=" +
            m_dialogUser + " hint=" + m_hintUser + " hintstate=" + HintStateName(m_hintState) +
-           " dlgcard=" + card + " dlgtitle=" + title + " dlghint=" + hintRect +
+           " dlgcard=" + card + " dlgtitle=" + title + " dlghint=" + hintRect + rail +
            " armed=" + (m_press.Active() ? "1" : "0") +
            " longfired=" + (m_press.LongFired() ? "1" : "0");
   }
@@ -694,15 +840,133 @@ private:
     m_accounts = Host().Context().accounts.List(m_viewHost);
     ShowStatus(L"已移除账号 " + Wide(user));
     if (!m_accounts.empty())
+    {
+      // 删除会改变循环长度；显式回到第一张账号卡和初始偏移，避免旧序号把新列表滚到错误位置。
+      m_railOrdinal = 1;
+      m_railScroll.JumpTo(0.0f);
       Host().Focus().SetFocusById("account-card-" + m_accounts.front());
+    }
     else
+    {
+      m_railOrdinal = 0;
+      m_railScroll.JumpTo(0.0f);
       Host().Focus().SetFocusById("account-add");
+    }
   }
 
   void ShowStatus(std::wstring text)
   {
     m_status = std::move(text);
     m_statusSeconds = 0.0;
+  }
+
+  // 轨道绘制与焦点注册分离：焦点系统里每个稳定账号 id 只有一个矩形；绘制层按无限序号窗口
+  // 取模，允许环绕动画期间在左右边缘看到同一轨道的循环副本。聚焦卡最后画，避免边缘渐变压住它。
+  struct RailDraw
+  {
+    int ordinal = 0;
+    int logical = 0;
+    Rect rect{};
+    bool add = false;
+    std::string user;
+  };
+
+  void RenderRail(IDrawContext& dc)
+  {
+    const int count = static_cast<int>(m_accounts.size()) + 1;
+    if (count <= 0) return;
+
+    std::vector<RailDraw> draws;
+    const int focusedLogical = RailLogicalFromFocusId(Host().Focus().FocusedId());
+    int focusedOrdinal = m_railOrdinal;
+    if (focusedLogical >= 0 &&
+        ModRailIndex(m_railOrdinal, count) != focusedLogical)
+    {
+      focusedOrdinal = NearestRailOrdinal(focusedLogical, m_railOrdinal, count);
+    }
+
+    if (count < kRailPeekItemCount)
+    {
+      for (int logical = 0; logical < count; ++logical)
+      {
+        RailDraw item;
+        item.ordinal = logical;
+        item.logical = logical;
+        item.rect = RailCardRect(logical, 0.0f);
+        item.add = logical == 0;
+        if (!item.add) item.user = m_accounts[static_cast<size_t>(logical - 1)];
+        draws.push_back(std::move(item));
+      }
+    }
+    else
+    {
+      const float low = (kRailClipLeft - kCardW - kRailCullMargin - kRailLeft +
+                          m_railScroll.value) /
+                         kCardStep;
+      const float high = (kRailClipRight + kRailCullMargin - kRailLeft + m_railScroll.value) /
+                         kCardStep;
+      const int ordinalMin = static_cast<int>(std::floor(low)) - 1;
+      const int ordinalMax = static_cast<int>(std::ceil(high)) + 1;
+      for (int ordinal = ordinalMin; ordinal <= ordinalMax; ++ordinal)
+      {
+        const int logical = ModRailIndex(ordinal, count);
+        // 同一逻辑项在循环窗口中出现多个副本时，焦点 id 只有一份：只画焦点所在序号的那份，
+        // 其余非聚焦副本即使逻辑 id 相同也可绘制（绘制层不做焦点状态查询）。
+        if (logical == focusedLogical && ordinal != focusedOrdinal) continue;
+        RailDraw item;
+        item.ordinal = ordinal;
+        item.logical = logical;
+        item.rect = RailCardRect(ordinal, m_railScroll.value);
+        item.add = logical == 0;
+        if (!item.add) item.user = m_accounts[static_cast<size_t>(logical - 1)];
+        draws.push_back(std::move(item));
+      }
+    }
+
+    const Rect clip{kRailClipLeft, kRailClipTop, kRailClipRight - kRailClipLeft,
+                    kRailClipBottom - kRailClipTop};
+    dc.PushClip(clip);
+
+    bool leftPeek = false;
+    bool rightPeek = false;
+    auto isFocusDraw = [&](RailDraw const& item) {
+      return item.logical == focusedLogical && item.ordinal == focusedOrdinal;
+    };
+    for (RailDraw const& item : draws)
+    {
+      if (isFocusDraw(item)) continue;
+      if (item.rect.x < kRailClipLeft - 0.5f && item.rect.Right() > kRailClipLeft)
+        leftPeek = true;
+      if (item.rect.Right() > kRailClipRight + 0.5f && item.rect.x < kRailClipRight)
+        rightPeek = true;
+      if (item.add) DrawAddCard(dc, item.rect);
+      else DrawAccountCard(dc, item.user, item.rect);
+    }
+
+    // 渐变只压边缘 peek 卡，不压聚焦卡：聚焦卡在渐变之后绘制。左渐变从实际裁剪边开始，
+    // 覆盖 clipL..96 这段外扩裁剪区，避免硬接缝。
+    const Color fadeClear = Color::FromBytes(0x15, 0x17, 0x1A, 0);
+    if (leftPeek)
+    {
+      dc.FillGradientRect(Rect{kRailClipLeft, kRailClipTop,
+                               kRailFadeWidth + (kRailLeft - kRailClipLeft),
+                               kRailClipBottom - kRailClipTop},
+                          style::bgContent1, fadeClear, Gradient::Horizontal);
+    }
+    if (rightPeek)
+    {
+      dc.FillGradientRect(Rect{kRailClipRight - kRailFadeWidth, kRailClipTop, kRailFadeWidth,
+                               kRailClipBottom - kRailClipTop},
+                          fadeClear, style::bgContent1, Gradient::Horizontal);
+    }
+
+    for (RailDraw const& item : draws)
+    {
+      if (!isFocusDraw(item)) continue;
+      if (item.add) DrawAddCard(dc, item.rect);
+      else DrawAccountCard(dc, item.user, item.rect);
+    }
+    dc.PopClip();
   }
 
   // 官方 `tv_account_login` 的位置：整条纵向链（头像 142 → 26 → 名字 52 → 4 → 账号类型 34 →
@@ -719,6 +983,7 @@ private:
   void DrawAccountCard(IDrawContext& dc, std::string const& user, Rect const& rect)
   {
     const bool current = SameUser(user, m_current);
+    // RenderRail 保证同一账号只有焦点所在序号会走到焦点样式，循环副本按普通卡绘制。
     const bool focused = Host().Focus().IsFocused("account-card-" + user);
     // 官方 `C1951ob0`：聚焦时整卡（含边框）放到 1.10，150ms AccelerateDecelerate。
     FocusZoomScope zoom(dc, Host().Focus(), "account-card-" + user, rect);
@@ -902,7 +1167,6 @@ private:
   std::shared_ptr<AsyncToken> m_token;
   unsigned m_epoch = 0;
   std::vector<std::string> m_accounts;
-  std::vector<Rect> m_accountRects;
   std::string m_current;
   // 本屏当前展示哪个服务器的账号：常规进入 = 当前会话 host；带 ScreenParams["host"] 进入
   // （选服务器复用校验失败后的剩余账号）时是目标服务器。所有列表/增删/切账号操作都按它走。
@@ -920,7 +1184,10 @@ private:
   std::wstring m_status;
   double m_statusSeconds = 0.0;
   Rect m_switchRect{};
-  Rect m_addRect{};
+  // 单行循环轨道状态：ordinal 是可越界的单调序号，scroll 复用首页横滚的时长/Quint 曲线。
+  int m_railOrdinal = 0;
+  double m_railClock = 0.0;
+  ScrollAnim m_railScroll;
   // A/Enter 短按/长按互斥（框架统一组件，见 OnInput/UpdatePress）。
   LongPressGesture m_press;
   // 对话框布局矩形：Layout 按内容实测高度算一次，RenderDialog 与 AddModal 共用。
