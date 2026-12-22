@@ -43,10 +43,10 @@
   </ImportGroup>
 
   <PropertyGroup Label="UserMacros">
-    <!-- UWP 版 ffmpeg 静态库（tmp\run-ffmpeg-build.cmd 生成，不入库）。
+    <!-- UWP 版 ffmpeg 静态库（scripts\thirdparty\run-ffmpeg-build.cmd 生成，不入库）。
          换机器要重新跑一次构建脚本。 -->
     <FfmpegRoot>$(ProjectDir)..\tmp\ffmpeg-uwp</FfmpegRoot>
-    <!-- UWP 版 libass 静态栈（tmp\libass-deps\run-libass-build.cmd 生成，不入库）。
+    <!-- UWP 版 libass 静态栈（scripts\thirdparty\run-libass-build.cmd 生成，不入库）。
          libass + harfbuzz + freetype + fribidi，字体提供者用 libass 自带的 DirectWrite
          （不链 fontconfig/expat/iconv）。换机器要重新跑一次构建脚本。 -->
     <LibassRoot>$(ProjectDir)..\tmp\libass-uwp</LibassRoot>

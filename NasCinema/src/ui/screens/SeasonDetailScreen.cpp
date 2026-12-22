@@ -53,6 +53,8 @@ public:
     m_error.clear();
     m_loading = true;
     m_page = ScrollablePage{};
+    m_profile = detail::ProfileDialog{};
+    m_profileCover.reset();
     m_backdrop.reset();
     m_poster.reset();
     m_lastFocus.clear();
@@ -76,6 +78,12 @@ public:
     if (m_token) m_token->alive = false;
     ++m_epoch;
     ++m_prefSeq;
+    // 简介弹窗占着一个模态作用域，离屏必须弹掉，否则下一个屏的焦点会被它的条目挡住。
+    if (m_profile.IsOpen())
+    {
+      m_profile.Close();
+      Host().Focus().PopModal();
+    }
   }
 
   // 从播放页/选集页返回：已看覆盖层落到当前详情与剧集（官方 `refresh_movie_detail`）。
@@ -91,6 +99,7 @@ public:
   {
     m_clock += dtSeconds;
     m_page.Begin(dtSeconds, Metrics());
+    m_profile.Update(dtSeconds);
 
     const std::string& focused = Host().Focus().FocusedId();
     if (focused.empty() || focused == m_lastFocus) return;
@@ -144,23 +153,31 @@ public:
       infoY = bottom + detail::tokens::metaBottom;
     }
 
-    // 简介：非 TV 官方 4 行（T9.java:200）。
+    // 简介：官方 `ProfileView`（view_profile.xml）非 TV 4 行（T9.java:200）+ ellipsize=end，
+    // 可聚焦 → 弹 `ProfileDialog`；marginTop 8（view_media_detail_info.xml）。
     {
-      TextStyle overviewStyle = Text(28.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Top,
-                                     Overflow::Clip);
-      overviewStyle.lineSpacing = detail::tokens::overviewLineSpacing;
-      m_overviewLineH = std::max(detail::LineHeight(tm, overviewStyle), 1.0f);
+      infoY += detail::tokens::profileTopGap;
       const std::wstring source = Wide(m_detail.overview);
       if (source != m_overviewSource || infoW != m_overviewWidth)
       {
         m_overviewSource = source;
         m_overviewWidth = infoW;
-        m_overviewLines = detail::SplitLines(tm, source, overviewStyle, infoW,
+        m_overviewLines = detail::SplitLines(tm, source, detail::ProfileTextStyle(),
+                                             detail::ProfileTextWidth(infoW, 0.0f),
                                              detail::tokens::overviewLinesOther);
       }
-      const float h = m_overviewLineH * static_cast<float>(m_overviewLines.size());
-      m_overviewRect = Rect{infoX, infoY, infoW, h};
-      infoY += h + 28.0f;
+      m_overviewMetrics = detail::LayoutProfileView(tm, infoX, infoY, infoW, 0.0f, m_overviewLines);
+      m_overviewRect = m_overviewMetrics.textBox;
+      if (!m_overviewLines.empty())
+      {
+        AddFocus("detail-overview", m_overviewMetrics.focusBox, [this]() { OpenProfile(); }, -1.0f,
+                 detail::tokens::profileFocusZoom);
+        infoY = m_overviewMetrics.focusBox.Bottom() + 28.0f;
+      }
+      else
+      {
+        infoY += 28.0f;
+      }
     }
 
     const std::wstring playLabel = PlayLabel();
@@ -240,6 +257,14 @@ public:
     }
 
     m_page.Mark(y);
+
+    // 简介弹窗（官方 dialog_profile）：全屏 BgCoverView + NestedScrollView；打开时模态挡住底页。
+    if (m_profile.IsOpen())
+    {
+      m_profile.ApplyProfile(tm, BuildProfileSpec());
+      Host().Focus().AddModal("detail-profile-body", Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight},
+                              true, []() {}, {}, -1.0f);
+    }
     m_page.End();
   }
 
@@ -255,14 +280,8 @@ public:
       return;
     }
 
-    if (m_backdrop)
-      DrawCover(dc, m_backdrop, Rect{0, 0, kDesignWidth, kDesignHeight}, 0.0f, style::bgContent0);
-    dc.FillGradientRect(Rect{0, 0, 1500.0f, kDesignHeight},
-                        Color::FromBytes(0x10, 0x11, 0x14, 0xF2),
-                        Color::FromBytes(0x10, 0x11, 0x14, 0x00), Gradient::Horizontal);
-    dc.FillGradientRect(Rect{0, 560.0f, kDesignWidth, 520.0f},
-                        Color::FromBytes(0x10, 0x11, 0x14, 0x00),
-                        Color::FromBytes(0x10, 0x11, 0x14, 0xFF), Gradient::Vertical);
+    // 官方 `BgCoverView`：bg_details 渐变 + 模糊封面 + bg_details_trans_deep 遮罩（季页不随焦点淡出）。
+    detail::DrawBgCover(dc, m_backdrop, 1.0f);
 
     if (!m_error.empty())
     {
@@ -279,10 +298,9 @@ public:
     TextStyle title = Text(56.0f, style::textTitle, style::weightBold, HAlign::Left, VAlign::Middle);
     dc.DrawText(Wide(m_detail.title), m_titleRect, title);
     detail::DrawMetaRuns(dc, m_metaRects);
-    TextStyle overview = Text(28.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Top,
-                              Overflow::Clip);
-    overview.lineSpacing = detail::tokens::overviewLineSpacing;
-    detail::DrawLines(dc, m_overviewLines, m_overviewRect, overview, m_overviewLineH);
+    if (!m_overviewLines.empty())
+      detail::DrawProfileView(dc, Host().Focus(), "detail-overview", m_overviewMetrics,
+                              m_overviewLines);
     detail::DrawActionButtons(dc, Host().Focus(), {"detail-play", "detail-fav", "detail-watched"},
                               m_buttons, PlayLabel(), m_detail.favorite,
                               m_detail.watched);
@@ -310,6 +328,9 @@ public:
     }
 
     m_page.PopClip(rf);
+
+    // 弹窗画在整页之上（官方是独立 Dialog 窗口）。
+    if (m_profile.IsOpen()) m_profile.Draw(dc, rf);
   }
 
   std::string DebugState() const override
@@ -319,14 +340,25 @@ public:
            " error=" + (m_error.empty() ? "0" : "1") +
            " view=" + (m_cardMode ? std::string("card") : std::string("button")) +
            " cards=" + std::to_string(m_episodeRects.size()) +
-           " buttons=" + std::to_string(m_episodeButtonRects.size());
+           " buttons=" + std::to_string(m_episodeButtonRects.size()) + " " +
+           m_profile.StateText();
   }
 
-  bool OnBack(ScreenContext&) override { return false; }
+  bool OnBack(ScreenContext&) override
+  {
+    if (m_profile.IsOpen())
+    {
+      CloseProfile();
+      return true;
+    }
+    return false;
+  }
 
-  // 方向键：官方季页根同样是 `TrBoxScrollView`，焦点到边缘后页面继续滚。
+  // 方向键：弹窗打开时全部转给弹窗（官方 dialog_profile 的 NestedScrollView），不动底页；
+  // 否则走页面滚动（官方季页根同样是 `TrBoxScrollView`，焦点到边缘后页面继续滚）。
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
+    if (m_profile.IsOpen()) return m_profile.OnDirection(ev);
     return m_page.OnDirection(ev, Host().Focus());
   }
 
@@ -384,9 +416,14 @@ private:
           return;
         }
         m_detail = std::move(detail);
-        // 背景按画布同宽取图（官方详情页 Oh0.g(1920, url)），1280 会被放大 1.5×。
-    RequestImage(m_detail.backdropUrl, 1920, 1080, true);
+        // 页面背景按画布同宽取图（官方详情页 Oh0.g(1920, url)）：季详情的页面背景用父剧集的
+        // parentBackdrops（官方 `C1989p00.d0`），列表抓包里该字段可能为空，退回季自身背图。
+        const std::string& pageBackdrop = !m_detail.parentBackdropUrl.empty()
+                                              ? m_detail.parentBackdropUrl
+                                              : m_detail.backdropUrl;
+        RequestImage(pageBackdrop, 1920, 1080, true);
         RequestImage(m_detail.posterUrl, 600, 900, false);
+        RequestImage(m_detail.logoUrl, 900, 300, false, true);
         LoadEpisodes();
       });
     });
@@ -433,24 +470,87 @@ private:
     m_metaRects.clear();
     m_loading = true;
     m_page = ScrollablePage{};
+    m_profile = detail::ProfileDialog{};
+    m_profileCover.reset();
     Load(Host().Context());
     FnTv::Log("UI Season 详情：重试 %s", m_guid.c_str());
   }
 
-  void RequestImage(std::string const& url, int width, int height, bool backdrop)
+  // 简介弹窗（官方 ProfileDialog / dialog_profile）：`T9.X` 的 ProfileView 参数为
+  // title = tvTitle（Season 才用它，空则退回 title）、subtitle 不传、body = overview、
+  // logo = logoUrl、bg = bgImageUrl（季条目自身的 backdrops ?: posters）。
+  detail::ProfileSpec BuildProfileSpec() const
+  {
+    detail::ProfileSpec spec;
+    // 官方 `T9.X`：type == "Season" 时 title 取 tvTitle（剧名）；为空退回季名（第 1 季）。
+    const std::string& title = !m_detail.tvTitle.empty() ? m_detail.tvTitle : m_detail.title;
+    spec.title = Wide(title);
+    spec.body = Wide(m_detail.overview);
+    spec.hasLogo = !m_detail.logoUrl.empty();
+    spec.logo = m_logo;
+    return spec;
+  }
+
+  void OpenProfile()
+  {
+    if (m_profile.IsOpen()) return;
+    m_profile.Open();
+    m_profile.SetBackground(m_profileCover);
+    Host().Focus().PushModal(detail::ProfileDialog::kModalId);
+    RequestProfileCover();
+  }
+
+  void CloseProfile()
+  {
+    if (!m_profile.IsOpen()) return;
+    m_profile.Close();
+    Host().Focus().PopModal();
+  }
+
+  // 弹窗背景：官方 `BgCoverView.a(null, bgImageUrl)` → 1920×1080 解码、下采样 3、半径 25 模糊。
+  void RequestProfileCover()
+  {
+    if (!m_detail.backdropUrl.empty() && !m_profileCover)
+    {
+      auto token = m_token;
+      MessageQueue* queue = &Host().Messages();
+      const std::string url = m_detail.backdropUrl;
+      Host().Context().services.Posters().RequestBlurred(
+          url, 1920, 1080, detail::tokens::bgBlurRadius,
+          detail::tokens::bgBlurSampling,
+          [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
+            if (!bitmap) return;
+            queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
+              if (!token->alive || url != m_detail.backdropUrl) return;
+              m_profileCover = bitmap;
+              m_profile.SetBackground(m_profileCover);
+            });
+          });
+    }
+  }
+
+  // 页面背景走 `BgCoverView.a(null, url)` 的模糊变体；海报走清晰图。
+  void RequestImage(std::string const& url, int width, int height, bool backdrop,
+                    bool logo = false)
   {
     if (url.empty()) return;
     auto token = m_token;
     MessageQueue* queue = &Host().Messages();
-    Host().Context().services.Posters().Request(
-        url, width, height, [this, queue, token, backdrop](std::shared_ptr<IBitmap> bitmap) {
-          if (!bitmap) return;
-          queue->Post(0, [this, token, backdrop, bitmap = std::move(bitmap)]() {
-            if (!token->alive) return;
-            if (backdrop) m_backdrop = bitmap;
-            else m_poster = bitmap;
-          });
-        });
+    auto done = [this, queue, token, backdrop, logo](std::shared_ptr<IBitmap> bitmap) {
+      if (!bitmap) return;
+      queue->Post(0, [this, token, backdrop, logo, bitmap = std::move(bitmap)]() {
+        if (!token->alive) return;
+        if (logo) m_logo = bitmap;
+        else if (backdrop) m_backdrop = bitmap;
+        else m_poster = bitmap;
+      });
+    };
+    if (backdrop)
+      Host().Context().services.Posters().RequestBlurred(
+          url, width, height, detail::tokens::bgBlurRadius,
+          detail::tokens::bgBlurSampling, done);
+    else
+      Host().Context().services.Posters().Request(url, width, height, done);
   }
 
   void RequestEpisodePoster(std::string const& url)
@@ -657,6 +757,9 @@ private:
   std::vector<Rect> m_episodeButtonRects;
   std::vector<FocusRect> m_focusRects;
   ScrollablePage m_page;
+  detail::ProfileDialog m_profile;          // 简介弹窗（官方 dialog_profile）
+  std::shared_ptr<IBitmap> m_profileCover;  // 弹窗背景模糊变体（懒加载）
+  std::shared_ptr<IBitmap> m_logo;          // 标题 logo（官方 riv_logo，季条目通常没有）
   std::shared_ptr<IBitmap> m_backdrop;
   std::shared_ptr<IBitmap> m_poster;
   std::map<std::string, std::shared_ptr<IBitmap>> m_episodePosters;
@@ -666,7 +769,7 @@ private:
   std::vector<std::wstring> m_overviewLines;
   std::wstring m_overviewSource;
   float m_overviewWidth = 0.0f;
-  float m_overviewLineH = 0.0f;
+  detail::ProfileViewMetrics m_overviewMetrics{};
   double m_clock = 0.0;
   bool m_loading = false;
 

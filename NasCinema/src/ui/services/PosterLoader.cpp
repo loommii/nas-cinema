@@ -4,6 +4,7 @@
 #include "Log.h"
 #include "ui/services/PosterLoader.h"
 
+#include "ui/services/ImageBlur.h"
 #include "ui/services/Stores.h"
 
 #include <algorithm>
@@ -93,6 +94,20 @@ PosterLoaderImpl::~PosterLoaderImpl()
 ui::IPosterLoader::Token PosterLoaderImpl::Request(std::string url, int maxWidth, int maxHeight,
                                                    Callback cb)
 {
+  return RequestImpl(std::move(url), maxWidth, maxHeight, 0, 0, std::move(cb));
+}
+
+ui::IPosterLoader::Token PosterLoaderImpl::RequestBlurred(std::string url, int maxWidth,
+                                                          int maxHeight, int radius, int sampling,
+                                                          Callback cb)
+{
+  return RequestImpl(std::move(url), maxWidth, maxHeight, radius, std::max(sampling, 1),
+                     std::move(cb));
+}
+
+ui::IPosterLoader::Token PosterLoaderImpl::RequestImpl(std::string url, int maxWidth, int maxHeight,
+                                                       int radius, int sampling, Callback cb)
+{
   const Token token = m_nextToken.fetch_add(1);
   if (!cb)
     return token;
@@ -103,8 +118,8 @@ ui::IPosterLoader::Token PosterLoaderImpl::Request(std::string url, int maxWidth
     return token;
   }
 
-  // 键含目标尺寸：同 URL 不同 clamp 的请求必须分开去重与缓存（同屏/跨屏都可能出现）。
-  const std::string key = CacheKey(url, maxWidth, maxHeight);
+  // 键含目标尺寸与模糊半径：同 URL 不同 clamp/模糊的请求必须分开去重与缓存（同屏/跨屏都可能出现）。
+  const std::string key = CacheKey(url, maxWidth, maxHeight, radius, sampling);
 
   {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -125,19 +140,27 @@ ui::IPosterLoader::Token PosterLoaderImpl::Request(std::string url, int maxWidth
     // 先查缓存（在锁内做，保证与「工作线程刚 Put 完、尚未清 inflight」的窗口不重复起任务）。
     auto hit = m_cache.Get(key);
     m_inflight.emplace(key, std::vector<Waiter>{Waiter{token, std::move(cb)}});
-    m_queue.push_back(Job{key, url, maxWidth, maxHeight, std::move(hit)});
+    m_queue.push_back(Job{key, url, maxWidth, maxHeight, radius, sampling, std::move(hit)});
     m_condition.notify_one();
   }
   return token;
 }
 
-std::string PosterLoaderImpl::CacheKey(std::string const& url, int maxWidth, int maxHeight)
+std::string PosterLoaderImpl::CacheKey(std::string const& url, int maxWidth, int maxHeight,
+                                       int radius, int sampling)
 {
   std::string key{url};
   key += '@';
   key += std::to_string(maxWidth);
   key += 'x';
   key += std::to_string(maxHeight);
+  if (radius > 0)
+  {
+    key += "b";
+    key += std::to_string(radius);
+    key += 's';
+    key += std::to_string(sampling);
+  }
   return key;
 }
 
@@ -174,7 +197,8 @@ void PosterLoaderImpl::WorkerMain()
     std::shared_ptr<ui::IBitmap> bitmap = job.cached;
     if (!bitmap)
     {
-      bitmap = Load(job.key, job.url, job.maxWidth, job.maxHeight);
+      bitmap = Load(job.key, job.url, job.maxWidth, job.maxHeight, job.blurRadius,
+                    job.blurSampling);
       if (bitmap)
         m_cache.Put(job.key, bitmap);
     }
@@ -206,7 +230,8 @@ void PosterLoaderImpl::NoteFailure(char const* stage, std::string const& url,
 }
 
 std::shared_ptr<ui::IBitmap> PosterLoaderImpl::Load(std::string const& key, std::string const& url,
-                                                    int maxWidth, int maxHeight)
+                                                    int maxWidth, int maxHeight, int blurRadius,
+                                                    int blurSampling)
 {
   if (auto hit = m_cache.Get(key))
     return hit;
@@ -219,12 +244,25 @@ std::shared_ptr<ui::IBitmap> PosterLoaderImpl::Load(std::string const& key, std:
     return nullptr;
   }
 
+  // 模糊变体在「目标尺寸 / sampling」上解码：与官方 Glide「先按 1920×1080 解码再下采样
+  // sampling 倍再模糊」等价（WebpDecoder 只缩小不放大，等比）。
+  int decodeWidth = maxWidth;
+  int decodeHeight = maxHeight;
+  if (blurRadius > 0 && blurSampling > 1)
+  {
+    if (decodeWidth > 0) decodeWidth = std::max(1, decodeWidth / blurSampling);
+    if (decodeHeight > 0) decodeHeight = std::max(1, decodeHeight / blurSampling);
+  }
+
   ui::ImageBuffer image;
-  if (!DecodeBytes(bytes, maxWidth, maxHeight, image, why) || !HasPixels(image))
+  if (!DecodeBytes(bytes, decodeWidth, decodeHeight, image, why) || !HasPixels(image))
   {
     NoteFailure("解码", url, why.empty() ? (std::string("解码结果 ")+std::to_string(image.width)+"x"+std::to_string(image.height)) : why);
     return nullptr;
   }
+  // 模糊变体：在解码后的小图上做高斯近似（与官方 Glide 的 transformation 同一阶段），
+  // 纹理上传拿到的就是模糊后的位图，绘制端零额外开销。
+  if (blurRadius > 0) ImageBlur::Blur(image, blurRadius);
 
   // 纹理由 backend 上传；services 只产出 ImageBuffer。
   auto bitmap = m_bitmaps.CreateFromBgra(image);

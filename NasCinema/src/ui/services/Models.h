@@ -36,6 +36,8 @@ struct MediaItem
   std::string posters;
   std::string backdrop;
   std::string backdrops;
+  std::string parentBackdrops; // 季条目上父剧集的背景（官方 `parentBackdrops`）
+  std::string tvTitle;         // `tv_title`：季/集条目上的剧名
   std::string logo;
   std::string overview;
   std::string releaseDate;

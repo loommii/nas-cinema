@@ -186,6 +186,11 @@ public:
   {
     if (m_target) m_target->FillGradientRect(r, from, to, dir);
   }
+  void FillGradientRect3(Rect const& r, Color const& start, Color const& center, Color const& end,
+                         Gradient dir) override
+  {
+    if (m_target) m_target->FillGradientRect3(r, start, center, end, dir);
+  }
   void DrawLine(Point const& a, Point const& b, float width, Color const& c) override
   {
     if (m_target) m_target->DrawLine(a, b, width, c);

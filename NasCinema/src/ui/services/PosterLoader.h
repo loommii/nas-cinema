@@ -48,13 +48,19 @@ public:
   PosterLoaderImpl& operator=(PosterLoaderImpl const&) = delete;
 
   Token Request(std::string url, int maxWidth, int maxHeight, Callback cb) override;
+  Token RequestBlurred(std::string url, int maxWidth, int maxHeight, int radius, int sampling,
+                       Callback cb) override;
   void Cancel(Token token) override;
   Stats GetStats() const override;
 
 private:
-  // 缓存键（URL + 目标尺寸）。inflight 去重与 LRU 共用，不能一处用 URL、另一处用键，
-  // 否则同 URL 不同尺寸的请求会被错误合并，或缓存命中不到自己的那一份。
-  static std::string CacheKey(std::string const& url, int maxWidth, int maxHeight);
+  // 缓存键（URL + 目标尺寸 + 模糊参数）。inflight 去重与 LRU 共用，不能一处用 URL、另一处用键，
+  // 否则同 URL 不同尺寸/不同模糊的请求会被错误合并，或缓存命中不到自己的那一份。
+  // radius = 0 是清晰图（键里不带后缀，与旧缓存键逐字节一致）。
+  static std::string CacheKey(std::string const& url, int maxWidth, int maxHeight, int radius = 0,
+                              int sampling = 0);
+  Token RequestImpl(std::string url, int maxWidth, int maxHeight, int radius, int sampling,
+                    Callback cb);
 
   struct Waiter
   {
@@ -64,10 +70,12 @@ private:
 
   struct Job
   {
-    std::string key; // CacheKey(url, maxWidth, maxHeight)
+    std::string key; // CacheKey(url, maxWidth, maxHeight, blurRadius)
     std::string url;
     int maxWidth = 0;
     int maxHeight = 0;
+    int blurRadius = 0;                  // >0 = 解码后做模糊（官方 BlurTransformation）
+    int blurSampling = 0;                // 模糊前下采样倍数（仅 blurRadius > 0 有意义）
     std::shared_ptr<ui::IBitmap> cached; // 非空 = 缓存命中，直接投递
   };
 
@@ -78,7 +86,7 @@ private:
   void WorkerMain();
   void Deliver(std::vector<Waiter> waiters, std::shared_ptr<ui::IBitmap> bitmap);
   std::shared_ptr<ui::IBitmap> Load(std::string const& key, std::string const& url, int maxWidth,
-                                    int maxHeight);
+                                    int maxHeight, int blurRadius, int blurSampling);
   bool FetchBytes(std::string const& url, std::string& bytes, std::string& why);
   bool DecodeBytes(std::string const& bytes, int maxWidth, int maxHeight,
                    ui::ImageBuffer& image, std::string& why);

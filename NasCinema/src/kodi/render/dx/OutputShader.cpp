@@ -18,7 +18,7 @@ using namespace Microsoft::WRL;
 
 namespace
 {
-// 输出 shader 的 HLSL 源码已移到 tmp/libass-deps/shader/output.hlsl，离线 fxc 预编译成
+// 输出 shader 的 HLSL 源码已移到 NasCinema/tools/shaders/output.hlsl，离线 fxc 预编译成
 // OutputShaderBytes.h（kOutputShaderVS/kOutputShaderPS）。这里不再内联 HLSL、不再运行时 D3DCompile：
 // exe 导入 D3DCOMPILER_47.dll 在 UWP 沙箱可能加载失败，Create 失败 → FinalOutput 不画 → 黑屏
 // （AGENTS.md 平台事实 2）。

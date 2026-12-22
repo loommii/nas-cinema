@@ -165,6 +165,8 @@ MediaItem MapMediaItem(ui::IJsonValue const& object)
   item.posters = json::Str(&object, "posters");
   item.backdrop = json::Str(&object, "backdrop");
   item.backdrops = json::Str(&object, "backdrops");
+  item.parentBackdrops = json::Str(&object, "parentBackdrops");
+  item.tvTitle = json::Str(&object, "tv_title");
   item.logo = FirstString(&object, {"logo", "logos"});
   item.overview = json::Str(&object, "overview");
   item.releaseDate = json::Str(&object, "release_date");

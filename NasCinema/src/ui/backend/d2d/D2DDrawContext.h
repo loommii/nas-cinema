@@ -80,6 +80,8 @@ public:
   void StrokeRect(Rect const& r, float width, Color const& c) override;
   void StrokeRoundedRect(Rect const& r, float radius, float width, Color const& c) override;
   void FillGradientRect(Rect const& r, Color const& from, Color const& to, Gradient dir) override;
+  void FillGradientRect3(Rect const& r, Color const& start, Color const& center, Color const& end,
+                         Gradient dir) override;
   void DrawLine(Point const& a, Point const& b, float width, Color const& c) override;
   void DrawFocusRing(Rect const& r, float radius, float width, Color const& c) override;
 
@@ -121,11 +123,15 @@ private:
     int vAlign;
     int overflow;
     bool icon;
+    // 行距也决定排版结果（MeasureText 的高度是排出来的行高），不进键就会串缓存。
+    float lineSpacing;
+    float lineHeight;
 
     bool operator<(TextKey const& o) const
     {
-      return std::tie(size, weight, hAlign, vAlign, overflow, icon) <
-             std::tie(o.size, o.weight, o.hAlign, o.vAlign, o.overflow, o.icon);
+      return std::tie(size, weight, hAlign, vAlign, overflow, icon, lineSpacing, lineHeight) <
+             std::tie(o.size, o.weight, o.hAlign, o.vAlign, o.overflow, o.icon, o.lineSpacing,
+                      o.lineHeight);
     }
   };
 

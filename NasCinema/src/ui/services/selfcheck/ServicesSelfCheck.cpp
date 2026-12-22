@@ -26,6 +26,7 @@
 #include "ui/services/AccountSettingsModel.h"
 #include "ui/services/AssetLoader.h"
 #include "ui/services/Authx.h"
+#include "ui/services/ImageBlur.h"
 #include "ui/services/LruCache.h"
 #include "ui/services/Json.h"
 #include "ui/services/Mdns.h"
@@ -241,6 +242,8 @@ public:
                    Callback cb) override
   {
     ++decodeCalls;
+    m_lastMaxWidth = maxWidth;
+    m_lastMaxHeight = maxHeight;
     if (gateEnabled)
     {
       std::unique_lock<std::mutex> lock(mutex);
@@ -249,10 +252,18 @@ public:
     if (delayMs > 0)
       std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
     ui::ImageBuffer image;
-    image.width = 10;
-    image.height = 10;
-    image.stride = 40;
-    image.bgra = std::make_shared<const std::string>(400, 'x');
+    if (syntheticPixels)
+    {
+      image = *syntheticPixels;
+      image.bgra = std::make_shared<const std::string>(*syntheticPixels->bgra);
+    }
+    else
+    {
+      image.width = 10;
+      image.height = 10;
+      image.stride = 40;
+      image.bgra = std::make_shared<const std::string>(400, 'x');
+    }
     m_lastEncodedSize = encoded ? encoded->size() : 0;
     if (cb)
       cb(image);
@@ -269,6 +280,10 @@ public:
 
   std::atomic<int> decodeCalls{0};
   std::atomic<size_t> m_lastEncodedSize{0};
+  std::atomic<int> m_lastMaxWidth{-1};
+  std::atomic<int> m_lastMaxHeight{-1};
+  // 非空时用这组像素代替默认 10×10：模糊测试要量「边缘像素被平滑 vs 保持硬边」。
+  std::shared_ptr<ui::ImageBuffer> syntheticPixels;
   bool gateEnabled = false;
   int delayMs = 0;
   std::mutex mutex;
@@ -2268,6 +2283,77 @@ void TestPosterLoader()
               std::to_string(bitmaps.uploads.load()));
   }
 
+  // H) issue #83：模糊变体 RequestBlurred（官方 Glide BlurTransformation(radius, sampling)）。
+  //    · 解码尺寸 = 目标尺寸 / sampling（1920×1080 / 3 → 640×360；人物页 / 10 → 192×108）；
+  //    · 小图上做高斯近似：左半纯白、右半纯黑的硬边经过模糊后，接缝两侧像素被拉向中间值；
+  //    · 缓存键含 radius/sampling：同 URL 同尺寸的清晰请求与模糊请求各缓存一份、互不串用。
+  {
+    FakeImageDecoder decoder;
+    FakeBitmapFactory bitmaps;
+    ui::ImageBuffer src;
+    src.width = 32;
+    src.height = 8;
+    src.stride = 32 * 4;
+    auto pixels = std::make_shared<std::string>(static_cast<size_t>(src.stride) * src.height, '\0');
+    for (int y = 0; y < src.height; ++y)
+    {
+      for (int x = 0; x < 32; ++x)
+      {
+        const uint8_t v = x < 16 ? 255 : 0;
+        for (int c = 0; c < 3; ++c)
+          (*pixels)[static_cast<size_t>(y) * src.stride + x * 4 + c] = static_cast<char>(v);
+        (*pixels)[static_cast<size_t>(y) * src.stride + x * 4 + 3] = static_cast<char>(255);
+      }
+    }
+    src.bgra = pixels;
+    decoder.syntheticPixels = std::make_shared<ui::ImageBuffer>(src);
+
+    ui::services::PosterLoaderImpl loader(http, decoder, bitmaps, storage, credentials, 3);
+    const std::string blurUrl =
+        "http://192.168.1.10:45346/v/api/v1/sys/img/backdrop.webp?w=1920";
+    std::atomic<int> blurredCalls{0};
+    std::atomic<int> clearCalls{0};
+    // 模糊请求：先按 1920×1080 再 / sampling 3 → 解码尺寸 640×360。
+    loader.RequestBlurred(blurUrl, 1920, 1080, 25, 3, [&](std::shared_ptr<ui::IBitmap> bitmap) {
+      if (bitmap) ++blurredCalls;
+    });
+    Check(waitUntil([&]() { return blurredCalls.load() == 1; }, 3000),
+          "RequestBlurred：模糊变体回调非空位图");
+    Check(decoder.m_lastMaxWidth.load() == 640 && decoder.m_lastMaxHeight.load() == 360,
+          "RequestBlurred：下采样 3 倍后按 640×360 解码（1920/3 × 1080/3）",
+          std::to_string(decoder.m_lastMaxWidth.load()) + "x" +
+              std::to_string(decoder.m_lastMaxHeight.load()));
+    // 同 URL 同尺寸的清晰请求不能被模糊缓存命中（键含 radius/sampling）→ 另起一次解码。
+    const int decodeBefore = decoder.decodeCalls.load();
+    loader.Request(blurUrl, 1920, 1080, [&](std::shared_ptr<ui::IBitmap> bitmap) {
+      if (bitmap) ++clearCalls;
+    });
+    Check(waitUntil([&]() { return clearCalls.load() == 1; }, 3000) &&
+              decoder.decodeCalls.load() == decodeBefore + 1,
+          "RequestBlurred：清晰请求与模糊请求各自缓存（缓存键含 radius/sampling）");
+    Check(decoder.m_lastMaxWidth.load() == 1920 && decoder.m_lastMaxHeight.load() == 1080,
+          "Request：清晰请求仍按原尺寸 1920×1080 解码");
+    // 再发一次同参数模糊请求：命中模糊缓存，不再解码；再次命中清晰缓存。
+    const int dec2 = decoder.decodeCalls.load();
+    std::atomic<int> again{0};
+    loader.RequestBlurred(blurUrl, 1920, 1080, 25, 3, [&](std::shared_ptr<ui::IBitmap> b) {
+      if (b) ++again;
+    });
+    Check(waitUntil([&]() { return again.load() == 1; }, 3000) &&
+              decoder.decodeCalls.load() == dec2,
+          "RequestBlurred：同参数二次请求命中缓存（不再解码）");
+    // 人物页采样 10：1920/10 × 1080/10 → 192×108，键与 sampling 3 的不同。
+    std::atomic<int> personCalls{0};
+    loader.RequestBlurred(blurUrl, 1920, 1080, 25, 10, [&](std::shared_ptr<ui::IBitmap> b) {
+      if (b) ++personCalls;
+    });
+    Check(waitUntil([&]() { return personCalls.load() == 1; }, 3000) &&
+              decoder.m_lastMaxWidth.load() == 192 && decoder.m_lastMaxHeight.load() == 108,
+          "RequestBlurred：sampling 10 → 192×108（人物页背景）",
+          std::to_string(decoder.m_lastMaxWidth.load()) + "x" +
+              std::to_string(decoder.m_lastMaxHeight.load()));
+  }
+
   // G) IUiServices::Posters() 暴露面（默认空实现，旧实现者不改也能编译）。
   {
     TestServices services(storage);
@@ -2275,6 +2361,45 @@ void TestPosterLoader()
     Check(stats.cached == 0 && stats.bytes == 0 && stats.evictions == 0,
           "IUiServices::Posters() 暴露（NullPosterLoader 默认实现）");
   }
+}
+
+// ---------------- 4a) 图像模糊（issue #83） ----------------
+
+void TestImageBlur()
+{
+  Section("ImageBlur（官方 BlurTransformation 的 CPU 近似，issue #83）");
+  // 左半 255 / 右半 0 的硬边经过模糊：接缝两侧应被拉向中间值，远端像素保持不变。
+  // 宽度取 200（seam 在 100）：radius 25 的三次盒式核支撑约 30px，远端 0 / 199 不被污染。
+  ui::ImageBuffer image;
+  image.width = 200;
+  image.height = 16;
+  image.stride = image.width * 4;
+  auto pixels = std::make_shared<std::string>(static_cast<size_t>(image.stride) * image.height, '\0');
+  for (int y = 0; y < image.height; ++y)
+    for (int x = 0; x < image.width; ++x)
+    {
+      const uint8_t v = x < 100 ? 255 : 0;
+      for (int c = 0; c < 3; ++c)
+        (*pixels)[static_cast<size_t>(y) * image.stride + x * 4 + c] = static_cast<char>(v);
+      (*pixels)[static_cast<size_t>(y) * image.stride + x * 4 + 3] = static_cast<char>(255);
+    }
+  image.bgra = pixels;
+  ui::services::ImageBlur::Blur(image, 25);
+  auto at = [&](int x, int y) -> int {
+    return static_cast<unsigned char>((*image.bgra)[static_cast<size_t>(y) * image.stride + x * 4]);
+  };
+  std::printf("  blur: edge=%d farLeft=%d farRight=%d\n", at(100, 8), at(0, 8), at(199, 8));
+  Check(at(100, 8) > 20 && at(100, 8) < 235, "ImageBlur：硬边接缝被平滑（像素进入中间值）");
+  Check(at(0, 8) == 255 && at(199, 8) == 0, "ImageBlur：远端像素保持（边界 clamp）");
+  Check(image.width == 200 && image.height == 16 && image.stride == 200 * 4,
+        "ImageBlur：尺寸/stride 不变");
+  // 非法输入原样返回、不崩。
+  ui::ImageBuffer empty;
+  ui::services::ImageBlur::Blur(empty, 25);
+  Check(!empty.bgra && empty.width == 0, "ImageBlur：空缓冲安全返回");
+  ui::ImageBuffer noop = image;
+  ui::services::ImageBlur::Blur(noop, 0);
+  Check(noop.width == 200 && noop.bgra == image.bgra, "ImageBlur：radius 0 不处理");
 }
 
 // ---------------- 4b) 账号簿带 token（t84） ----------------
@@ -2743,6 +2868,7 @@ int main(int argc, char** argv)
   TestLoginFinish();
   TestTokenCheck();
   TestPosterLoader();
+  TestImageBlur();
   TestAssetLoader();
   TestImages(lossyPath, losslessPath);
   TestQr();

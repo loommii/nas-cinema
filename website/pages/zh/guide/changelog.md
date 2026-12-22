@@ -4,6 +4,22 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.5.6.0 {#v1-5-6-0}
+
+*2026-12-23* · [下载 NasCinema-1.5.6.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.6.0/NasCinema-1.5.6.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.6.0)
+
+这版重做了电影、电视节目、季和演员几类详情页：简介可以点开看全文，背景和显示效果也跟官方对齐了。
+
+电影、季和演员详情页的简介现在都能选中。把焦点移到简介上按 A，会整屏弹出完整的简介，封面图、标题和正文排得开，方向键上下滚动，按 B 回到详情页，焦点还停在简介上。
+
+电视节目详情页的简介弹窗也换成了同样的整屏样式，原来的小面板和关闭按钮去掉了。
+
+详情页的背景和官方一致：电影和电视节目页显示清晰的封面图，焦点在简介、播放、收藏、标记已看这些位置时背景保持明亮，移到季卡、演员、字幕或音轨选项上时会淡下去，只留一层淡淡的底图；季详情页和演员页的背景是模糊过的封面图。
+
+电影页的标题位置在有字标时直接显示字标，没有就显示片名。收藏和取消收藏的提示也统一成和电视节目页一样的弹出提示，收藏失败时同样会提示，心形状态回到原样。
+
+升级：直接从 1.5.5.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.5.0 {#v1-5-5-0}
 
 *2026-12-22* · [下载 NasCinema-1.5.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.5.0/NasCinema-1.5.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.5.0)

@@ -20,6 +20,8 @@
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
 #include "ui/screens/Skeleton.h"
+#include "ui/screens/detail/DetailParts.h"
+#include "ui/screens/detail/DetailStyle.h"
 
 #include "Log.h"
 
@@ -43,10 +45,11 @@ inline constexpr float kPosterH = 474.0f;
 inline constexpr float kPosterGap = 60.0f;   // riv_heard marginEnd
 inline constexpr float kNameH = 56.0f;       // 姓名 40sp 行盒
 inline constexpr float kOriginalH = 34.0f;   // 原名 24sp 行盒（+4）
-inline constexpr float kBioGap = 16.0f;      // profile_view marginTop
-inline constexpr float kBioLineH = 40.0f;    // 简介 28sp × lineSpacing 1.43
-inline constexpr int kBioLines = 5;          // 官方 ProfileView maxLines
-inline constexpr float kBioEndPad = 104.0f;  // profile_view marginEnd
+inline constexpr float kBioGap = 16.0f;      // profile_view layout_marginTop 16dp
+inline constexpr int kBioLines = 5;          // 官方 ProfileView maxLines（C0997dS.java:37）
+inline constexpr float kBioEndPad = 104.0f;  // profile_view layout_marginEnd 104dp
+// 人物页 BgCoverView 的模糊采样：`C0997dS.java:22` `bgCover.a(10, imageUrl)`（radius 25 固定）
+inline constexpr int kPersonBgSampling = 10;
 inline constexpr float kButtonGap = 28.0f;   // media_btn_view marginTop
 inline constexpr float kButtonSize = 80.0f;  // ic_collect
 inline constexpr float kSectionFirstGap = 36.0f;  // tv_actor marginTop
@@ -81,6 +84,11 @@ public:
     m_scroll = ScrollModel{};
     m_showScore = accountpref::ReadScopedBoolPref(ctx, "pref_card_score");
     m_prefsTimer = 0.0;
+    m_profile = detail::ProfileDialog{};
+    m_profileCover.reset();
+    m_backdrop.reset();
+    m_bioSource.clear();
+    m_bioLines.clear();
     m_portrait.reset();
     m_posters.clear();
     m_requested.clear();
@@ -100,12 +108,18 @@ public:
     (void)ctx;
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    if (m_profile.IsOpen())
+    {
+      m_profile.Close();
+      Host().Focus().PopModal();
+    }
   }
 
   void Frame(ScreenContext& ctx, double dtSeconds) override
   {
     m_clock += dtSeconds;
     m_scroll.Update(dtSeconds);
+    m_profile.Update(dtSeconds);
     m_prefsTimer += dtSeconds;
     if (m_prefsTimer >= 1.0)
     {
@@ -158,14 +172,23 @@ public:
     y += kNameH + 4.0f;
     m_originalRect = Rect{colX, y, colW, kOriginalH};
     y += kOriginalH + kBioGap;
+    // 简介：官方 `ProfileView`（`C0997dS.java:37`：title=name、subtitle=originalName、body=biography、
+    // logo=null、bg=imageUrl，maxLines 5）。`profile_view` layout_marginTop 16、marginEnd 104；
+    // wrap_content：高度随实际行数（最多 5 行），不是固定 5 行盒。点 A 弹 `ProfileDialog`。
+    m_bioMetrics = detail::ProfileViewMetrics{};
     if (!m_person.biography.empty())
     {
-      m_bioRect = Rect{colX, y, colW - kBioEndPad, kBioLineH * static_cast<float>(kBioLines)};
-      y = m_bioRect.Bottom() + kButtonGap;
-    }
-    else
-    {
-      m_bioRect = Rect{};
+      const std::wstring source = Wide(m_person.biography);
+      if (source != m_bioSource)
+      {
+        m_bioSource = source;
+        m_bioLines = detail::SplitLines(tm, source, detail::ProfileTextStyle(),
+                                        detail::ProfileTextWidth(colW, kBioEndPad), kBioLines);
+      }
+      m_bioMetrics = detail::LayoutProfileView(tm, colX, y, colW, kBioEndPad, m_bioLines);
+      AddFocus("person-overview", ScreenRect(m_bioMetrics.focusBox),
+               [this]() { OpenProfile(); }, -1.0f, {}, false, detail::tokens::profileFocusZoom);
+      y = m_bioMetrics.focusBox.Bottom() + kButtonGap;
     }
     m_favoriteRect = Rect{colX, y, kButtonSize, kButtonSize};
     m_favoriteY = y;
@@ -206,6 +229,14 @@ public:
     }
 
     m_scroll.SetExtents(kDesignHeight, std::max(kDesignHeight, cursor + kPadTop));
+
+    // 简介弹窗（官方 dialog_profile）：全屏 BgCoverView + NestedScrollView；打开时模态挡住底页。
+    if (m_profile.IsOpen())
+    {
+      m_profile.ApplyProfile(tm, BuildProfileSpec());
+      Host().Focus().AddModal("detail-profile-body", Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight},
+                              true, []() {}, {}, -1.0f);
+    }
   }
 
   void Render(ScreenContext&, RenderFrame& rf) override
@@ -221,6 +252,10 @@ public:
       return;
     }
 
+    // 官方 `BgCoverView.a(10, imageUrl)`：同一张人物图 1920 宽取、下采样 10（192×108）、radius 25 模糊；
+    // 人物页没有调用 `setCoverView`，不随焦点淡出（始终 1.0）。无图退回 bg_details 渐变。
+    detail::DrawBgCover(dc, m_backdrop, 1.0f);
+
     PushScroll(rf, Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight}, m_scroll);
     DrawCover(dc, m_portrait, m_posterRect, 16.0f, style::bgPlaceholder);
     dc.StrokeRoundedRect(m_posterRect, 16.0f, 1.0f, style::borderBorder0);
@@ -233,14 +268,8 @@ public:
       TextStyle original = Text(24.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
       dc.DrawText(Wide(m_person.originalName), m_originalRect, original);
     }
-    // 简介：官方 `ProfileView` 是 28sp、5 行、超出截断（`setMaxLines(5)` + `ellipsize=end`）。
-    if (!m_bioRect.IsEmpty())
-    {
-      TextStyle bio = Text(28.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Top);
-      bio.overflow = Overflow::Wrap;
-      bio.lineSpacing = kBioLineH / 28.0f;
-      dc.DrawText(Wide(m_person.biography), m_bioRect, bio);
-    }
+    if (!m_bioLines.empty())
+      detail::DrawProfileView(dc, Host().Focus(), "person-overview", m_bioMetrics, m_bioLines);
     DrawFavoriteButton(dc);
 
     for (size_t si = 0; si < kSectionCount; ++si)
@@ -264,13 +293,26 @@ public:
       dc.DrawText(Wide(m_error), Rect{kPadX, kPadTop, 1200.0f, 44.0f}, err);
     }
     if (!m_status.empty()) DrawStatus(dc);
+
+    // 弹窗画在整页之上（官方是独立 Dialog 窗口，盖住底页与底页焦点态）。
+    if (m_profile.IsOpen()) m_profile.Draw(dc, rf);
   }
 
-  bool OnBack(ScreenContext&) override { return false; }
+  bool OnBack(ScreenContext&) override
+  {
+    if (m_profile.IsOpen())
+    {
+      CloseProfile();
+      return true;
+    }
+    return false;
+  }
 
-  // 方向键：官方人物页根也是 `TrBoxScrollView`，焦点到边缘后页面继续滚。
+  // 方向键：简介弹窗打开时全部转给弹窗（上下滚弹窗、不动底页）；否则官方人物页根也是
+  // `TrBoxScrollView`，焦点到边缘后页面继续滚。
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
+    if (m_profile.IsOpen()) return m_profile.OnDirection(ev);
     return ScrollOnDirection(m_scroll, Host().Focus(), ev);
   }
 
@@ -285,6 +327,7 @@ public:
                std::to_string(m_sections[i].cards.size()) +
                "@" + std::to_string(static_cast<int>(m_sections[i].scroll.value));
     state += " scroll=" + std::to_string(static_cast<int>(m_scroll.offset));
+    state += " " + m_profile.StateText();
     return state;
   }
 
@@ -365,6 +408,7 @@ private:
             m_person = person;
             m_loaded = true;
             EnsurePoster(m_person.avatarUrl, true);
+            RequestBackdrop(m_person.backdropUrl);
             FnTv::Log("UI 人物：%s（简介 %zu 字，收藏 %d）", m_person.name.c_str(),
                       m_person.biography.size(), m_person.isFavorite ? 1 : 0);
           });
@@ -410,6 +454,74 @@ private:
             if (!token->alive) return;
             if (portrait) m_portrait = bitmap;
             else m_posters[url] = bitmap;
+          });
+        });
+  }
+
+  // 简介弹窗：官方 `activity_person_detail` 的 ProfileView 参数 `ProfileView.a(name, originalName,
+  // biography, null, imageUrl)` → `ProfileDialog(title=name, subtitle=originalName, body=biography,
+  // logo=null, bg=imageUrl)`（`C0997dS.java:37` + `Z1.java:165`）。
+  detail::ProfileSpec BuildProfileSpec() const
+  {
+    detail::ProfileSpec spec;
+    spec.title = Wide(m_person.name.empty() ? m_fallbackTitle : m_person.name);
+    spec.subtitle = Wide(m_person.originalName);
+    spec.body = Wide(m_person.biography);
+    spec.hasLogo = false;
+    return spec;
+  }
+
+  void OpenProfile()
+  {
+    if (m_profile.IsOpen()) return;
+    m_profile.Open();
+    m_profile.SetBackground(m_profileCover);
+    Host().Focus().PushModal(detail::ProfileDialog::kModalId);
+    RequestProfileCover();
+  }
+
+  void CloseProfile()
+  {
+    if (!m_profile.IsOpen()) return;
+    m_profile.Close();
+    Host().Focus().PopModal();
+  }
+
+  // 弹窗背景：官方 `ProfileDialog` → `bgCover.a(null, imageUrl)` → 1920×1080 解码、下采样 3、radius 25。
+  void RequestProfileCover()
+  {
+    if (!m_person.backdropUrl.empty() && !m_profileCover)
+    {
+      auto token = m_token;
+      MessageQueue* queue = &Host().Messages();
+      const std::string url = m_person.backdropUrl;
+      Host().Context().services.Posters().RequestBlurred(
+          url, 1920, 1080, detail::tokens::bgBlurRadius,
+          detail::tokens::bgBlurSampling,
+          [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
+            if (!bitmap) return;
+            queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
+              if (!token->alive || url != m_person.backdropUrl) return;
+              m_profileCover = bitmap;
+              m_profile.SetBackground(m_profileCover);
+            });
+          });
+    }
+  }
+
+  // 页面背景：官方 `C0997dS` `bgCover.a(10, imageUrl)` → sampling 10（192×108）、radius 25。
+  void RequestBackdrop(std::string const& url)
+  {
+    if (url.empty() || m_backdrop) return;
+    auto token = m_token;
+    MessageQueue* queue = &Host().Messages();
+    Host().Context().services.Posters().RequestBlurred(
+        url, 1920, 1080, detail::tokens::bgBlurRadius, kPersonBgSampling,
+        [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
+          if (!bitmap) return;
+          queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
+            if (!token->alive || url != m_person.backdropUrl) return;
+            m_backdrop = bitmap;
           });
         });
   }
@@ -510,6 +622,12 @@ private:
   double m_statusSeconds = 0.0;
   double m_clock = 0.0;
   ScrollModel m_scroll;
+  detail::ProfileDialog m_profile;          // 简介弹窗（官方 dialog_profile）
+  std::shared_ptr<IBitmap> m_profileCover;  // 弹窗背景模糊变体（懒加载）
+  std::shared_ptr<IBitmap> m_backdrop;      // 页面背景（人物图模糊变体，sampling 10）
+  std::vector<std::wstring> m_bioLines;
+  std::wstring m_bioSource;
+  detail::ProfileViewMetrics m_bioMetrics{};
   CreditSection m_sections[kSectionCount] = {{"Actor", "作为演员"}, {"Director", "作为导演"},
                                              {"Writer", "作为编剧"}};
   std::map<std::string, std::shared_ptr<IBitmap>> m_posters;
@@ -519,7 +637,6 @@ private:
   Rect m_posterRect{};
   Rect m_nameRect{};
   Rect m_originalRect{};
-  Rect m_bioRect{};
   Rect m_favoriteRect{};
   float m_favoriteY = 0.0f;
 };

@@ -11,7 +11,7 @@
 // 跑法（桌面 cl，链接 libass 静态栈）：
 //   cl /std:c++17 /utf-8 /EHsc /DFNT_SUBTITLE_SELFCHECK_MAIN /I NasCinema\src
 //      /I tmp\ffmpeg-uwp\include /I tmp\libass-uwp\include ...
-//   见 tmp/libass-deps/selfcheck-subtitle.cmd
+//   见 NasCinema/src/kodi/player/selfcheck/build-subtitle-selfcheck.cmd
 //
 // 为什么整份包在宏里：工程用通配符 src\kodi\**\*.cpp 收编，宏未定义时它是空 TU，
 // 避免把 main() 和自测桩编进 UWP exe。
