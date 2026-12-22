@@ -44,43 +44,6 @@ inline constexpr float kEndTitleSp = 48.0f;
 // 胶囊底色 `btn_default` #B2525459、圆角 62。
 inline constexpr float kResumeBarH = 64.0f;
 
-// 时长文案照官方 `C2638wb0.b(int seconds)`：
-//   <60「N 秒」、==60「1 分钟」、<3600「N 分钟 M 秒」/「N 分钟」、==3600「60 分钟」、
-//   否则「N 小时 M 分钟」/「N 小时」。空串表示不知道时长（不画这一行）。
-inline std::wstring FmtDuration(int seconds)
-{
-  if (seconds <= 0) return {};
-  wchar_t buf[64] = {};
-  if (seconds < 60)
-  {
-    swprintf_s(buf, L"%d 秒", seconds);
-    return buf;
-  }
-  if (seconds == 60)
-  {
-    swprintf_s(buf, L"1 分钟");
-    return buf;
-  }
-  if (seconds < 3600)
-  {
-    const int m = seconds / 60;
-    const int s = seconds % 60;
-    if (s > 0) swprintf_s(buf, L"%d 分钟 %d 秒", m, s);
-    else swprintf_s(buf, L"%d 分钟", m);
-    return buf;
-  }
-  if (seconds == 3600)
-  {
-    swprintf_s(buf, L"60 分钟");
-    return buf;
-  }
-  const int h = seconds / 3600;
-  const int m = (seconds % 3600) / 60;
-  if (m == 0) swprintf_s(buf, L"%d 小时", h);
-  else swprintf_s(buf, L"%d 小时 %d 分钟", h, m);
-  return buf;
-}
-
 // 错误页：整页不透明底 + 图标 + 文案。按钮由屏注册焦点后自绘（DrawPill）。
 // icon 为空（资源缺失）时只画文案，不画占位方块。
 inline void DrawErrorPage(IDrawContext& dc, std::shared_ptr<IBitmap> const& icon,

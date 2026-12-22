@@ -54,6 +54,40 @@ std::wstring FmtTime(int64_t ms)
   return buffer;
 }
 
+std::wstring FmtDuration(int seconds)
+{
+  if (seconds <= 0) return {};
+  wchar_t buf[64] = {};
+  if (seconds < 60)
+  {
+    swprintf_s(buf, L"%d 秒", seconds);
+    return buf;
+  }
+  if (seconds == 60)
+  {
+    swprintf_s(buf, L"1 分钟");
+    return buf;
+  }
+  if (seconds < 3600)
+  {
+    const int m = seconds / 60;
+    const int s = seconds % 60;
+    if (s > 0) swprintf_s(buf, L"%d 分钟 %d 秒", m, s);
+    else swprintf_s(buf, L"%d 分钟", m);
+    return buf;
+  }
+  if (seconds == 3600)
+  {
+    swprintf_s(buf, L"60 分钟");
+    return buf;
+  }
+  const int h = seconds / 3600;
+  const int m = (seconds % 3600) / 60;
+  if (m == 0) swprintf_s(buf, L"%d 小时", h);
+  else swprintf_s(buf, L"%d 小时 %d 分钟", h, m);
+  return buf;
+}
+
 std::wstring FmtScore(double score)
 {
   if (!std::isfinite(score) || score <= 0.0) return {};
