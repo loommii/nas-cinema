@@ -6,6 +6,8 @@
 // 命名空间叫 tokens（不叫 style）：`ui::screens::style` 已经有颜色/字重令牌，同名会互相遮蔽。
 #pragma once
 
+#include "ui/contracts/UiTypes.h"
+
 namespace ui::screens::detail
 {
 
@@ -41,7 +43,6 @@ inline constexpr float typeRowH = 44.0f;        // 分类行：图标 40 + 行�
 // ---- 简介（ProfileView / TextView maxLines）----
 inline constexpr int overviewLinesTv = 3;       // T9.java:200 `TV ? 3 : 4`
 inline constexpr int overviewLinesOther = 4;
-inline constexpr float overviewLineSpacing = 1.45f;  // 28sp 行盒 ≈ 40.6（官方 28sp 行盒 38，近似）
 
 // ---- 按钮行（view_media_button.xml）----
 inline constexpr float buttonHeight = 80.0f;    // IconView layout_height 80dp
@@ -50,6 +51,9 @@ inline constexpr float buttonPadH = 44.0f;      // paddingLeft/Right 44dp
 inline constexpr float buttonIcon = 40.0f;      // textSize 40dp（图标字体与文案同字号）
 inline constexpr float buttonFont = 40.0f;
 inline constexpr float buttonMinWidth = 80.0f;  // minWidth 80dp
+// 电影页按钮行底 → 字幕 / 音轨下拉行顶（沿用既有版面 70；官方 fragment_movie.xml
+// media_btn_view marginBottom 是 48dp）。
+inline constexpr float buttonToSelectGap = 70.0f;
 
 // ---- 季数行 + 季卡网格（fragment_teleplay.xml / item_movies.xml / R9.java:304）----
 inline constexpr float seasonCountTop = 32.0f;   // tv_seasons_count marginTop 32
@@ -70,15 +74,52 @@ inline constexpr float cardFocusBorder = 4.0f;   // NiceImageView border_width 1
 // ---- 焦点放大（Leanback BrowseItemFocusHighlight）----
 inline constexpr float focusZoom = 1.1f;
 
-// ---- 简介弹窗（dialog_profile：padding 104、logo 540×180、标题 56sp、正文 36sp）----
-inline constexpr float profilePanelW = 1500.0f;
-inline constexpr float profilePanelH = 920.0f;
-inline constexpr float profilePad = 96.0f;
-inline constexpr float profileLogoW = 540.0f;
-inline constexpr float profileLogoH = 180.0f;
-inline constexpr float profileTitleH = 76.0f;      // 标题 56sp 行盒（Layout 与 Render 共用）
-inline constexpr float profileCloseW = 220.0f;
-inline constexpr float profileCloseH = 72.0f;
+// ---- 简介弹窗（dialog_profile.xml：全屏 BgCoverView + NestedScrollView）----
+// 根 BgCoverView 铺满 1920×1080（弹窗底图是模糊变体 + 遮罩，见 BgCover 一节），内容区四边 padding 104：
+inline constexpr float profilePad = 104.0f;            // LinearLayoutCompat android:padding="104.0dp"
+inline constexpr float profileLogoW = 540.0f;          // riv_logo layout_width 540dp
+inline constexpr float profileLogoH = 180.0f;          // riv_logo layout_height 180dp
+inline constexpr float profileLogoGap = 60.0f;         // tv_content layout_marginTop 60（标题/logo 底 → 正文）
+inline constexpr float profileTitleSize = 56.0f;       // tv_title android:textSize="56.0sp"（bold）
+inline constexpr float profileSubtitleSize = 36.0f;    // tv_subtitle android:textSize="36.0sp"
+inline constexpr float profileBodySize = 36.0f;        // tv_content android:textSize="36.0sp"
+// 副标题与正文的行高：官方实测「正文 36 / 行高 52」（36sp × 1.444）。我们的 TextStyle 用像素
+// 绝对行高（DWrite UNIFORM），不随字体自然行高漂移；标题行盒 76 复用 titleHeight。
+inline constexpr float profileBodyLine = 52.0f;
+// 模糊变体（官方 `BgCoverView.a(sampling, url)`）：整张底图解码到 1920×1080 后下采样 sampling 倍
+// （默认 3 → 640×360；人物页传 10 → 192×108）再模糊，半径固定 25（BlurTransformation(radius = 25)）。
+// 只用于简介弹窗背景、季详情底图（`C1989p00` 用 `a(null, url)` 盖掉清晰图）与人物页底图；
+// 电影 / 电视节目详情页的底图是 `setAllImage` 的清晰 1920×1080，不模糊。
+inline constexpr int bgBlurRadius = 25;
+inline constexpr int bgBlurSampling = 3;
+
+// ---- 详情页底图（BgCoverView / view_bg_cover.xml：riv_cover + ivBlur，bg_details / bg_details_trans）----
+// bg_details.xml：竖向线性渐变 startColor #181e28 → centerColor #14181f → endColor #101217。
+inline constexpr Color bgDetailsTop = Color::FromBytes(0x18, 0x1e, 0x28);
+inline constexpr Color bgDetailsMid = Color::FromBytes(0x14, 0x18, 0x1f);
+inline constexpr Color bgDetailsBottom = Color::FromBytes(0x10, 0x12, 0x17);
+// bg_details_trans_deep.xml：横向 startColor #ff000000 → centerColor #b3000000 → endColor #4d000000。
+// view_bg_cover.xml 的 ivBlur 写死这张（`bg_details_trans` 全仓零引用，是死资源）——
+// 详情页与 dialog_profile 弹窗背景共用同一份 BgCoverView，遮罩只有这一组值。
+inline constexpr Color bgTransDeepLeft = Color::FromBytes(0x00, 0x00, 0x00, 0xFF);
+inline constexpr Color bgTransDeepMid = Color::FromBytes(0x00, 0x00, 0x00, 0xB3);
+inline constexpr Color bgTransDeepRight = Color::FromBytes(0x00, 0x00, 0x00, 0x4D);
+
+// ---- 简介预览（ProfileView / view_profile.xml）----
+// 根 RelativeLayout：width=match_parent、marginStart=-16dp、focusable=true；背景 profile_border_selector：
+//   常态 padding 16（无底无框）；聚焦态 padding 16 + fill_fill_3 底 + 2dp border_border_1 描边 + 圆角 20。
+// 内层 tv_content 28sp、text_title、ellipsize=end，行高按 28sp × 1.45 ≈ 40.6（28sp 行盒）。
+inline constexpr float profileTextSize = 28.0f;
+inline constexpr float profileLineHeight = 40.6f;
+inline constexpr float profileRootInset = -16.0f;      // layout_marginStart="-16.0dp"
+inline constexpr float profilePadH = 16.0f;            // selector padding left/top/right/bottom 16dp
+inline constexpr float profileFocusRadius = 20.0f;     // corners radius 20dp
+inline constexpr float profileFocusStroke = 2.0f;      // stroke width 2dp
+// ProfileView 的聚焦放大档：`new C1865nb0(4)` → lb_focus_zoom_factor_xsmall = 105.999756%
+inline constexpr float profileFocusZoom = 1.06f;
+// 详情页各页简介区上边距（view_media_detail_info.xml：ProfileView layout_marginTop="8.0dp"）；
+// 人物页 profile_view layout_marginTop="16.0dp" 在 PersonDetailScreen 里保留自己的值。
+inline constexpr float profileTopGap = 8.0f;
 
 } // namespace tokens
 

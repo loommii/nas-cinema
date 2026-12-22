@@ -723,6 +723,29 @@ void CDrawContext::FillGradientRect(Rect const& r, Color const& from, Color cons
   m_d2d->FillRectangle(ToD2D(r), brush.Get());
 }
 
+void CDrawContext::FillGradientRect3(Rect const& r, Color const& start, Color const& center,
+                                     Color const& end, Gradient dir)
+{
+  if (!m_d2d || r.IsEmpty())
+    return;
+
+  D2D1_GRADIENT_STOP stops[3] = {{0.0f, ToD2D(start, m_opacityMul)},
+                                 {0.5f, ToD2D(center, m_opacityMul)},
+                                 {1.0f, ToD2D(end, m_opacityMul)}};
+  ComPtr<ID2D1GradientStopCollection> collection;
+  if (FAILED(m_d2d->CreateGradientStopCollection(stops, 3, &collection)))
+    return;
+
+  const D2D1_POINT_2F p0 = D2D1::Point2F(r.x, r.y);
+  const D2D1_POINT_2F p1 = dir == Gradient::Vertical ? D2D1::Point2F(r.x, r.Bottom())
+                                                     : D2D1::Point2F(r.Right(), r.y);
+  ComPtr<ID2D1LinearGradientBrush> brush;
+  if (FAILED(m_d2d->CreateLinearGradientBrush(
+          D2D1::LinearGradientBrushProperties(p0, p1), collection.Get(), &brush)))
+    return;
+  m_d2d->FillRectangle(ToD2D(r), brush.Get());
+}
+
 void CDrawContext::DrawLine(Point const& a, Point const& b, float width, Color const& c)
 {
   if (!m_d2d || width <= 0.0f)
@@ -801,11 +824,20 @@ IDWriteTextFormat* CDrawContext::GetTextFormat(TextStyle const& style, bool icon
     const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
     format->SetTrimming(&trimming, m_ellipsis.Get());
   }
-  // PROPORTIONAL 模式下 lineSpacing 是倍数（不是像素）：传 size*1.2 会把行高放大到 30 多倍，
-  // 文字被裁到框外（实测过一次：MeasureText 高度 1621 px、场景 PNG 全空）。
-  const float lineSpacingFactor = style.lineSpacing > 0.1f ? style.lineSpacing : 1.2f;
-  format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, lineSpacingFactor,
-                         lineSpacingFactor * 0.8f);
+  // lineHeight > 0：按像素绝对行高排（官方 TextView 的「字号 × 倍数」口径，DWrite 的
+  // UNIFORM 就是每行精确 lineSpacing 像素）；否则走 PROPORTIONAL 倍数（自然行高 × 倍数）。
+  // PROPORTIONAL 的倍数不能传像素（size*1.2 会把行高放大到 30 多倍，文字被裁到框外）。
+  if (style.lineHeight > 0.0f)
+  {
+    format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, style.lineHeight,
+                           style.lineHeight * 0.8f);
+  }
+  else
+  {
+    const float lineSpacingFactor = style.lineSpacing > 0.1f ? style.lineSpacing : 1.2f;
+    format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_PROPORTIONAL, lineSpacingFactor,
+                           lineSpacingFactor * 0.8f);
+  }
 
   auto* raw = format.Get();
   m_textFormats.emplace(key, std::move(format));
@@ -862,7 +894,8 @@ void CDrawContext::DrawIcon(std::wstring_view glyph, Rect const& box, IconStyle 
 float CDrawContext::LineHeightFor(TextStyle const& style, bool icon)
 {
   const TextKey key{style.size, style.weight, static_cast<int>(style.hAlign),
-                    static_cast<int>(style.vAlign), static_cast<int>(style.overflow), icon};
+                    static_cast<int>(style.vAlign), static_cast<int>(style.overflow), icon,
+                    style.lineSpacing, style.lineHeight};
   auto it = m_lineHeights.find(key);
   if (it != m_lineHeights.end()) return it->second;
   float height = 0.0f;

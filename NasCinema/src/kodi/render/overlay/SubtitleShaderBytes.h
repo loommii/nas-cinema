@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// 字幕合成的 shader 字节码（离线 fxc 预编译，不要运行时 D3DCompile）。
-// 源码 tmp/libass-deps/shader/subtitle.hlsl。重新生成：跑
-//   tmp\libass-deps\shader\rebuild-all.cmd
+// 字幕合成的 shader 字节码（离线 fxc 预编译，**不要运行时 D3DCompile**）。
+// 源码 NasCinema/tools/shaders/subtitle.hlsl。重新生成：跑
+//   NasCinema\tools\shaders\rebuild-all.cmd
 // （它调 fxc 编出 .cso，再由 gen-bytes.py 转成本文件；.cso 不入库。）
-// 依据 AGENTS.md 平台事实 2：UWP 无 d3dcompiler_47，不能运行时编译。
+// 依据 AGENTS.md 平台事实 2：UWP 无 d3dcompiler_47，禁止运行时编译。
 #pragma once
 
 

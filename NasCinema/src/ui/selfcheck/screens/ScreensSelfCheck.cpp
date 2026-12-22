@@ -98,6 +98,8 @@ int g_libRowRequests = 0;
 bool g_failPlayUrl = false;
 // 让下一次 item/{guid} 详情请求失败（详情错误态「重试」用）。
 bool g_failNextDetail = false;
+// issue #88：下一次收藏写入失败（验证 movie/tv 详情收藏失败都走窗口级 Toast）。
+bool g_failNextSetFavorite = false;
 // 片头/片尾跳过：下一次 play/info 带上的 play_config（秒；-1 = 不带）。
 struct PlayConfigStub
 {
@@ -677,6 +679,7 @@ public:
   Token Request(std::string url, int, int, Callback cb) override
   {
     ++m_requests;
+    m_clearUrls.push_back(url);
     if (m_hold)
     {
       // 停在「已发请求、还没回调」：自检要造出 OnResume 换代时旧回调才回来的时序。
@@ -686,9 +689,34 @@ public:
     Deliver(++m_token, url, cb);
     return m_token;
   }
+  Token RequestBlurred(std::string url, int, int, int, int, Callback cb) override
+  {
+    ++m_blurredRequests;
+    m_blurredUrls.push_back(url);
+    Deliver(++m_token, url, cb);
+    return m_token;
+  }
   void Cancel(Token) override {}
   Stats GetStats() const override { return Stats{static_cast<size_t>(m_requests), 0, 0}; }
   int Requests() const { return m_requests; }
+  // issue #88：详情页底图必须是清晰请求（官方 setAllImage），模糊请求只给简介弹窗 / 人物页 / 季详情。
+  int ClearRequests() const { return m_requests; }
+  int BlurredRequests() const { return m_blurredRequests; }
+  bool HasClearUrl(std::string const& url) const
+  {
+    return std::find(m_clearUrls.begin(), m_clearUrls.end(), url) != m_clearUrls.end();
+  }
+  bool HasBlurredUrl(std::string const& url) const
+  {
+    return std::find(m_blurredUrls.begin(), m_blurredUrls.end(), url) != m_blurredUrls.end();
+  }
+  void ResetUrlHistory()
+  {
+    m_requests = 0;
+    m_blurredRequests = 0;
+    m_clearUrls.clear();
+    m_blurredUrls.clear();
+  }
 
   // 挂起 / 放行：Request 先攒着，ReleaseAll 统一回调（模拟海报加载慢于导航）。
   void SetHold(bool hold) { m_hold = hold; }
@@ -728,6 +756,9 @@ private:
   IBitmapFactory& m_bitmaps;
   Token m_token = 0;
   int m_requests = 0;
+  int m_blurredRequests = 0;
+  std::vector<std::string> m_clearUrls;
+  std::vector<std::string> m_blurredUrls;
   bool m_hold = false;
   std::vector<Pending> m_pending;
 };
@@ -1401,10 +1432,22 @@ public:
     }
     MediaDetail detail;
     detail.guid = guid;
-    const bool tv = guid == "test-show" || guid.rfind("test-season", 0) == 0;
-    detail.title = tv ? "测试剧集" : "测试影片";
-    detail.overview = "这是用于屏幕层离屏自检的合成简介，验证简介排版、行数与省略号。";
-    detail.type = tv ? "TV" : "Movie";
+    const bool season = guid.rfind("test-season", 0) == 0;
+    const bool tv = guid == "test-show";
+    const bool noLogo = guid == "test-video-nologo" || guid == "test-no-overview";
+    detail.title = tv ? "测试剧集"
+                      : (season ? "第 1 季" : (guid == "test-video-nologo" ? "无 Logo 视频" : "测试影片"));
+    detail.tvTitle = season ? "测试剧名" : std::string();
+    // 长简介（够弹窗滚动）：官方 dialog_profile 的 NestedScrollView 在 1712 宽 / 36sp 下
+    // 约 33 字一行、单屏 17 行左右；这里给 40 行量级，保证弹出后可滚动。
+    std::string overview =
+        "这是用于屏幕层离屏自检的合成简介，验证简介排版、行数与省略号。";
+    for (int i = 0; i < 12; ++i)
+      overview += "这是用于验证简介弹窗整页滚动（官方 dialog_profile 的 NestedScrollView）的长段落，"
+                  "正文 36sp 行高 52、左右 padding 104。";
+    if (guid == "test-no-overview") overview.clear();
+    detail.overview = overview;
+    detail.type = tv ? "TV" : (season ? "Season" : (guid == "test-no-overview" ? "Video" : "Movie"));
     detail.year = 2026;
     detail.runtimeMinutes = tv ? 24 : 145;
     detail.contentRating = "PG-13";
@@ -1415,6 +1458,9 @@ public:
     detail.genres = {"动作", "冒险"};
     detail.posterUrl = "stub://poster/" + guid;
     detail.backdropUrl = "stub://poster/test-backdrop";
+    // 电影条目带 logos（官方 `T9.X` → 弹窗有 logo 时只显示 logo、不显示标题）。
+    detail.logoUrl = (season || noLogo) ? std::string() : "stub://poster/test-logo";
+    if (season) detail.parentBackdropUrl = "stub://poster/parent-backdrop";
     detail.watchedSec = g_detailWatchedSec;
     detail.durationSec = g_detailDurationSec;
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(detail));
@@ -1462,6 +1508,7 @@ public:
         "继续堆字数，让它在 1280 宽里排满五行以上，这样才能看出截断位置对不对。";
     person.isFavorite = false;
     person.avatarUrl = "stub://poster/person";
+    person.backdropUrl = "stub://poster/person-bg";
     if (cb) cb(ApiResult{true, 0, {}, false}, person);
   }
   void GetPersonWorksAsync(std::string const&, std::string const& job, int, int,
@@ -1584,6 +1631,11 @@ public:
     result.transportOk = true;
     result.code = 0;
     result.dataTrue = true;
+    if (g_failNextSetFavorite)
+    {
+      g_failNextSetFavorite = false;
+      result.code = 5001;
+    }
     if (cb) cb(result);
   }
   void GetPlayListAsync(CardsCallback cb) override
@@ -2247,8 +2299,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.5.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.5.0"; }
+  // 值与清单当前版本一致（1.5.6.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.6.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -3186,6 +3238,373 @@ int main()
     PushKey(input, Key::B);
     Step(host, input);
     host.Nav().FinishTransition();
+  }
+
+  // ---- issue #83：Movie / Season / TV 简介弹窗（官方 dialog_profile）----
+  // 官方 ProfileDialog：全屏 BgCoverView（模糊底图 + bg_details_trans_deep）+ NestedScrollView + padding 104；
+  // 有 logo 时只显示 logo 540×180 居中（标题隐藏），无 logo 时标题 56sp bold 居中；正文 36sp 行高 52、
+  // 上距 60、宽 1712 自动换行；无关闭按钮（B 关闭）；打开时方向键只滚弹窗、不动底页焦点。
+  auto enter83 = [&](std::string_view id, ScreenParams params) {
+    host.NavigateTo(id, std::move(params));
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+  };
+  {
+    // 电影详情：profile 模型有 logos → 弹窗显示 logo、不显示标题；简介 4 行可聚焦。
+    ResetVodCalls();
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    ScreenParams movieParams;
+    movieParams.guid = "test-movie";
+    movieParams.title = "测试影片";
+    enter83("detail", std::move(movieParams));
+    auto* mp = Probe(host);
+    Check(mp && mp->DebugState().find("profile=closed") != std::string::npos,
+          "#83 电影详情：简介弹窗初始关闭");
+    Check(host.Focus().SetFocusById("detail-overview"), "#83 电影详情：简介可聚焦（detail-overview）");
+    Settle(host, input, drawContext, context.Get(), target);
+    {
+      const Rect ov = host.Focus().FocusedRect();
+      std::printf("  movie overview focus=(%.1f,%.1f %.1fx%.1f)\n", ov.x, ov.y, ov.w, ov.h);
+      // 官方 ProfileView 根：marginStart -16（x = 80 − 16 = 64）、y = 简介顶、宽 = 最长行 + 32。
+      Check(std::abs(ov.x - 64.0f) < 0.5f,
+            "#83 电影详情：简介命中框左缘外扩 16（marginStart -16 → x=64）");
+      Check(std::abs(ov.h - (4 * 40.6f + 32.0f)) < 1.0f,
+            "#83 电影详情：简介 4 行 + 上下 padding 16（高 = 4×40.6 + 32）");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08g-detail-movie-overview-focus.png");
+    // 打开弹窗（A）：profile=open、logo=1、无可聚焦的关闭按钮（模态条目 = 全屏滚动接收器）。
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  movie profile open: %s focus=%s\n", mp ? mp->DebugState().c_str() : "(null)",
+                host.Focus().FocusedId().c_str());
+    Check(mp && mp->DebugState().find("profile=open") != std::string::npos &&
+              mp->DebugState().find("logo=1") != std::string::npos,
+          "#83 电影弹窗：打开且显示 logo（有 logo 不显示标题）");
+    Check(host.Focus().FocusedId() == "detail-profile-body",
+          "#83 电影弹窗：打开了模态作用域，焦点在弹窗（底页条目不可达）");
+    Check(mp && mp->DebugState().find("max=") != std::string::npos &&
+              std::atoi(mp->DebugState().c_str() + mp->DebugState().find("max=") + 4) > 100,
+          "#83 电影弹窗：长简介可滚动（max > 100）");
+    {
+      // scroll 初始 0；DPadDown 滚动后 scroll > 0，且底页焦点仍是 detail-profile-body（没被方向键带跑）。
+      const std::string before = mp ? mp->DebugState() : std::string();
+      PushKey(input, Key::DPadDown);
+      Step(host, input);
+      for (int i = 0; i < 30; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      std::printf("  movie profile scrolled: %s\n", mp ? mp->DebugState().c_str() : "(null)");
+      Check(mp && mp->DebugState().find("scroll=0 ") == std::string::npos &&
+                host.Focus().FocusedId() == "detail-profile-body",
+            "#83 电影弹窗：DPadDown 滚弹窗正文、底页焦点不动");
+      // 左右键被弹窗吃掉（底页焦点不动、scroll 不变）。
+      const std::string mid = mp ? mp->DebugState() : std::string();
+      PushKey(input, Key::DPadRight);
+      Step(host, input);
+      PushKey(input, Key::DPadLeft);
+      Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(mp && mp->DebugState() == mid && host.Focus().FocusedId() == "detail-profile-body",
+            "#83 电影弹窗：左右键不移动底页焦点");
+      (void)before;
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08h-detail-movie-profile.png");
+    // 滚到底停住、DPadUp 滚回顶。
+    for (int i = 0; i < 30; ++i) { PushKey(input, Key::DPadDown); Step(host, input); }
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    {
+      const std::string st = mp ? mp->DebugState() : std::string();
+      const size_t sc = st.find("scroll="), mx = st.find("max=");
+      Check(sc != std::string::npos && mx != std::string::npos &&
+                std::atoi(st.c_str() + sc + 7) == std::atoi(st.c_str() + mx + 4) &&
+                std::atoi(st.c_str() + mx + 4) > 100,
+            "#83 电影弹窗：滚到底停在 max（不越界）");
+    }
+    for (int i = 0; i < 30; ++i) { PushKey(input, Key::DPadUp); Step(host, input); }
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    Check(mp && mp->DebugState().find("scroll=0 ") != std::string::npos,
+          "#83 电影弹窗：DPadUp 滚回顶部（scroll = 0）");
+    // B 关闭：profile=closed、焦点回 detail-overview（PushModal 记录的开者）。
+    PushKey(input, Key::B);
+    Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(mp && mp->DebugState().find("profile=closed") != std::string::npos &&
+              host.Focus().FocusedId() == "detail-overview",
+          "#83 电影弹窗：B 关闭、焦点回 detail-overview");
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0, "#83 电影弹窗：B 不退出详情页");
+    g_subtitleStreamsForTest = false;
+    g_audioStreamsForTest = false;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  // 无 logo 的条目（单集/视频）：弹窗标题 56sp 居中（title = item.title），不显示 logo。
+  {
+    ResetVodCalls();
+    ScreenParams p;
+    p.guid = "test-video-nologo";
+    p.title = "无 Logo 视频";
+    enter83("detail", std::move(p));
+    auto* np = Probe(host);
+    Check(np && np->DebugState().find("profile=closed") != std::string::npos,
+          "#83 无 Logo 详情：初始关闭");
+    host.Focus().SetFocusById("detail-overview");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  nologo profile: %s\n", np ? np->DebugState().c_str() : "(null)");
+    Check(np && np->DebugState().find("profile=open") != std::string::npos &&
+              np->DebugState().find("logo=0") != std::string::npos,
+          "#83 无 Logo 弹窗：打开且 logo=0（走 56sp 标题居中）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08i-detail-nologo-profile.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    Check(np && np->DebugState().find("profile=closed") != std::string::npos,
+          "#83 无 Logo 弹窗：B 关闭");
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "#83 无 Logo 弹窗：B 不退出详情页");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  // TV 详情：无 logos 的剧集 → 弹窗标题 = item.title（官方 T9.X：只有 Season 用 tvTitle）。
+  host.Nav().Replace("home", ScreenParams{});
+  for (int i = 0; i < 5; ++i) Step(host, input);
+  host.Nav().FinishTransition();
+  {
+    ScreenParams tvParams;
+    tvParams.guid = "test-show";
+    tvParams.title = "测试剧集";
+    tvParams.type = "TV";
+    enter83("detail-tv", std::move(tvParams));
+    auto* tp = Probe(host);
+    host.Focus().SetFocusById("detail-overview");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "detail-overview", "#83 TV 详情：简介可聚焦");
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  tv profile: %s\n", tp ? tp->DebugState().c_str() : "(null)");
+    Check(tp && tp->DebugState().find("profile=open") != std::string::npos,
+          "#83 TV 弹窗：A 打开 dialog_profile");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08j-detail-tv-profile.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    Check(tp && tp->DebugState().find("profile=closed") != std::string::npos,
+          "#83 TV 弹窗：B 关闭（不退出详情页）");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  // Season 详情：title 取 tvTitle（「测试剧名」），无 logo → 56sp 标题居中；简介 4 行可聚焦。
+  host.Nav().Replace("home", ScreenParams{});
+  for (int i = 0; i < 5; ++i) Step(host, input);
+  host.Nav().FinishTransition();
+  {
+    ScreenParams sp;
+    sp.guid = "test-season-1";
+    sp.title = "第 1 季";
+    enter83("detail-season", std::move(sp));
+    auto* sp2 = Probe(host);
+    Check(host.Focus().SetFocusById("detail-overview"), "#83 季详情：简介可聚焦（detail-overview）");
+    Settle(host, input, drawContext, context.Get(), target);
+    {
+      const Rect ov = host.Focus().FocusedRect();
+      std::printf("  season overview focus=(%.1f,%.1f %.1fx%.1f)\n", ov.x, ov.y, ov.w, ov.h);
+      // 季详情信息列 x = 80 + 316 + 60 = 456；ProfileView 根 marginStart −16 → 440。
+      Check(std::abs(ov.x - 440.0f) < 0.5f,
+            "#83 季详情：简介命中框左缘外扩 16（infoX 456 − 16 = 440）");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08k-detail-season-overview-focus.png");
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  season profile: %s\n", sp2 ? sp2->DebugState().c_str() : "(null)");
+    Check(sp2 && sp2->DebugState().find("profile=open") != std::string::npos &&
+              sp2->DebugState().find("logo=0") != std::string::npos,
+          "#83 季弹窗：打开、无 logo、标题取 tvTitle（测试剧名）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08l-detail-season-profile.png");
+    PushKey(input, Key::DPadDown);
+    Step(host, input);
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(sp2 && sp2->DebugState().find("scroll=0 ") == std::string::npos,
+          "#83 季弹窗：DPadDown 滚弹窗正文");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08m-detail-season-profile-scrolled.png");
+    PushKey(input, Key::B);
+    Step(host, input);
+    Check(sp2 && sp2->DebugState().find("profile=closed") != std::string::npos,
+          "#83 季弹窗：B 关闭（不退出详情页）");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  // 没有简介的条目：简介块为空、不可聚焦（官方 ProfileView.a：overview 空 → setVisibility(GONE)）。
+  {
+    ResetVodCalls();
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    ScreenParams p;
+    p.guid = "test-no-overview";
+    p.title = "无简介";
+    enter83("detail", std::move(p));
+    auto* np = Probe(host);
+    bool hasOverviewFocus = false;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id == "detail-overview") hasOverviewFocus = true;
+    Check(np && !hasOverviewFocus,
+          "#83 空简介条目：不注册 detail-overview 焦点（ProfileView 空正文 GONE）");
+    Check(!host.Focus().SetFocusById("detail-overview"),
+          "#83 空简介条目：detail-overview 不可聚焦");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  // ---- issue #88：电影 / 电视节目详情共享公共层（DetailShared）的公共行为 ----
+  // 背景清晰、淡化白名单、页面 Logo、收藏 Toast。电影 `detail` 与电视 `detail-tv` 走同一份
+  // 公共层，两侧都断言一遍，避免以后再分叉。
+  auto fieldOf = [](std::string const& state, char const* key) {
+    const std::string marker = std::string(key) + "=";
+    const size_t at = state.find(marker);
+    if (at == std::string::npos) return std::string();
+    size_t end = at + marker.size();
+    while (end < state.size() && state[end] != ' ') ++end;
+    return state.substr(at + marker.size(), end - at - marker.size());
+  };
+  auto fadeIs = [&](std::string const& state, char const* want) {
+    const std::string fade = fieldOf(state, "fade");
+    return fade.rfind(want, 0) == 0;
+  };
+  auto settleFade = [&]() {
+    for (int i = 0; i < 80; ++i) Step(host, input);
+  };
+  {
+    // 电影：背景 = 清晰请求（1920×1080，不算模糊），打开简介弹窗才出现模糊请求。
+    posters.ResetUrlHistory();
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    ScreenParams mv;
+    mv.guid = "test-movie";
+    mv.title = "测试影片";
+    enter83("detail", std::move(mv));
+    auto* mprobe = Probe(host);
+    Check(mprobe && posters.HasClearUrl("stub://poster/test-backdrop") &&
+              !posters.HasBlurredUrl("stub://poster/test-backdrop"),
+          "#88 电影详情：背景走清晰请求（官方 BgCoverView.setAllImage），不模糊");
+    Check(mprobe && fieldOf(mprobe->DebugState(), "head") == "logo" &&
+              fieldOf(mprobe->DebugState(), "pagelogo") == "1",
+          "#88 电影详情：有 logoUrl 时信息块画 Logo（T9.X iv_logo，官方 165 高 + 36 下距）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08n-detail-movie-logo.png");
+
+    // 淡化白名单（官方 TeleplayRootView.dispatchKeyEvent）：IconView / ProfileView 上保持 1.0，
+    // 其余可聚焦项（演员卡、字幕 / 音频下拉、查看全部）淡出到 0.3。
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(mprobe && fadeIs(mprobe->DebugState(), "1.00"),
+          "#88 电影详情：焦点在播放按钮时背景不淡出（IconView → 1.0）");
+    host.Focus().SetFocusById("detail-overview");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(mprobe && fadeIs(mprobe->DebugState(), "1.00"),
+          "#88 电影详情：焦点在简介时背景不淡出（ProfileView → 1.0）");
+    host.Focus().SetFocusById("detail-subtitle");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(mprobe && fadeIs(mprobe->DebugState(), "0.30"),
+          "#88 电影详情：焦点在字幕下拉时背景淡出到 0.3（非 IconView/RelativeLayout）");
+    host.Focus().SetFocusById("detail-audio");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(mprobe && fadeIs(mprobe->DebugState(), "0.30"),
+          "#88 电影详情：焦点在音频下拉时背景淡出到 0.3");
+    host.Focus().SetFocusById("detail-play-info-more");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(mprobe && fadeIs(mprobe->DebugState(), "0.30"),
+          "#88 电影详情：焦点在查看全部时背景淡出到 0.3");
+
+    // 打开简介弹窗（A）：此时才发模糊请求（采样 3）。
+    host.Focus().SetFocusById("detail-overview");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(posters.HasBlurredUrl("stub://poster/test-backdrop"),
+          "#88 电影详情：打开简介弹窗才请求模糊背景（BgCoverView.a(null, url)）");
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+
+    // 收藏提示 = 窗口级 Toast（与电视页一致，官方 C0637Yf collection_success / collection_fail）。
+    host.Focus().SetFocusById("detail-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(host.ToastVisible() && host.CurrentToast() == ui::screens::detail::kToastUncollectOk,
+          "#88 电影详情：收藏成功弹窗口级 Toast（取消收藏成功）");
+    g_failNextSetFavorite = true;
+    host.Focus().SetFocusById("detail-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(host.ToastVisible() && host.CurrentToast() == ui::screens::detail::kToastCollectFail &&
+              mprobe && fieldOf(mprobe->DebugState(), "fav") == "0",
+          "#88 电影详情：收藏失败弹 Toast「收藏失败」并回滚心形（保持未收藏）");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+  {
+    // 电视节目：背景清晰、页面 Logo、淡化白名单（季卡与电影侧同一规则）、收藏 Toast。
+    ResetVodCalls();
+    posters.ResetUrlHistory();
+    ScreenParams tv;
+    tv.guid = "test-show";
+    tv.title = "测试剧集";
+    tv.type = "TV";
+    enter83("detail-tv", std::move(tv));
+    auto* tprobe = Probe(host);
+    Check(tprobe && posters.HasClearUrl("stub://poster/test-backdrop") &&
+              !posters.HasBlurredUrl("stub://poster/test-backdrop"),
+          "#88 电视详情：背景走清晰请求（官方 BgCoverView.setAllImage），不模糊");
+    Check(tprobe && fieldOf(tprobe->DebugState(), "head") == "logo" &&
+              fieldOf(tprobe->DebugState(), "pagelogo") == "1",
+          "#88 电视详情：有 logoUrl 时信息块画 Logo");
+    host.Focus().SetFocusById("detail-watched");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(tprobe && fadeIs(tprobe->DebugState(), "1.00"),
+          "#88 电视详情：焦点在已看按钮时背景不淡出（IconView → 1.0）");
+    host.Focus().SetFocusById("detail-season-test-season-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    settleFade();
+    Check(tprobe && fadeIs(tprobe->DebugState(), "0.30"),
+          "#88 电视详情：焦点在季卡时背景淡出到 0.3");
+    host.Focus().SetFocusById("detail-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Check(host.ToastVisible() && host.CurrentToast() == ui::screens::detail::kToastUncollectOk,
+          "#88 电视详情：收藏成功弹窗口级 Toast（取消收藏成功）");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+
+  // 还原进入下一段前的屏栈：home（焦点记忆 = home-p-test-movie）之上是 test-movie 详情
+  // （下面「详情 → 播放」接在原流程上，返回首页时断言焦点记忆 = home-p-test-movie）。
+  {
+    host.Focus().SetFocusById("home-p-test-movie");
+    Settle(host, input, drawContext, context.Get(), target);
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    ScreenParams p;
+    p.guid = "test-movie";
+    p.title = "测试影片";
+    enter83("detail", std::move(p));
   }
 
   // 详情 → 播放
@@ -5631,29 +6050,9 @@ int main()
     g_playInfoSubtitleGuidOverride.clear();
     watched.Clear();
 
-    // ③ 剧集条目：集自身无覆盖时回落到详情条目的覆盖（关闭 → 哨兵），不能落回第一条轨。
-    g_subtitleStreamsForTest = true;
-    {
-      ScreenParams p;
-      p.guid = "test-show";
-      p.title = "测试剧集";
-      EnterScreen("detail", std::move(p));
-      watched.SetSubtitleChoice("test-show", "_no_display_");
-      for (int i = 0; i < 3; ++i) Step(host, input);
-      Check(host.Focus().SetFocusById("detail-ep-test-season-1-ep1"),
-            "复审：TV 详情有可聚焦的剧集卡片");
-      Settle(host, input, drawContext, context.Get(), target);
-      PushKey(input, Key::Enter);
-      for (int i = 0; i < 4; ++i) Step(host, input);
-      Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
-            "复审：剧集卡片已进入播放页");
-      Check(g_lastPlayInfoRequest.itemGuid == "test-season-1-ep1" &&
-                g_lastPlayInfoRequest.subtitleGuid == "_no_display_",
-            "复审：剧集无自身覆盖时回落到详情条目的关闭覆盖（不发第一条轨）");
-      // 清场：回首页，恢复桩与覆盖。
-      ResetToHome();
-    }
-    watched.Clear();
+    // ③ 原「`detail` 的剧集卡片回落详情条目覆盖」用例随 `detail` 的 TV 旧分支删除（issue #88）：
+    //    TV 详情已是 `detail-tv`（点播放按钮直接进播放页、不经 `AttachStreamChoice`），
+    //    季内剧集在 `detail-season` 里各自按集 guid 读会话覆盖，本屏不再有「剧集卡片」。
     g_subtitleStreamsForTest = false;
     g_audioStreamsForTest = false;
   }
@@ -7049,13 +7448,36 @@ int main()
               probe->DebugState().find("Writer=0") != std::string::npos,
           "人物页三段：作为演员 8 / 作为导演 2 / 作为编剧 0");
 
-    // 右列几何（设计坐标）：姓名 80..136、原名 140..174、简介 190..390、收藏按钮 y=418、x=456。
+    // 右列几何（设计坐标）：姓名 80..136、原名 140..174、简介 y=190 起（官方 ProfileView 是
+    // wrap_content：2 行 = 16 + 2×40.6 + 16 = 113.2 高）、收藏按钮 y=331.2、x=456。
     host.Focus().SetFocusById("person-favorite");
     Settle(host, input, drawContext, context.Get(), target);
     const Rect fav = host.Focus().FocusedRect();
     std::printf("  person favorite=(%.1f,%.1f %.1fx%.1f)\n", fav.x, fav.y, fav.w, fav.h);
-    Check(std::abs(fav.x - 456.0f) < 0.5f && std::abs(fav.y - 418.0f) < 0.5f,
-          "人物页右列：收藏按钮 456/418（80 圆）");
+    Check(std::abs(fav.x - 456.0f) < 0.5f && std::abs(fav.y - 331.2f) < 1.0f,
+          "人物页右列：简介 wrap_content 2 行后收藏按钮 456/331.2（80 圆）");
+    {
+      // issue #83：人物页简介是官方 ProfileView（focusable，maxLines 5），A 弹 dialog_profile。
+      Check(host.Focus().SetFocusById("person-overview"), "人物页简介可聚焦（person-overview）");
+      Settle(host, input, drawContext, context.Get(), target);
+      const Rect ov = host.Focus().FocusedRect();
+      std::printf("  person overview focus=(%.1f,%.1f %.1fx%.1f)\n", ov.x, ov.y, ov.w, ov.h);
+      Check(std::abs(ov.x - 440.0f) < 0.5f && std::abs(ov.y - 190.0f) < 0.5f,
+            "人物页简介命中框：根 marginStart -16（440/190）、高 = 2 行 + 上下 padding 16");
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      auto* pv = Probe(host);
+      std::printf("  person profile: %s\n", pv ? pv->DebugState().c_str() : "(null)");
+      Check(pv && pv->DebugState().find("profile=open") != std::string::npos,
+            "人物页 A：打开简介弹窗（title=name subtitle=originalName）");
+      RenderPng(host, drawContext, device.Get(), context.Get(), target, L"29c-person-profile.png");
+      PushKey(input, Key::B);
+      Step(host, input);
+      Check(pv && pv->DebugState().find("profile=closed") != std::string::npos,
+            "人物页简介弹窗 B：关闭回详情");
+      host.Focus().SetFocusById("person-favorite");
+      Settle(host, input, drawContext, context.Get(), target);
+    }
 
     // 首段：标题 590（头像底 554 + 36）、作品行 666（标题 44 + 32）；
     // 整行底 1144.8 超出视口 → 官方最小滚动把整张卡滚进来（offset 64.8）。

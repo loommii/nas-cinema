@@ -26,6 +26,11 @@ struct TextStyle
   VAlign vAlign = VAlign::Top;
   Overflow overflow = Overflow::Ellipsis;
   float lineSpacing = 1.2f;        // 行高倍数（Wrap 时生效）
+  // 行高绝对值（像素，0 = 按 lineSpacing 倍数走）：DWrite 的 PROPORTIONAL 行距是
+  // 「字体自然行高 × lineSpacing」，会随字体（Microsoft YaHei 36sp 自然行高 47.5px、
+  // Segoe UI 45.7px）漂移；官方 TextView 的行高是「字号 × 倍数」的绝对值（如 36sp 行高 52、
+  // 28sp 行盒 40.6）。>0 时按 DWRITE_LINE_SPACING_METHOD_UNIFORM 精确排每行。
+  float lineHeight = 0.0f;
 };
 
 // 图标字体（Assets/fn/icon.ttf）：按码位取一个字形，字号即图标边长
@@ -68,6 +73,14 @@ public:
   virtual void StrokeRect(Rect const& r, float width, Color const& c) = 0;
   virtual void StrokeRoundedRect(Rect const& r, float radius, float width, Color const& c) = 0;
   virtual void FillGradientRect(Rect const& r, Color const& from, Color const& to, Gradient dir) = 0;
+  // 三段线性渐变（0 / 0.5 / 1 三个色标）：对应官方 drawable 的 startColor/centerColor/endColor
+  // （bg_details、bg_details_trans_deep）。默认实现退化为两端渐变，旧桩不用改。
+  virtual void FillGradientRect3(Rect const& r, Color const& start, Color const& center,
+                                 Color const& end, Gradient dir)
+  {
+    (void)center;
+    FillGradientRect(r, start, end, dir);
+  }
   virtual void DrawLine(Point const& a, Point const& b, float width, Color const& c) = 0;
   // 焦点框/选中高亮统一走这个，保证改一处即全站一致
   virtual void DrawFocusRing(Rect const& r, float radius, float width, Color const& c) = 0;

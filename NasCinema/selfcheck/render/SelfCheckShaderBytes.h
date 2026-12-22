@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // 渲染自测的离屏合成 shader（离线 fxc 字节码，避免自测 exe 导入 d3dcompiler_47）。
-// 源码 tmp/libass-deps/shader/selfcheck.hlsl。重新生成：tmp\libass-deps\shader\rebuild-all.cmd。
+// 源码 NasCinema/tools/shaders/selfcheck.hlsl。重新生成：NasCinema\tools\shaders\rebuild-all.cmd。
 #pragma once
 
 

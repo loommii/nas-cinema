@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// 输出 shader 的字节码（离线 fxc 预编译，不要运行时 D3DCompile）。
-// 源码 tmp/libass-deps/shader/output.hlsl（从 OutputShader.cpp 的 kShaderSource 原样提取）。
-// 重新生成：跑 tmp\libass-deps\shader\rebuild-all.cmd。
+// 输出 shader 的字节码（离线 fxc 预编译，**禁止运行时 D3DCompile**）。
+// 源码 NasCinema/tools/shaders/output.hlsl（从 OutputShader.cpp 的 kShaderSource 原样提取）。
+// 重新生成：跑 NasCinema\tools\shaders\rebuild-all.cmd。
 //
-// 必须离线的原因：AGENTS.md 平台事实 2。exe 若导入 D3DCOMPILER_47.dll，UWP 沙箱可能加载失败，
-// COutputShader::Create 失败 → FinalOutput 什么都不画 → 整屏黑。离线字节码没有这个依赖。
+// 为什么必须离线：AGENTS.md 平台事实 2。exe 若导入 D3DCOMPILER_47.dll，UWP 沙箱可能加载失败，
+// 而 COutputShader::Create 失败 → FinalOutput 什么都不画 → 整屏黑。离线字节码无此依赖。
 // 判据：dumpbin /imports <exe> 不许出现 D3DCOMPILER_47.dll / D3DCompile。
 #pragma once
 

@@ -3,6 +3,26 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-22（Movie / Season / 人物 简介弹窗对齐官方 `dialog_profile`，issue #83）四处 additive 追加**
+  - `IDrawContext::FillGradientRect3(r, start, center, end, dir)`：带 0.5 色标的三段线性渐变，
+    对应官方 drawable 的 startColor/centerColor/endColor（`bg_details`、`bg_details_trans_deep`）。
+    默认实现退化为两端渐变，旧桩不覆写即可编译；实现方：`backend/d2d/D2DDrawContext`（3 个
+    `D2D1_GRADIENT_STOP`）与 `host/UiHostImpl` 的 `DrawProxy` 转发。
+  - `TextStyle` 追加 `lineHeight`（像素，0 = 沿用 `lineSpacing` 倍数）：DWrite 的 PROPORTIONAL
+    行距是「自然行高 × 倍数」，官方 TextView 的行高是「字号 × 倍数」的绝对值（36sp 正文 52、
+    28sp 简介 40.6）。>0 时后端按 `DWRITE_LINE_SPACING_METHOD_UNIFORM` 精确排每行，MeasureText /
+    DrawText / Ellipsize 都生效；实现方：`backend/d2d/D2DDrawContext`（TextKey 与缓存键补该字段）。
+  - `IPosterLoader::RequestBlurred(url, maxWidth, maxHeight, radius, sampling, cb)`：先按目标尺寸
+    等比解码，再下采样 `sampling` 倍，在小图上做 CPU 高斯近似模糊（官方 Glide
+    `BlurTransformation(radius, sampling)`：`BgCoverView` 弹窗背景 1920×1080/sampling 3/radius 25、
+    人物页背景 sampling 10）。缓存键与 inflight 去重把 radius 与 sampling 算进去，与同尺寸清晰请求
+    互不串用。默认实现转发到 `Request`（不模糊），旧桩不改也能编译；实现方：`ui/services/PosterLoader`。
+  - `MediaDetail` 追加 `tvTitle`（`tv_title`：Season/Episode 上的剧名）与 `parentBackdropUrl`
+    （`parentBackdrops` 的完整 URL：季详情页面背景用父剧集背景，官方 `C1989p00`）。实现方：
+    `ui/services/VodApi` 已映射；`ScreensSelfCheck` 的 `FakeVod` 可选用它们造夹具。
+  - `PersonInfo` 追加 `backdropUrl`（同一张人物图 1920 宽的 URL，官方 `C0997dS` 的
+    `bgCover.a(10, imageUrl)` 与简介弹窗背景用）。实现方：`ui/services/VodApi::GetPersonAsync`。
+
 - **2026-12-21（启动校验屏加载转圈，issue #77）`IDrawContext` 追加可选旋转 `PushRotate/PopRotate`**
   - 新增 `PushRotate(float radians, Point const& origin)` 与 `PopRotate()`，均带空默认实现：
     启动校验屏加载态要让官方 `ic_loading` 旋转，而 `PushTransform` 只做平移+缩放。

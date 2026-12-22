@@ -233,9 +233,15 @@ struct MediaDetail
 {
   std::string guid;
   std::string title;
+  // `tv_title`：季/集条目上的剧名（官方 `ItemDetailModel.getTvTitle()`）。Season 详情的标题
+  // 与简介弹窗标题取它（官方 `T9.X`：type == "Season" 用 tvTitle，其余用 title）。
+  std::string tvTitle;
   std::string overview;
   std::string posterUrl;
   std::string backdropUrl;
+  // `parentBackdrops` 的完整 URL（官方 `ItemDetailModel.getParentBackdrops()`）：季详情的页面
+  // 背景（`C1989p00`）用的是父剧集的背景，不是季自己的 backdrop。
+  std::string parentBackdropUrl;
   int year = 0;
   double rating = 0.0;
   std::vector<std::string> genres;
@@ -283,6 +289,9 @@ struct PersonInfo
   std::string guid;
   std::string name;
   std::string avatarUrl;
+  // 同一张人物图按 1920 宽取（官方 `C0997dS`：`bgCover.a(10, imageUrl)` 与简介弹窗背景都走
+  // `Oh0.g(1920, url)`）。`avatarUrl` 是 400 宽的卡片尺寸，不能拿来当全屏背景源。
+  std::string backdropUrl;
   std::string role;
   // 官方 `ActorDetailModel`：人物页顶部是「原名（24sp）」与「简介（`ProfileView`，28sp、5 行）」，
   // 右侧只有收藏一个按钮。服务端 `GET /v/api/v1/person/<guid>` 三个字段都给。

@@ -4,6 +4,22 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.6.0 {#v1-5-6-0}
+
+*2026-12-23* · [Download NasCinema-1.5.6.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.6.0/NasCinema-1.5.6.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.6.0)
+
+This release reworks the movie, TV show, season and person detail pages: descriptions open in full, and the background behavior now matches the official app.
+
+The description on movie, season and person pages can now be selected. Move the focus onto it and press A to open the full text across the screen, with the cover image, title and body laid out cleanly. Scroll with the direction keys, and press B to return with the focus still on the description.
+
+The description dialog on TV show pages uses the same full-screen layout now — the old small panel and its close button are gone.
+
+Detail page backgrounds match the official app: movie and TV show pages show the cover image clearly. It stays bright while the focus is on the description, Play, favorite or watched, and dims when the focus moves to season cards, cast, subtitles or audio options. Season and person pages sit on a blurred cover image.
+
+Movie pages show the title logo when there is one, and fall back to the plain title otherwise. Favorite and unfavorite notices on movie pages now pop up the same way as on TV show pages; a failed favorite also shows a notice and puts the heart back.
+
+Upgrade: install directly from 1.5.5.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.5.0 {#v1-5-5-0}
 
 *2026-12-22* · [Download NasCinema-1.5.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.5.0/NasCinema-1.5.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.5.0)

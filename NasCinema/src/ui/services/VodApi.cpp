@@ -916,11 +916,13 @@ void VodApiImpl::GetItemDetailAsync(std::string const& guid, DetailCallback cb)
     const MediaItem item = MapMediaItem(*response.Data());
     detail.guid = item.guid.empty() ? std::string() : item.guid;
     detail.title = item.title;
+    detail.tvTitle = item.tvTitle;
     detail.overview = item.overview;
     detail.posterUrl = BuildPosterUrl(baseUrl, BestPosterPath(item), kCardPosterWidth);
     const std::string backdrop =
         !item.backdrops.empty() ? item.backdrops : (!item.backdrop.empty() ? item.backdrop : item.posters);
     detail.backdropUrl = BuildPosterUrl(baseUrl, backdrop, kBackdropWidth);
+    detail.parentBackdropUrl = BuildPosterUrl(baseUrl, item.parentBackdrops, kBackdropWidth);
     detail.logoUrl = BuildPosterUrl(baseUrl, item.logo, kLogoWidth);
     detail.year = ParseYear(item.releaseDate);
     if (detail.year <= 0) detail.year = ParseYear(item.airDate);
@@ -1183,6 +1185,7 @@ void VodApiImpl::GetPersonAsync(std::string const& guid,
       person.isFavorite = json::Flag(response.Data(), "is_favorite");
       const std::string profile = json::Str(response.Data(), "profile");
       person.avatarUrl = BuildPosterUrl(baseUrl, profile, kCardPosterWidth);
+      person.backdropUrl = BuildPosterUrl(baseUrl, profile, kBackdropWidth);
     }
     cb(ToUiResult(response), std::move(person));
   });

@@ -43,6 +43,19 @@ public:
   // 返回的 token 只用于 Cancel。
   virtual Token Request(std::string url, int maxWidth, int maxHeight, Callback cb) = 0;
 
+  // 模糊变体（官方 Glide `BlurTransformation(radius, sampling)`）：先按 maxWidth×maxHeight
+  // 等比解码，再下采样 sampling 倍（即官方「1920×1080 目标再除以 sampling」= 640×360 / 192×108），
+  // 在小图上做 CPU 高斯近似模糊（RenderScript `ScriptIntrinsicBlur` 的 sigma = 0.4·radius + 0.6）
+  // 后上传纹理；绘制端用 centerCrop 放大到全屏。缓存键与 inflight 去重都把 radius/sampling
+  // 算进去，与同尺寸的清晰请求互不串用。默认实现转发到 Request（不模糊），只给旧桩用。
+  virtual Token RequestBlurred(std::string url, int maxWidth, int maxHeight, int radius,
+                               int sampling, Callback cb)
+  {
+    (void)radius;
+    (void)sampling;
+    return Request(std::move(url), maxWidth, maxHeight, std::move(cb));
+  }
+
   // 取消一个在途请求；之后该 token 的回调不会再触发（已经回调过的无副作用）。
   virtual void Cancel(Token token) = 0;
 

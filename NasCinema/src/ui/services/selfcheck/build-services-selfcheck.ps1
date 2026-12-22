@@ -47,6 +47,7 @@ try {
     'NasCinema\src\ui\services\Mdns.cpp',
     'NasCinema\src\ui\services\Qr.cpp',
     'NasCinema\src\ui\services\WebpDecoder.cpp',
+    'NasCinema\src\ui\services\ImageBlur.cpp',
     'NasCinema\src\ui\services\PosterLoader.cpp',
     'NasCinema\src\ui\services\SessionFacade.cpp',
     'NasCinema\src\ui\services\VodApi.cpp'

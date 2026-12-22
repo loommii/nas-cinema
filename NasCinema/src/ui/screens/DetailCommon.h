@@ -94,14 +94,6 @@ inline std::vector<DetailMetaRun> BuildDetailMetaRuns(MediaDetail const& detail,
   return runs;
 }
 
-// 兼容入口：仍要「一整串」的调用方（电影/季详情还没改成折行）用这个。
-inline std::wstring BuildDetailMeta(MediaDetail const& detail, bool includeRating)
-{
-  std::wstring out;
-  for (auto const& run : BuildDetailMetaRuns(detail, includeRating)) out += run.text;
-  return out;
-}
-
 // 官方 `MediaDetailInfoView` 的类型徽标：优先 `ancestor_name`（「动漫」「纪录片」），
 // 没有才按内容类型退回电影/电视节目。
 inline std::wstring BuildDetailTypeLabel(MediaDetail const& detail)

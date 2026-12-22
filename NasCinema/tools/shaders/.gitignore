@@ -1,0 +1,3 @@
+# fxc 编译产物与 Python 缓存是本地中间件，不入库；入库的是 *_bytes 头文件。
+*.cso
+__pycache__/

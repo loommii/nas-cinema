@@ -24,6 +24,7 @@
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/TextWrap.h"
 
 #include "Log.h"
 
@@ -153,8 +154,8 @@ std::vector<Block> ParsePrivacy(std::string const& utf8, std::wstring& title,
   return blocks;
 }
 
-// 贪心换行：中文按字断行，连续的 ASCII 字母/数字/符号（fnOS、SHA-256、https://）当作一个
-// 不可拆的整词，避免把「fnOS」切成「fnO / S」；行首不留标点、行尾不留左括号/左引号。
+// 块排版：标题块单行不折；正文/列表项走共享折行（TextWrap.h：中文按字断行、ASCII 整词不拆、
+// 避头尾），再按行数算高度。
 void WrapBlock(TextMetrics& tm, Block& block, TextStyle const& style, float maxWidth,
                float lineHeight)
 {
@@ -164,73 +165,7 @@ void WrapBlock(TextMetrics& tm, Block& block, TextStyle const& style, float maxW
     block.height = lineHeight;
     return;
   }
-  block.lines.clear();
-
-  // 切成「不可拆单元」：ASCII 可视字符连续段为一个单元，其余每个字符一个单元（空格并入前一个）。
-  struct Unit
-  {
-    std::wstring text;
-    bool space = false;
-  };
-  std::vector<Unit> units;
-  const std::wstring& text = block.text;
-  for (size_t i = 0; i < text.size();)
-  {
-    const wchar_t ch = text[i];
-    if (ch == L' ')
-    {
-      if (!units.empty()) units.back().space = true;
-      ++i;
-      continue;
-    }
-    if (ch >= 0x21 && ch <= 0x7E)
-    {
-      std::wstring word;
-      while (i < text.size() && text[i] >= 0x21 && text[i] <= 0x7E) word.push_back(text[i++]);
-      units.push_back(Unit{std::move(word), false});
-      continue;
-    }
-    units.push_back(Unit{std::wstring(1, ch), false});
-    ++i;
-  }
-
-  static wchar_t const* kNoLineStart = L"，。、；：！？）》」』】”’…";
-  static wchar_t const* kNoLineEnd = L"（《「『【“‘";
-  std::wstring line;
-  auto flush = [&]() {
-    while (!line.empty() && line.back() == L' ') line.pop_back();
-    if (!line.empty()) block.lines.push_back(line);
-    line.clear();
-  };
-  for (Unit const& unit : units)
-  {
-    std::wstring candidate = line;
-    candidate += unit.text;
-    bool fits = line.empty() || tm.MeasureText(candidate, style).w <= maxWidth;
-    if (!fits && unit.text.size() == 1 && std::wcschr(kNoLineStart, unit.text[0]) != nullptr)
-      fits = true;  // 避头：标点硬留在本行行尾
-    if (!fits && !line.empty() && std::wcschr(kNoLineEnd, line.back()) != nullptr)
-    {
-      // 避尾：行尾是左括号/左引号 → 带到下一行（连同它前面的内容一起判断太复杂，只带这一个字符）。
-      wchar_t carry = line.back();
-      line.pop_back();
-      flush();
-      line.push_back(carry);
-      candidate = line + unit.text;
-      fits = tm.MeasureText(candidate, style).w <= maxWidth;
-    }
-    if (fits)
-    {
-      line = std::move(candidate);
-    }
-    else
-    {
-      flush();
-      line = unit.text;
-    }
-    if (unit.space && !line.empty()) line.push_back(L' ');
-  }
-  flush();
+  block.lines = WrapTextLines(tm, block.text, style, maxWidth);
   block.height = lineHeight * static_cast<float>(block.lines.size());
 }
 

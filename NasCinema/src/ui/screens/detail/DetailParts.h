@@ -18,6 +18,7 @@
 #include "ui/screens/DetailCommon.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/TextWrap.h"
 #include "ui/screens/detail/DetailStyle.h"
 #include "ui/screens/detail/DetailText.h"
 
@@ -327,18 +328,370 @@ inline void DrawRetryButton(IDrawContext& dc, Rect const& rect, bool focused)
 
 // ---------------- 背景随焦点淡入淡出（官方 BgCoverView.setGoneBlurImage）----------------
 
-// 官方在焦点落到「小控件」（按钮/简介）时淡入封面，落到季卡上时淡出（fade_in/fade_out）。
+// 官方 `TeleplayRootView.dispatchKeyEvent`（电影 `MoviesDetailRootView` 继承它）：焦点在
+// `IconView`（播放 / 收藏 / 已看按钮）或 `RelativeLayout`（简介 `ProfileView`）上时淡入封面，
+// 其余可聚焦控件（季卡、演员卡、下拉等）淡出。两段都是 300ms、Alpha 0.3 ↔ 1.0
+// （`res/anim/fade_in.xml` / `fade_out.xml`）。
 struct BackdropFade
 {
   float opacity = 1.0f;
 
   void Update(double dtSeconds, bool dimmed)
   {
-    const float target = dimmed ? 0.0f : 1.0f;
+    const float target = dimmed ? 0.3f : 1.0f;
     const float factor = std::min(1.0f, static_cast<float>(dtSeconds) * 6.0f);
     opacity += (target - opacity) * factor;
     if (std::abs(opacity - target) < 0.01f) opacity = target;
   }
 };
+
+// ---------------- 背景层（官方 BgCoverView / view_bg_cover.xml）----------------
+//
+// FrameLayout 两层：
+//   · riv_cover：match_parent、centerCrop，src 是 `bg_details`（三段竖向渐变）；加载到 URL 时
+//     有两个入口：`setAllImage(url)` → `Oh0.g(1920, url)` 清晰 1920×1080（电影 / 电视节目详情页，
+//     `T9.X`）；`a(sampling, url)` → 下采样 sampling 倍后 `BlurTransformation(radius 25)` 模糊
+//     （简介弹窗、季详情 `C1989p00`、人物页 `C0997dS` sampling 10）。加载失败/空 URL 时保留
+//     下面的 bg_details 渐变；
+//   · ivBlur：match_parent、fitXY，src 是 bg_details_trans_deep：横向三段遮罩（详情页与
+//     dialog_profile 用同一份 view_bg_cover.xml，代码不改它，始终在最上层）。
+// 电影 / 电视节目详情页的 riv_cover 随焦点淡入淡出（0.3 ↔ 1.0，见 DetailShared.h 的
+// BackdropStaysBright）；季详情（C1989p00：setGoneBlurImage(false)）与人物页不淡出；弹窗背景不动。
+inline void DrawBgDetailsGradient(IDrawContext& dc, float opacity = 1.0f)
+{
+  Color const top = tokens::bgDetailsTop.WithAlpha(tokens::bgDetailsTop.a * opacity);
+  Color const mid = tokens::bgDetailsMid.WithAlpha(tokens::bgDetailsMid.a * opacity);
+  Color const bottom = tokens::bgDetailsBottom.WithAlpha(tokens::bgDetailsBottom.a * opacity);
+  dc.FillGradientRect3(Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight}, top, mid, bottom,
+                       Gradient::Vertical);
+}
+
+// 官方所有 BgCoverView（详情页与 dialog_profile 同一份 view_bg_cover.xml）的 ivBlur 都用
+// bg_details_trans_deep（layout 里写死，搜索不到 bg_details_trans 的引用）—— 所以这里只有
+// 一个遮罩，不再分 deep 与否。
+inline void DrawBgCover(IDrawContext& dc, std::shared_ptr<IBitmap> const& cover,
+                        float coverOpacity = 1.0f)
+{
+  DrawBgDetailsGradient(dc);
+  if (cover) DrawCover(dc, cover, Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight}, 0.0f,
+                       tokens::bgDetailsTop, coverOpacity);
+  dc.FillGradientRect3(Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight}, tokens::bgTransDeepLeft,
+                       tokens::bgTransDeepMid, tokens::bgTransDeepRight, Gradient::Horizontal);
+}
+
+// ---------------- 简介弹窗（官方 ProfileDialog / dialog_profile.xml）----------------
+//
+// 调用方式（每个详情屏一份成员）：
+//   Layout 里：打开时 m_profile.ApplyProfile(tm, spec)，并注册一个全屏模态条目
+//              （Host().Focus().AddModal("detail-profile-body", 全屏, true, 空激活, {}, -1)）。
+//   Frame 里：m_profile.Update(dt)。
+//   OnInput：if (m_profile.IsOpen()) return m_profile.OnDirection(ev);
+//   Render 里：整页画完之后 if (m_profile.IsOpen()) m_profile.Draw(dc, rf)。
+//   OnBack：if (m_profile.IsOpen()) { CloseProfile(); return true; }
+//   OnLeave：若仍打开必须 Close + PopModal（模态作用域不能留到下一屏）。
+// 打开/关闭：m_profile.Open() + Host().Focus().PushModal(ProfileDialog::kModalId)；关闭为
+// m_profile.Close() + PopModal()（PopModal 会把打开者焦点记回 pending，B 关窗后焦点回简介）。
+//
+// 结构（dialog_profile.xml）：
+//   BgCoverView（match_parent；cover = 背景图模糊变体，空则退回 bg_details 渐变）
+//     └ NestedScrollView（match_parent，可滚动）
+//         └ LinearLayoutCompat vertical padding 104
+//             ├ riv_logo  540×180 center_horizontal（有 logoUrl 时显示；标题 GONE）
+//             ├ tv_title  56sp bold center_horizontal（无 logo 时显示）
+//             ├ tv_subtitle 36sp center_horizontal（为空时 GONE）
+//             └ tv_content 36sp start，layout_marginTop 60
+// 内容宽度 = 1920 − 2×104 = 1712，正文 36sp 行高 52 按宽度折行（WrapTextLines）；整页随滚动
+// 偏移平移，所以「整块内容高度」= 104 + logo/标题 + 副标题 + 60 + 正文高 + 104（底部 padding
+// 也能滚进来）。无关闭按钮：B 关闭（官方 Dialog 靠系统返回键 dismiss）。
+// 打开时用模态作用域 `detail-profile` 挡住底页条目；方向键由 OnDirection 消费（上下滚、
+// 左右吞掉），不移动底页焦点。
+struct ProfileSpec
+{
+  std::wstring title;      // tv_title（无 logo 时显示；有 logo 时忽略）
+  std::wstring subtitle;   // tv_subtitle（电影/季/人物不传）
+  std::wstring body;       // tv_content（完整正文）
+  bool hasLogo = false;    // logoUrl 非空（官方 `sn0.E0(logoUrl)`）：显示 riv_logo 而不是标题
+  std::shared_ptr<IBitmap> logo;
+};
+
+// 排版结果（内容坐标，y 从 0 起：0 是 padding 104 之后的第一项）。
+struct ProfileLayout
+{
+  float contentHeight = 0.0f;  // 整块内容高度（含上下 padding）
+  float bodyTop = 0.0f;        // 正文顶（内容坐标）
+  float bodyHeight = 0.0f;     // 正文总高（Wrap）
+  float headerHeight = 0.0f;   // logo 或 标题 占的高
+  float titleHeight = 0.0f;    // 标题/logo 行高（居中排版用）
+  float subtitleHeight = 0.0f; // 副标题行高（0 = 没有）
+  std::vector<std::wstring> bodyLines; // 按 1712 宽折好的正文行
+};
+
+// 正文行（按 1712 宽折好；规则见 TextWrap.h，与隐私政策页共用一份）。
+inline std::vector<std::wstring> BodyLines(TextMetrics& tm, std::wstring const& text,
+                                           TextStyle const& style, float width)
+{
+  return WrapTextLines(tm, text, style, width);
+}
+
+inline TextStyle ProfileBodyStyle()
+{
+  TextStyle style = Text(tokens::profileBodySize, style::textTitle, 400.0f, HAlign::Left,
+                         VAlign::Top, Overflow::Clip);
+  style.lineHeight = tokens::profileBodyLine;
+  return style;
+}
+
+inline ProfileLayout MeasureProfile(TextMetrics& tm, ProfileSpec const& spec)
+{
+  ProfileLayout out;
+  const float width = kDesignWidth - tokens::profilePad * 2.0f;
+  const TextStyle bodyStyle = ProfileBodyStyle();
+
+  // 标题 56sp 行盒 76（`titleHeight`，与页面标题共用）；副标题与正文同为 36sp、行高 52
+  // （`profileBodyLine`，官方 TextView 36sp 行高 52）。
+  out.titleHeight = tokens::titleHeight;
+  if (spec.hasLogo)
+    out.headerHeight = tokens::profileLogoH;
+  else if (!spec.title.empty())
+    out.headerHeight = out.titleHeight;
+  if (!spec.subtitle.empty()) out.subtitleHeight = tokens::profileBodyLine;
+
+  // tv_content 的 marginTop 60 固定（LinearLayout 里 logo/标题/副标题都 GONE 时也生效）。
+  out.bodyTop = tokens::profilePad + out.headerHeight + out.subtitleHeight + tokens::profileLogoGap;
+  out.bodyLines = BodyLines(tm, spec.body, bodyStyle, width);
+  out.bodyHeight = static_cast<float>(out.bodyLines.size()) * bodyStyle.lineHeight;
+  out.contentHeight = out.bodyTop + out.bodyHeight + tokens::profilePad;
+  return out;
+}
+
+class ProfileDialog
+{
+public:
+  // 模态作用域名（推入/弹出成对；屏 OnLeave 若仍打开必须 Close）。
+  static constexpr char const* kModalId = "detail-profile";
+  // 打开时占一个模态作用域；焦点条目由调用屏在 Layout 里用 AddModal 装一个全屏「滚动接收器」
+  // （激活为空操作），等价官方「弹窗内没有可聚焦控件、只有滚动」。
+  void Open()
+  {
+    if (m_open) return;
+    m_open = true;
+    m_scroll = ScrollModel{};
+    m_measured = false;
+  }
+
+  void Close() { m_open = false; }
+
+  bool IsOpen() const { return m_open; }
+
+  // Layout 阶段：spec 变化或尺寸变化时重新测量并设置滚动范围。
+  void ApplyProfile(TextMetrics& tm, ProfileSpec spec)
+  {
+    const bool changed = spec.title != m_spec.title || spec.subtitle != m_spec.subtitle ||
+                         spec.body != m_spec.body || spec.hasLogo != m_spec.hasLogo ||
+                         spec.logo != m_spec.logo;
+    if (changed || !m_measured)
+    {
+      m_spec = std::move(spec);
+      m_measured = true;
+      m_remeasure = true;
+    }
+    if (m_remeasure)
+    {
+      m_layout = MeasureProfile(tm, m_spec);
+      m_scroll.SetExtents(kDesignHeight, std::max(kDesignHeight, m_layout.contentHeight));
+      m_remeasure = false;
+    }
+  }
+
+  void SetBackground(std::shared_ptr<IBitmap> background) { m_background = std::move(background); }
+
+  void Update(double dtSeconds) { m_scroll.Update(dtSeconds); }
+
+  // 方向键：Up/Down（手柄 DPad、摇杆、键盘）滚 1/4 视口（NestedScrollView 的 arrowScroll
+  // 量级）。弹窗打开期间方向键全部由弹窗消费（左右吞掉、上下滚正文），不移动底页焦点。
+  // 返回 true = 已消费。
+  bool OnDirection(InputEvent const& ev)
+  {
+    if (!m_open) return false;
+    if (ev.kind != InputKind::KeyDown && ev.kind != InputKind::Repeat) return false;
+    switch (ev.key)
+    {
+    case Key::Up:
+    case Key::DPadUp:
+    case Key::LeftThumbUp:
+      if (m_scroll.MaxOffset() > 0.5f) m_scroll.ScrollBy(-kStep);
+      return true;
+    case Key::Down:
+    case Key::DPadDown:
+    case Key::LeftThumbDown:
+      if (m_scroll.MaxOffset() > 0.5f) m_scroll.ScrollBy(kStep);
+      return true;
+    case Key::Left:
+    case Key::Right:
+    case Key::DPadLeft:
+    case Key::DPadRight:
+    case Key::LeftThumbLeft:
+    case Key::LeftThumbRight:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  void Draw(IDrawContext& dc, RenderFrame&)
+  {
+    if (!m_open || !m_measured) return;
+    DrawBgCover(dc, m_background, 1.0f);
+
+    const float width = kDesignWidth - tokens::profilePad * 2.0f;
+    dc.PushClip(Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight});
+    dc.PushTransform(0.0f, -m_scroll.offset, 1.0f, Point{0.0f, 0.0f});
+
+    float y = tokens::profilePad;
+    const float contentLeft = tokens::profilePad;
+    if (m_spec.hasLogo)
+    {
+      if (m_spec.logo && m_spec.logo->Width() > 0 && m_spec.logo->Height() > 0)
+      {
+        const float scale = std::min(tokens::profileLogoW / static_cast<float>(m_spec.logo->Width()),
+                                     tokens::profileLogoH / static_cast<float>(m_spec.logo->Height()));
+        const float w = static_cast<float>(m_spec.logo->Width()) * scale;
+        const float h = static_cast<float>(m_spec.logo->Height()) * scale;
+        const float x = (kDesignWidth - w) * 0.5f;
+        const float ly = y + (tokens::profileLogoH - h) * 0.5f;
+        dc.DrawBitmap(m_spec.logo, Rect{x, ly, w, h}, Rect{}, 1.0f);
+      }
+      y += tokens::profileLogoH;
+    }
+    else if (!m_spec.title.empty())
+    {
+      TextStyle title = Text(tokens::profileTitleSize, style::textTitle, style::weightBold,
+                             HAlign::Center, VAlign::Top, Overflow::Clip);
+      title.lineHeight = m_layout.titleHeight;
+      dc.DrawText(m_spec.title, Rect{contentLeft, y, width, m_layout.titleHeight}, title);
+      y += m_layout.titleHeight;
+    }
+    if (!m_spec.subtitle.empty())
+    {
+      TextStyle sub = Text(tokens::profileSubtitleSize, style::textTitle, 400.0f, HAlign::Center,
+                           VAlign::Top, Overflow::Clip);
+      sub.lineHeight = m_layout.subtitleHeight;
+      dc.DrawText(m_spec.subtitle, Rect{contentLeft, y, width, m_layout.subtitleHeight}, sub);
+      y += m_layout.subtitleHeight;
+    }
+    y += tokens::profileLogoGap;
+    if (!m_layout.bodyLines.empty())
+    {
+      const TextStyle body = ProfileBodyStyle();
+      float lineY = y;
+      for (auto const& line : m_layout.bodyLines)
+      {
+        if (!line.empty())
+          dc.DrawText(line, Rect{contentLeft, lineY, width, tokens::profileBodyLine}, body);
+        lineY += tokens::profileBodyLine;
+      }
+    }
+    dc.PopTransform();
+    dc.PopClip();
+  }
+
+  // 自测/日志用一行状态。
+  std::string StateText() const
+  {
+    if (!m_open) return "profile=closed";
+    return "profile=open scroll=" + std::to_string(static_cast<int>(std::lround(m_scroll.offset))) +
+           " max=" + std::to_string(static_cast<int>(std::lround(m_scroll.MaxOffset()))) +
+           " content=" + std::to_string(static_cast<int>(std::lround(m_layout.contentHeight))) +
+           " body=" + std::to_string(static_cast<int>(std::lround(m_layout.bodyHeight))) +
+           " logo=" + (m_spec.hasLogo ? "1" : "0") +
+           " subtitle=" + (m_spec.subtitle.empty() ? "0" : "1");
+  }
+
+private:
+  static constexpr float kStep = kDesignHeight / 4.0f;  // NestedScrollView 一屏步长的量级（≈270）
+  bool m_open = false;
+  bool m_measured = false;
+  bool m_remeasure = false;
+  ProfileSpec m_spec;
+  ProfileLayout m_layout;
+  ScrollModel m_scroll;
+  std::shared_ptr<IBitmap> m_background;
+};
+
+// ---------------- 简介预览（官方 ProfileView / view_profile.xml + profile_border_selector）----
+//
+// 结构（ProfileView.java）：外层 ProfileView 包住 view_profile.xml 的根 RelativeLayout
+// （focusable、background=profile_border_selector、layout_marginStart=-16、padding 16）：
+//   · 根宽 = 父宽 + 16（负 marginStart 撑宽）− marginEnd（只有人物页给了 104）；
+//   · 内层 tv_content 28sp text_title、ellipsize=end，最多 maxLines 行；
+//   · 聚焦态：整块 fill_fill_3 + 2dp border_border_1 描边 + 圆角 20，并做 Leanback 小档放大 1.06
+//     （`ProfileView.q = C1865nb0(4)` → lb_focus_zoom_factor_xsmall = 105.999756%）。
+// 因为根 marginStart=-16 + padding 16，常态下文字左缘 = 父布局左缘；高亮块左缘比文字左缘多 16。
+struct ProfileViewMetrics
+{
+  Rect textBox{};   // 文字矩形（内容坐标，等价 tv_content 的绘制区）
+  Rect focusBox{};  // 根 RelativeLayout（wrap_content 宽）：命中/高亮/放大中心都用它
+};
+
+// 文字样式（28sp text_title、行高 40.6，行数/省略号由调用方 SplitLines 决定）。
+inline TextStyle ProfileTextStyle()
+{
+  TextStyle style = Text(tokens::profileTextSize, style::textTitle, 400.0f, HAlign::Left,
+                         VAlign::Top, Overflow::Clip);
+  style.lineHeight = tokens::profileLineHeight;
+  return style;
+}
+
+// 内层 tv_content 的可用宽度：根 RelativeLayout wrap_content、marginStart -16、padding 16×2，
+// 父宽 parentWidth、根 marginEnd endMargin 时 = parentWidth + 16 − endMargin − 32。
+inline float ProfileTextWidth(float parentWidth, float endMargin)
+{
+  return std::max(0.0f, parentWidth - endMargin + (-tokens::profileRootInset) -
+                            tokens::profilePadH * 2.0f);
+}
+
+// parentX / parentWidth：父容器（信息列）的内容区左上与宽度；endMargin：根 layout_marginEnd；
+// y：ProfileView 根的顶（不含 marginTop，由调用方先加自己的间距）。
+// 根宽是 wrap_content（最长一行文字 + 两侧 padding 16），所以高亮框跟随文字宽度，
+// 不是整列宽（官方 view_profile.xml 内层 tv_content 也是 wrap_content）。
+inline ProfileViewMetrics LayoutProfileView(TextMetrics& tm, float parentX, float y,
+                                            float parentWidth, float endMargin,
+                                            std::vector<std::wstring> const& lines)
+{
+  ProfileViewMetrics out;
+  const float linesH = tokens::profileLineHeight * static_cast<float>(lines.size());
+  float maxLineW = 0.0f;
+  const TextStyle style = ProfileTextStyle();
+  for (auto const& line : lines)
+    maxLineW = std::max(maxLineW, tm.MeasureText(line, style).w);
+  out.textBox = Rect{parentX, y + tokens::profilePadH,
+                     ProfileTextWidth(parentWidth, endMargin), linesH};
+  out.focusBox = Rect{parentX + tokens::profileRootInset, y, maxLineW + tokens::profilePadH * 2.0f,
+                      linesH + tokens::profilePadH * 2.0f};
+  return out;
+}
+
+// 按行绘制（高亮在文字之下先画）。focused 时按官方 profile_border_selector 画底与描边，
+// 并按 ProfileView 的 Leanback 小档放大 1.06（FocusZoomScope；AddFocus 传 zoom = profileFocusZoom）。
+inline void DrawProfileView(IDrawContext& dc, FocusManager& focus, std::string_view focusId,
+                            ProfileViewMetrics const& metrics,
+                            std::vector<std::wstring> const& lines)
+{
+  if (lines.empty()) return;
+  const bool focused = focus.IsFocused(focusId);
+  FocusZoomScope zoom(dc, focus, focusId, metrics.focusBox);
+  if (focused)
+  {
+    // 高亮框画在文字盒外扩 16 上（= 根 RelativeLayout：marginStart -16 + padding 16）。
+    const Rect highlight = Rect{metrics.textBox.x - tokens::profilePadH,
+                                metrics.textBox.y - tokens::profilePadH,
+                                metrics.textBox.w + tokens::profilePadH * 2.0f,
+                                metrics.textBox.h + tokens::profilePadH * 2.0f};
+    dc.FillRoundedRect(highlight, tokens::profileFocusRadius, style::fillFill3);
+    dc.StrokeRoundedRect(highlight, tokens::profileFocusRadius, tokens::profileFocusStroke,
+                         style::borderBorder1);
+  }
+  DrawLines(dc, lines, metrics.textBox, ProfileTextStyle(), tokens::profileLineHeight);
+}
 
 } // namespace ui::screens::detail

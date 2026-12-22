@@ -15,7 +15,6 @@ namespace ui::screens::detail
 inline constexpr wchar_t kPlay[] = L"播放";                    // strings.play
 inline constexpr wchar_t kResumePlay[] = L"继续播放";            // strings.resume_play
 inline constexpr wchar_t kRetry[] = L"重试";                   // MultipleStatusView 的重试
-inline constexpr wchar_t kClose[] = L"关闭";                   // dialog_profile 的关闭
 inline constexpr wchar_t kToastMarkWatched[] = L"标记成已观看";   // strings.mark_watched
 inline constexpr wchar_t kToastMarkUnwatched[] = L"标记成未观看"; // strings.mark_unwatched
 inline constexpr wchar_t kToastCollectOk[] = L"收藏成功";        // strings.collection_success

@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// 详情屏（Movie/Video/Episode）：官方 `FragmentMovie`。TV/Season 已拆到
-// `TvDetailScreen` / `SeasonDetailScreen`，由 `CardRouter` 的 DetailScreenForType 选择；
-// 本文件的 TV 分支只留给旧的自测/深链，不在生产路由上。
+// 详情屏（Movie / Video / Episode）：官方 `FragmentMovie`。公共层（官方 `T9` / `T9.X`：
+// 信息块、按钮、背景、简介弹窗、加载 / 错误 / 收藏 / 已看）在 DetailShared.h；本文件只写
+// 电影差异段：字幕 / 音轨下拉与选择面板、演职人员、文件信息与播放信息卡。
+// TV/Season 由 `CardRouter` 的 DetailScreenForType 分到 `TvDetailScreen` / `SeasonDetailScreen`。
 #include "ui/framework/Focus.h"
-#include "ui/framework/RenderFrame.h"
 #include "ui/framework/Navigation.h"
+#include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/ScrollablePage.h"
 #include "ui/framework/ScrollModel.h"
 #include "ui/framework/Style.h"
-#include "ui/screens/ScreenProbe.h"
 #include "ui/screens/DetailCommon.h"
-#include "ui/screens/Skeleton.h"
+#include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
 #include "ui/screens/detail/DetailParts.h"
+#include "ui/screens/detail/DetailShared.h"
 #include "ui/screens/detail/DetailStyle.h"
 #include "ui/screens/detail/DetailText.h"
 
 #include "Log.h"
 
-#include <ctime>
 #include <algorithm>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -47,43 +47,33 @@ class DetailScreen final : public Screen, public ScreenProbe
 {
 public:
   std::string_view Id() const override { return "detail"; }
-  char const* DebugName() const override { return "详情"; }
+  char const* DebugName() const override { return "电影详情"; }
   std::string_view InitialFocusId() const override { return "detail-play"; }
 
   void OnEnter(ScreenContext& ctx, ScreenParams const& params) override
   {
-    m_token = std::make_shared<AsyncToken>();
-    ++m_epoch;
-    m_guid = params.guid;
-    m_titleHint = params.title;
-    m_detail = MediaDetail{};
-    m_seasons.clear();
-    m_episodes.clear();
-    m_selectedSeason.clear();
-    m_error.clear();
+    m_shared.OnEnter(Host(), params, [this](ScreenContext& c) { OnDetailLoaded(c); });
     m_status.clear();
-    m_loading = true;
-    m_page = ScrollablePage{};
-    m_backdrop.reset();
-    m_poster.reset();
-    m_lastFocus.clear();
+    m_statusSeconds = 0.0;
     m_langNames.clear();
     m_selectedAudio = -1;
     m_userPickedAudio = false;
     ResetRememberedTrackGuids();
     // 字幕选择不在这里复位：唯一来源是会话字幕覆盖（`watched.SubtitleChoice(guid)`），
     // 跨屏存活，只有 `WatchedState::Clear()`（退出登录/换服务器）才清。
-    m_subtitleChoice = ctx.watched.SubtitleChoice(m_guid);
+    m_subtitleChoice = ctx.watched.SubtitleChoice(m_shared.guid);
     // 轨列表的加载序号随会话复位（与 epoch 同步）：重进页面时若沿用上一轮的已接受序号，
     // 新一轮的 1 号请求会被旧的高水位挡住。
     m_streamsSeq = 0;
     m_streamsAcceptedSeq = 0;
     m_resumeSeq = 0;
     m_streams = MediaStreams{};
+    m_actors.clear();
+    m_avatars.clear();
+    m_picker = 0;
     m_watchedRevision = ctx.watched.Revision();
-    Load(ctx);
     LoadLanguageNames(ctx);
-    FnTv::Log("UI 详情：进入 %s", m_guid.c_str());
+    FnTv::Log("UI 详情：进入 %s", m_shared.guid.c_str());
   }
 
   // 语言码 → 中文名（官方 `SK.w` → `/tag/iso6392`）。与播放页共用一份服务端表
@@ -91,43 +81,37 @@ public:
   // 失败不影响功能：`LangName` 退回内置常见语种。
   void LoadLanguageNames(ScreenContext& ctx)
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
+    auto token = m_shared.token;
+    const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
     ctx.vod.GetLanguageTableAsync(
         [this, queue, token, epoch](ApiResult result,
                                     std::map<std::string, std::string> names) {
           queue->Post(0, [this, token, epoch, result, names = std::move(names)]() {
-            if (!token->alive || epoch != m_epoch) return;
+            if (!token->alive || epoch != m_shared.epoch) return;
             if (!result.transportOk || result.code != 0 || names.empty()) return;
             m_langNames = std::move(names);
           });
         });
   }
 
-  void OnLeave(ScreenContext& ctx) override
-  {
-    (void)ctx;
-    if (m_token) m_token->alive = false;
-    ++m_epoch;
-  }
+  void OnLeave(ScreenContext&) override { m_shared.OnLeave(); }
 
   // 从播放页/选集页返回：把本次会话的已看覆盖层落到当前详情（官方 `refresh_movie_detail`
   // 事件同职责）。不重新请求，避免丢失滚动位置与已选的音轨/字幕。
   void OnResume(ScreenContext& ctx) override
   {
-    // 字幕选择跟详情回包无关（键是 m_guid），先同步，避免回包还没到时返回丢了选择。
+    // 字幕选择跟详情回包无关（键是 m_shared.guid），先同步，避免回包还没到时返回丢了选择。
     SyncSubtitleChoiceFromSession(ctx);
     m_watchedRevision = ctx.watched.Revision();
-    if (m_detail.guid.empty()) return;
-    const bool watched = ctx.watched.Resolve(m_detail.guid, m_detail.watched);
-    if (watched != m_detail.watched)
+    const bool watchedBefore = m_shared.detail.watched;
+    m_shared.OnResume(ctx);
+    if (m_shared.detail.guid.empty()) return;
+    if (m_shared.detail.watched != watchedBefore)
     {
-      m_detail.watched = watched;
-      FnTv::Log("UI 详情：返回刷新已看 %d", watched ? 1 : 0);
+      if (m_shared.detail.watched) m_shared.detail.watchedSec = 0;
+      FnTv::Log("UI 详情：返回刷新已看 %d", m_shared.detail.watched ? 1 : 0);
     }
-    for (auto& episode : m_episodes)
-      episode.watched = ctx.watched.Resolve(episode.guid, episode.watched);
     // 先用播放页留下的进度覆盖立刻更新按钮文案（不等网络回包，也不怕回包抢在最后
     // 一次 play/record 落库前返回）；GET 回来后只作校正（评审 #8）。
     ApplyProgressOverlay(ctx);
@@ -137,22 +121,22 @@ public:
   // 字幕选择的唯一权威是会话字幕覆盖：详情页手选与播放页退出同步都写它（
   // `IWatchedState::SetSubtitleChoice`），本屏只读不另存，避免旧内存盖回会话里的新选择
   // （issue #56 评审 Blocker：从人物页/全部剧集返回也会走 OnResume，不能在这里复位手选）。
-  // 每次 `OnResume` 与每帧 `Frame` 各对齐一次。键用 `m_guid`（OnEnter 就已知，不依赖
-  // 详情回包 `m_detail` 是否已到）。
+  // 每次 `OnResume` 与每帧 `Frame` 各对齐一次。键用 `m_shared.guid`（OnEnter 就已知，不依赖
+  // 详情回包 `m_shared.detail` 是否已到）。
   void SyncSubtitleChoiceFromSession(ScreenContext& ctx)
   {
-    if (m_guid.empty())
+    if (m_shared.guid.empty())
     {
       m_subtitleChoice.clear();
       return;
     }
-    m_subtitleChoice = ctx.watched.SubtitleChoice(m_guid);
+    m_subtitleChoice = ctx.watched.SubtitleChoice(m_shared.guid);
   }
 
   void CommitSubtitleChoice(ScreenContext& ctx, std::string const& subtitleGuid)
   {
-    if (m_guid.empty() || subtitleGuid.empty()) return;
-    ctx.watched.SetSubtitleChoice(m_guid, subtitleGuid);
+    if (m_shared.guid.empty() || subtitleGuid.empty()) return;
+    ctx.watched.SetSubtitleChoice(m_shared.guid, subtitleGuid);
     SyncSubtitleChoiceFromSession(ctx);
     FnTv::Log("UI 详情：手选字幕写入会话覆盖 %s", subtitleGuid.c_str());
   }
@@ -206,14 +190,15 @@ public:
   // 本次会话内的进度覆盖：播放页退出/上报时写入，优先级高于服务端 `item/{guid}`。
   void ApplyProgressOverlay(ScreenContext& ctx)
   {
-    if (m_detail.guid.empty()) return;
-    if (m_detail.watched)
+    MediaDetail& detail = m_shared.detail;
+    if (detail.guid.empty()) return;
+    if (detail.watched)
     {
-      m_detail.watchedSec = 0;
+      detail.watchedSec = 0;
       return;
     }
-    const int overlay = ctx.watched.Progress(m_detail.guid);
-    if (overlay >= 0) m_detail.watchedSec = overlay;
+    const int overlay = ctx.watched.Progress(detail.guid);
+    if (overlay >= 0) detail.watchedSec = overlay;
   }
 
   // 官方每次离开详情页（`T9.y()` 的 `m0==false` 分支）都会重拉 `item/{guid}`，
@@ -223,31 +208,32 @@ public:
   // 已有更新的进度覆盖，以覆盖为准（旧 GET 可能先于最后一次 play/record 落库返回）。
   void RefreshResumeProgress()
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
+    auto token = m_shared.token;
+    const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
+    const std::string guid = m_shared.guid;
     const unsigned seq = ++m_resumeSeq;
     Host().Context().vod.GetItemDetailAsync(
         guid, [this, queue, token, epoch, guid, seq](ApiResult result, MediaDetail detail) {
           queue->Post(0, [this, token, epoch, guid, seq, result, detail = std::move(detail)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!token->alive || epoch != m_shared.epoch || guid != m_shared.guid) return;
             if (seq != m_resumeSeq) return;  // 更旧的刷新回包
             if (!result.transportOk || result.code != 0) return;
+            MediaDetail& current = m_shared.detail;
             const IWatchedState& watched = Host().Context().watched;
-            m_detail.watched = watched.Resolve(m_detail.guid, detail.watched);
-            if (m_detail.watched)
+            current.watched = watched.Resolve(current.guid, detail.watched);
+            if (current.watched)
             {
-              m_detail.watchedSec = 0;
+              current.watchedSec = 0;
             }
             else
             {
-              const int overlay = watched.Progress(m_detail.guid);
-              m_detail.watchedSec = overlay >= 0 ? overlay : detail.watchedSec;
+              const int overlay = watched.Progress(current.guid);
+              current.watchedSec = overlay >= 0 ? overlay : detail.watchedSec;
             }
             // 详情接口的 duration 恒为 0（总时长来自 stream/list 的视频流）：
             // 只有回包真的给了非 0 值才覆盖，否则会把 LoadStreams 补好的时长冲回 0。
-            if (detail.durationSec > 0) m_detail.durationSec = detail.durationSec;
+            if (detail.durationSec > 0) current.durationSec = detail.durationSec;
           });
         });
   }
@@ -260,143 +246,75 @@ public:
     if (watchedRevision != m_watchedRevision)
     {
       m_watchedRevision = watchedRevision;
-      m_detail.watched = ctx.watched.Resolve(m_detail.guid, m_detail.watched);
-      if (m_detail.watched)
+      MediaDetail& detail = m_shared.detail;
+      detail.watched = ctx.watched.Resolve(detail.guid, detail.watched);
+      if (detail.watched)
       {
-        m_detail.watchedSec = 0;
+        detail.watchedSec = 0;
       }
       else
       {
-        const int overlay = ctx.watched.Progress(m_detail.guid);
-        if (overlay >= 0) m_detail.watchedSec = overlay;
+        const int overlay = ctx.watched.Progress(detail.guid);
+        if (overlay >= 0) detail.watchedSec = overlay;
       }
     }
     // 字幕选择是会话覆盖层里的另一条状态（不推进 watched revision）：每帧对齐一次，
     // 别处（播放页退出/另一屏）写入后下一帧立即反映。
     SyncSubtitleChoiceFromSession(ctx);
-    m_clock += dtSeconds;
-    m_page.Begin(dtSeconds, Metrics());
+    m_shared.Frame(dtSeconds, Metrics());
     m_pickerScroll.Update(dtSeconds);
     m_statusSeconds += dtSeconds;
     if (!m_status.empty() && m_statusSeconds > 3.0) m_status.clear();
+    // 选择面板是模态层，焦点项要滚进面板视口，不是详情页视口。
+    // 用立即落位而不是动画：焦点框由框架统一画在裁剪区外，动画途中行还在视口外，
+    // 焦点框会悬空（`EnsureItemVisible` 走的是 `SetTarget`）。
     const std::string& focused = Host().Focus().FocusedId();
-    if (!focused.empty() && focused != m_lastFocus)
+    if (focused.rfind("detail-pick-", 0) == 0 && focused != m_lastPickerFocus)
     {
-      m_lastFocus = focused;
-      // 选择面板是模态层，焦点项要滚进面板视口，不是详情页视口。
-      // 用立即落位而不是动画：焦点框由框架统一画在裁剪区外，动画途中行还在视口外，
-      // 焦点框会悬空（`EnsureItemVisible` 走的是 `SetTarget`）。
-      if (focused.rfind("detail-pick-", 0) == 0)
+      m_lastPickerFocus = focused;
+      const int index = std::atoi(focused.c_str() + 12);
+      if (index >= 0)
       {
-        const int index = std::atoi(focused.c_str() + 12);
-        if (index >= 0)
-        {
-          const float itemStart = static_cast<float>(index) * kPickerRowH;
-          const float itemEnd = itemStart + kPickerRowH;
-          float next = m_pickerScroll.offset;
-          if (itemStart < next) next = itemStart;
-          else if (itemEnd > next + m_pickerScroll.viewportExtent)
-            next = itemEnd - m_pickerScroll.viewportExtent;
-          m_pickerScroll.SetOffset(next);
-        }
-      }
-      else
-      {
-        for (auto const& item : m_focusRects)
-        {
-          if (item.id != focused) continue;
-          m_page.EnsureVisible(item.content.y, item.content.Bottom());
-          break;
-        }
+        const float itemStart = static_cast<float>(index) * kPickerRowH;
+        const float itemEnd = itemStart + kPickerRowH;
+        float next = m_pickerScroll.offset;
+        if (itemStart < next) next = itemStart;
+        else if (itemEnd > next + m_pickerScroll.viewportExtent)
+          next = itemEnd - m_pickerScroll.viewportExtent;
+        m_pickerScroll.SetOffset(next);
       }
     }
   }
 
   void Layout(ScreenContext&, TextMetrics& tm, Size) override
   {
-    m_focusRects.clear();
-    // 加载态（官方 `skeleton_movie_episode_detail`）：整页只有骨架，没有任何可聚焦项。
-    // 放一个 1×1 占位接住焦点，否则按钮/剧集会被 FocusManager 画出一圈白框。
-    if (m_loading && m_detail.guid.empty() && m_error.empty())
-    {
-      Host().Focus().Add("detail-loading", Rect{0.0f, 0.0f, 1.0f, 1.0f}, true, []() {}, {},
-                         -1.0f);
-      return;
-    }
-    // 官方 `fragment_movie.xml`：整页是通屏背景图（`bg_cover`）+ 一条左边距 80 的滚动列，
-    // 首块 `media_detail_view` 宽 1000 —— 标题 Logo 高 165、下边距 36；标题 56sp；
-    // 副标题 32sp（上距 8）；元信息行与角标行来自 `IntroduceFlowView`（上距 8）；
-    // 简介 `ProfileView`（上距 8、最多 4 行 + 「...」）。实测坐标。
-    const float padX = 80.0f;
-    const float infoW = 1000.0f;
-    float y = m_page.ContentTop();
+    m_shared.BeginLayout();
+    if (m_shared.LayoutLoading()) return;
+    if (m_shared.LayoutError([this]() { Reload(); })) return;
 
-    // 错误态：官方 `T9` 用 MultipleStatusView 给「重试」。
-    if (!m_error.empty())
-    {
-      m_retryRect = detail::LayoutRetryButton(kDesignWidth * 0.5f, 640.0f);
-      AddFocus("detail-retry", m_retryRect, [this]() { Reload(); }, -1.0f);
-      m_page.Mark(m_retryRect.Bottom());
-      m_page.End();
-      return;
-    }
+    constexpr float pad = detail::tokens::pagePadMovie;
 
-    // 服务端 `logos` 有值时才画标题 Logo（高 165、下边距 36）；没有就直接用 56sp 标题，
-    // 官方 `iv_logo` 也是 gone 状态下退回 `tv_title`。
-    m_logoRect = Rect{};
-    m_titleRect = Rect{padX, y, infoW, 76.0f};
-    y += 76.0f + 8.0f;
-
-    // 元信息流（官方 `IntroduceFlowView`）：段 + 分隔符、最多两行。
-    {
-      const TextStyle metaStyle = Text(28.0f, style::textTitle);
-      const float lineH = std::max(detail::LineHeight(tm, metaStyle), 1.0f);
-      m_metaRects = detail::LayoutMetaRuns(tm, BuildDetailMetaRuns(m_detail, true), padX, y, infoW,
-                                          detail::tokens::metaMaxLines, lineH);
-      float bottom = y;
-      for (auto const& run : m_metaRects) bottom = std::max(bottom, run.rect.Bottom());
-      y = bottom + detail::tokens::metaBottom;
-    }
-
-    m_badgeRect = Rect{padX, y, infoW, 44.0f};
-    y += 44.0f + 16.0f;
-
-    // 简介（官方 `ProfileView`，电影/视频/单集 4 行）。
-    {
-      TextStyle overviewStyle = Text(28.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Top,
-                                     Overflow::Clip);
-      overviewStyle.lineSpacing = detail::tokens::overviewLineSpacing;
-      m_overviewLineH = std::max(detail::LineHeight(tm, overviewStyle), 1.0f);
-      const std::wstring source = Wide(m_detail.overview);
-      if (source != m_overviewSource || infoW != m_overviewWidth)
-      {
-        m_overviewSource = source;
-        m_overviewWidth = infoW;
-        m_overviewLines = detail::SplitLines(tm, source, overviewStyle, infoW,
-                                             detail::tokens::overviewLinesOther);
-      }
-      const float h = m_overviewLineH * static_cast<float>(m_overviewLines.size());
-      m_overviewRect = Rect{padX, y, infoW, h};
-      y += h + 28.0f;
-    }
+    float y = m_shared.LayoutHead(tm, pad, BuildPlayLabel(m_shared.detail),
+                                  [this]() { Play(); });
+    y += detail::tokens::buttonToSelectGap;
 
     // 角标行（官方 `ll_resolutions` 同款）：清晰度 / 动态范围 / 音频格式，高 44、圆角 8、底 #14FFFFFF。
     m_badgeRects.clear();
     m_badgeLabels.clear();
     {
-      float bx = padX;
+      float bx = pad;
       TextStyle chipStyle = Text(24.0f, style::textTitle);
       auto pushChip = [&](std::wstring label) {
         if (label.empty()) return;
         const float w = std::max(76.0f, tm.MeasureText(label, chipStyle).w + 32.0f);
-        m_badgeRects.push_back(Rect{bx, m_badgeRect.y, w, 44.0f});
+        m_badgeRects.push_back(Rect{bx, m_shared.typeRect.y, w, 44.0f});
         m_badgeLabels.push_back(std::move(label));
         bx += w + 12.0f;
       };
       if (!m_streams.resolutionType.empty())
         pushChip(Wide(UpperAscii(m_streams.resolutionType)));
-      else if (!m_detail.resolutions.empty())
-        pushChip(Wide(UpperAscii(m_detail.resolutions.front())));
+      else if (!m_shared.detail.resolutions.empty())
+        pushChip(Wide(UpperAscii(m_shared.detail.resolutions.front())));
       // 官方角标写 `HDR`（不是 `HDR10`），杜比视界单独一枚。
       if (m_streams.colorRangeType == "HDR10") pushChip(L"HDR");
       else if (!m_streams.colorRangeType.empty() && m_streams.colorRangeType != "SDR")
@@ -407,29 +325,17 @@ public:
       m_badgeEndX = bx;
     }
 
-    // 按钮行（官方 `MediaButtonView`）：80 高、间距 28、播放按钮 wrap_content。
-    const std::wstring playLabel = BuildPlayLabel(m_detail);
-    m_buttons = detail::LayoutActionButtons(tm, padX, y, playLabel);
-    m_playRect = m_buttons.play;
-    m_favRect = m_buttons.fav;
-    m_watchedRect = m_buttons.watched;
-    AddFocus("detail-play", m_playRect, [this]() { Play(); }, -1.0f,
-             detail::tokens::focusZoom);
-    AddFocus("detail-fav", m_favRect, [this]() { ToggleFavorite(); }, -1.0f,
-             detail::tokens::focusZoom);
-    AddFocus("detail-watched", m_watchedRect, [this]() { ToggleWatched(); }, -1.0f,
-             detail::tokens::focusZoom);
-    y += detail::tokens::buttonHeight + 70.0f;
-
     // 字幕 / 音频（官方 `ll_select_media`）：标签 28sp，选择框 300×80、圆角 12、上边距 16，
     // 两组之间 80。目前只做展示与焦点，切换面板留到接播放器设置之后。
-    m_subtitleLabelRect = Rect{padX, y, 300.0f, 40.0f};
-    m_subtitleBoxRect = Rect{padX, y + 44.0f, 300.0f, 80.0f};
-    const float audioX = padX + 300.0f + 80.0f;
-    m_audioLabelRect = Rect{audioX, y, 300.0f, 40.0f};
-    m_audioBoxRect = Rect{audioX, y + 44.0f, 300.0f, 80.0f};
-    AddFocus("detail-subtitle", m_subtitleBoxRect, [this]() { OpenPicker(1); }, -1.0f);
-    AddFocus("detail-audio", m_audioBoxRect, [this]() { OpenPicker(2); }, -1.0f);
+    const float selectTop = y;
+    m_subtitleLabelRect = Rect{pad, selectTop, 300.0f, 40.0f};
+    m_subtitleBoxRect = Rect{pad, selectTop + 44.0f, 300.0f, 80.0f};
+    const float audioX = pad + 300.0f + 80.0f;
+    m_audioLabelRect = Rect{audioX, selectTop, 300.0f, 40.0f};
+    m_audioBoxRect = Rect{audioX, selectTop + 44.0f, 300.0f, 80.0f};
+    m_shared.AddFocus("detail-subtitle", m_subtitleBoxRect, [this]() { OpenPicker(1); }, -1.0f);
+    m_shared.AddFocus("detail-audio", m_audioBoxRect, [this]() { OpenPicker(2); }, -1.0f);
+    y = selectTop + 44.0f + 80.0f + 70.0f;
 
     // 官方 `dialog_select_subtitle_stream.xml`：居中 520 宽面板，行 = 勾选 32 + 12 +
     // 名称 26sp + 描述 24sp，行内边距 24/12。根布局 paddingTop/Bottom 130dp 把面板高
@@ -502,154 +408,65 @@ public:
     m_actorRects.clear();
     if (!m_actors.empty())
     {
-      m_actorTitleRect = Rect{padX, y, 400.0f, 44.0f};
+      m_actorTitleRect = Rect{pad, y, 400.0f, 44.0f};
       y += 44.0f + 24.0f;
       const size_t maxVisible = 7;
       for (size_t i = 0; i < m_actors.size() && i < maxVisible; ++i)
       {
-        const Rect card{padX + static_cast<float>(i) * 240.0f, y, 200.0f, 292.0f};
+        const Rect card{pad + static_cast<float>(i) * 240.0f, y, 200.0f, 292.0f};
         m_actorRects.push_back(card);
         const std::string id = "detail-actor-" + m_actors[i].guid;
         const size_t index = i;
-        AddFocus(id, card, [this, index]() { OpenPerson(static_cast<int>(index)); }, -1.0f);
+        m_shared.AddFocus(id, card, [this, index]() { OpenPerson(static_cast<int>(index)); },
+                          -1.0f);
       }
       y += 292.0f + 26.0f;
     }
 
     // 文件信息（官方 `FileInfoView`）与播放信息卡：标题 32sp，正文 26sp。
-    m_fileTitleRect = Rect{padX, y, 400.0f, 44.0f};
+    m_fileTitleRect = Rect{pad, y, 400.0f, 44.0f};
     y += 44.0f + 24.0f;
     m_fileRows.clear();
     for (int i = 0; i < 4; ++i)
-      m_fileRows.push_back(Rect{padX, y + static_cast<float>(i) * 52.0f, 1760.0f, 44.0f});
+      m_fileRows.push_back(Rect{pad, y + static_cast<float>(i) * 52.0f, 1760.0f, 44.0f});
     y += 4.0f * 52.0f + 44.0f;
 
-    m_playInfoTitleRect = Rect{padX, y, 400.0f, 44.0f};
+    m_playInfoTitleRect = Rect{pad, y, 400.0f, 44.0f};
     y += 44.0f + 24.0f;
-    m_playInfoRect = Rect{padX, y, 1760.0f, 124.0f};
+    m_playInfoRect = Rect{pad, y, 1760.0f, 124.0f};
     m_playInfoMoreRect = Rect{m_playInfoRect.Right() - 24.0f - 200.0f,
                               m_playInfoRect.y + 42.0f, 200.0f, 40.0f};
-    AddFocus("detail-play-info-more", m_playInfoMoreRect,
-             [this]() { SetStatus(L"更多播放信息待接"); }, -1.0f);
+    m_shared.AddFocus("detail-play-info-more", m_playInfoMoreRect,
+                      [this]() { SetStatus(L"更多播放信息待接"); }, -1.0f);
     y += 124.0f + 26.0f;
 
-    // 季胶囊
-    m_seasonRects.clear();
-    if (!m_seasons.empty())
-    {
-      float x = 80.0f;
-      TextStyle seasonStyle = Text(28.0f, style::textTitle);
-      for (size_t i = 0; i < m_seasons.size(); ++i)
-      {
-        const std::wstring label = Wide(m_seasons[i].title);
-        const float width = tm.MeasureText(label, seasonStyle).w + 56.0f;
-        const Rect rect{x, y, width, 56.0f};
-        m_seasonRects.push_back(rect);
-        const std::string id = "detail-season-" + m_seasons[i].guid;
-        AddFocus(id, rect, [this, i]() { SelectSeason(static_cast<int>(i)); }, -1.0f);
-        x += width + 28.0f;
-      }
-    }
-    if (!m_seasons.empty()) y += 56.0f + 26.0f;
-
-    // 「全部剧集」入口（C# 在分组数 >7 时出现；本工程从详情直接给入口，避免只能看前 3 集）。
-    m_allEpisodesRect = Rect{};
-    m_showAllEpisodes = m_detail.type == "TV" && (!m_seasons.empty() || !m_episodes.empty());
-    if (m_showAllEpisodes)
-    {
-      m_allEpisodesRect = Rect{80.0f, y, 240.0f, 56.0f};
-      AddFocus("detail-all-episodes", m_allEpisodesRect, [this]() {
-        ScreenParams params;
-        params.guid = m_guid;
-        params.title = m_detail.title;
-        params.extra.push_back({"season", m_selectedSeason});
-        Host().Nav().Push("episode-list", std::move(params));
-      }, -1.0f);
-      y += 56.0f + 26.0f;
-    }
-
-    // 选集行：544×308 横排，间距 40，左右 80
-    m_episodeRects.clear();
-    if (!m_episodes.empty())
-    {
-      float x = 80.0f;
-      for (size_t i = 0; i < m_episodes.size() && i < 3; ++i)
-      {
-        const float w = size::episodeCardW;
-        const float h = size::episodeCardH + 96.0f;
-        const Rect rect{x, y, w, h};
-        m_episodeRects.push_back(rect);
-        const std::string id = "detail-ep-" + m_episodes[i].guid;
-        AddFocus(id, rect, [this, i]() { PlayEpisode(static_cast<int>(i)); }, -1.0f);
-        x += w + 40.0f;
-      }
-      y += size::episodeCardH + 96.0f;
-    }
-    m_page.Mark(y);
-    m_page.End();
+    m_shared.page.Mark(y);
+    m_shared.LayoutProfileModal(tm);
+    m_shared.page.End();
   }
 
   void Render(ScreenContext&, RenderFrame& rf) override
   {
     IDrawContext& dc = rf.Draw();
-    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent1);
-
-    // 加载态：官方把整页换成 `skeleton_movie_episode_detail`（没有背景图、没有按钮）。
-    if (m_loading && m_detail.guid.empty() && m_error.empty())
-    {
-      SkeletonStyle skeleton;
-      DrawSkeletonDetail(dc, skeleton, SkeletonPhase(m_clock, skeleton.periodSec));
-      return;
-    }
-
-    // 官方 `BgCoverView`：背景图通屏铺满，上面叠一层「左深右浅」的横向渐变保证左侧文字可读，
-    // 再在底部压一层竖向渐变，滚下去的信息区不糊在图上。
-    if (m_backdrop)
-      DrawCover(dc, m_backdrop, Rect{0, 0, kDesignWidth, kDesignHeight}, 0.0f, style::bgContent0);
-    dc.FillGradientRect(Rect{0, 0, 1500.0f, kDesignHeight},
-                        Color::FromBytes(0x10, 0x11, 0x14, 0xF2),
-                        Color::FromBytes(0x10, 0x11, 0x14, 0x00), Gradient::Horizontal);
-    dc.FillGradientRect(Rect{0, 560.0f, kDesignWidth, 520.0f},
-                        Color::FromBytes(0x10, 0x11, 0x14, 0x00),
-                        Color::FromBytes(0x10, 0x11, 0x14, 0xFF), Gradient::Vertical);
-
-    if (!m_error.empty())
-    {
-      TextStyle err = Text(32.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
-      dc.DrawText(Wide(m_error), Rect{0, 500, kDesignWidth, 60}, err);
-      detail::DrawRetryButton(dc, m_retryRect, Host().Focus().IsFocused("detail-retry"));
-      return;
-    }
+    if (m_shared.DrawStates(dc)) return;
 
     // 页面内容裁剪到滚动视口（官方 `TrBoxScrollView` 的等价物）。
-    m_page.PushClip(rf);
+    m_shared.page.PushClip(rf);
 
-    TextStyle title = Text(56.0f, style::textTitle, style::weightBold, HAlign::Left, VAlign::Middle);
-    dc.DrawText(Wide(m_detail.title), m_titleRect, title);
-
-    detail::DrawMetaRuns(dc, m_metaRects);
-
-    for (size_t i = 0; i < m_badgeRects.size() && i < m_badgeLabels.size(); ++i)
-    {
-      dc.FillRoundedRect(m_badgeRects[i], size::radiusChip, style::fillFill2);
-      TextStyle chip = Text(24.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
-      dc.DrawText(m_badgeLabels[i], m_badgeRects[i], chip);
-    }
-    const std::wstring kind = BuildDetailTypeLabel(m_detail);
-    if (!kind.empty())
-    {
-      TextStyle chip = Text(24.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Middle);
-      dc.DrawText(L"/   " + kind, Rect{m_badgeEndX + 4.0f, m_badgeRect.y, 400.0f, 44.0f}, chip);
-    }
-
-    TextStyle overview = Text(28.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Top,
-                              Overflow::Clip);
-    overview.lineSpacing = detail::tokens::overviewLineSpacing;
-    detail::DrawLines(dc, m_overviewLines, m_overviewRect, overview, m_overviewLineH);
-
-    detail::DrawActionButtons(dc, Host().Focus(), {"detail-play", "detail-fav", "detail-watched"},
-                              m_buttons, BuildPlayLabel(m_detail), m_detail.favorite,
-                              m_detail.watched);
+    m_shared.DrawHead(dc, [this](IDrawContext& d, Rect const& row) {
+      for (size_t i = 0; i < m_badgeRects.size() && i < m_badgeLabels.size(); ++i)
+      {
+        d.FillRoundedRect(m_badgeRects[i], size::radiusChip, style::fillFill2);
+        TextStyle chip = Text(24.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
+        d.DrawText(m_badgeLabels[i], m_badgeRects[i], chip);
+      }
+      const std::wstring kind = BuildDetailTypeLabel(m_shared.detail);
+      if (!kind.empty())
+      {
+        TextStyle chip = Text(24.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Middle);
+        d.DrawText(L"/   " + kind, Rect{m_badgeEndX + 4.0f, row.y, 400.0f, 44.0f}, chip);
+      }
+    });
 
     if (!m_actors.empty() && m_actorTitleRect.w > 0.0f)
     {
@@ -730,31 +547,7 @@ public:
       }
     }
 
-    for (size_t i = 0; i < m_seasonRects.size() && i < m_seasons.size(); ++i)
-    {
-      const bool selected = m_seasons[i].guid == m_selectedSeason;
-      const bool focused = Host().Focus().IsFocused("detail-season-" + m_seasons[i].guid);
-      dc.FillRoundedRect(m_seasonRects[i], 12.0f,
-                         selected ? style::bgTabFocus
-                                  : (focused ? style::fillFill3 : style::fillFill2));
-      TextStyle text = Text(28.0f, selected ? style::textTitleFix : style::textTitle, 400.0f,
-                            HAlign::Center, VAlign::Middle);
-      dc.DrawText(Wide(m_seasons[i].title), m_seasonRects[i], text);
-    }
-    if (m_showAllEpisodes)
-    {
-      const bool focused = Host().Focus().IsFocused("detail-all-episodes");
-      dc.FillRoundedRect(m_allEpisodesRect, 12.0f,
-                         focused ? style::bgTabFocus : style::fillFill2);
-      TextStyle text = Text(28.0f, focused ? style::textTitleFix : style::textTitle, 400.0f,
-                            HAlign::Center, VAlign::Middle);
-      dc.DrawText(L"全部剧集", m_allEpisodesRect, text);
-    }
-
-    for (size_t i = 0; i < m_episodeRects.size() && i < m_episodes.size(); ++i)
-      DrawEpisodeCard(dc, m_episodes[i], m_episodeRects[i]);
-
-    m_page.PopClip(rf);
+    m_shared.page.PopClip(rf);
 
     if (m_picker != 0 && !m_pickerRects.empty())
     {
@@ -828,6 +621,9 @@ public:
       TextStyle text = Text(28.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
       dc.DrawText(m_status, toast, text);
     }
+
+    // 弹窗画在整页之上（官方是独立 Dialog 窗口，盖住底页与底页焦点态）。
+    m_shared.DrawProfileModal(dc, rf);
   }
 
   std::string DebugState() const override
@@ -849,32 +645,17 @@ public:
         if (active) ++pickerChecks;
       }
     }
-    return "guid=" + m_guid + " type=" + m_detail.type + " seasons=" +
-           std::to_string(m_seasons.size()) + " episodes=" + std::to_string(m_episodes.size()) +
-           " fav=" + (m_detail.favorite ? "1" : "0") + " watched=" +
-           (m_detail.watched ? "1" : "0") +
-           " loading=" + (m_loading ? "1" : "0") + " picker=" + std::to_string(m_picker) +
+    return m_shared.StateText() + " seasons=0 episodes=0" +
+           " error=" + (m_shared.error.empty() ? "0" : "1") +
+           " picker=" + std::to_string(m_picker) +
            " pickerChecks=" + std::to_string(pickerChecks) +
            " subclosed=" + (SubtitleClosed() ? "1" : "0") +
            " subsummary=" + Narrow(SubtitleSummary()) +
            // 主按钮文案（「播放 / 继续播放 / 第 N 集」）：自测据此断言续播判据。
-           " playLabel=" + Narrow(BuildPlayLabel(m_detail));
+           " playLabel=" + Narrow(BuildPlayLabel(m_shared.detail));
   }
 
 private:
-  struct FocusRect
-  {
-    std::string id;
-    Rect content;
-  };
-
-  void AddFocus(std::string const& id, Rect const& rect, std::function<void()> activate,
-                float radius, float zoom = 1.0f)
-  {
-    m_focusRects.push_back(FocusRect{id, Rect{rect.x, rect.y + m_page.scroll.offset, rect.w, rect.h}});
-    Host().Focus().Add(id, rect, true, std::move(activate), {}, radius, {}, false, zoom);
-  }
-
   // 本页的滚动参数：官方 `fragment_movie.xml:5` root padding=80dp，滚动容器无额外 padding。
   static PageScrollMetrics Metrics()
   {
@@ -897,9 +678,9 @@ private:
   {
     m_picker = kind;
     // 每次打开都从顶部开始，再把焦点项滚进视口（Focus 的 pending 在下一帧落下）。
-    // 必须清 `m_lastFocus`：重开时焦点 id 往往与上次相同，不清就跳过滚动那一步。
+    // 必须清 `m_lastPickerFocus`：重开时焦点 id 往往与上次相同，不清就跳过滚动那一步。
     m_pickerScroll = ScrollModel{};
-    m_lastFocus.clear();
+    m_lastPickerFocus.clear();
     Host().Focus().PushModal(kind == 1 ? "detail-subtitle-picker" : "detail-audio-picker");
     // 官方打开选择面板时焦点在当前选中项；字幕列表第 0 项固定是「关闭字幕」，
     // 所以真实轨下标要 +1。选项还没注册时由 pending 在下一帧落下。
@@ -923,13 +704,6 @@ private:
     Host().Focus().PopModal();
   }
 
-  // 官方元信息行（截图实测）：`7.4分 / PG-13 / 2026 / 2小时25分钟 / 美国 / 动作 · 冒险 · 科幻奇幻`，
-  // 段间用 `/`，同一段内多个类型用 `·`。
-  std::wstring BuildMetaLine() const
-  {
-    return BuildDetailMeta(m_detail, true);
-  }
-
   static std::string UpperAscii(std::string value)
   {
     for (auto& ch : value)
@@ -937,34 +711,10 @@ private:
     return value;
   }
 
-  std::wstring BuildSubtitle() const  {
-    std::wstring out;
-    if (m_detail.year > 0) out = std::to_wstring(m_detail.year);
-    if (m_detail.runtimeMinutes > 0)
-    {
-      if (!out.empty()) out += L"  ·  ";
-      out += std::to_wstring(m_detail.runtimeMinutes) + L" 分钟";
-    }
-    if (!m_detail.contentRating.empty())
-    {
-      if (!out.empty()) out += L"  ·  ";
-      out += Wide(m_detail.contentRating);
-    }
-    if (!m_detail.resolutions.empty())
-    {
-      if (!out.empty()) out += L"  ·  ";
-      for (size_t i = 0; i < m_detail.resolutions.size(); ++i)
-      {
-        if (i > 0) out += L" / ";
-        out += Wide(m_detail.resolutions[i]);
-      }
-    }
-    return out;
-  }
-
   bool OnBack(ScreenContext&) override
   {
-    // 字幕/音频面板打开时，B 只关面板，不退出详情页。
+    // 简介弹窗 / 字幕音频面板打开时，B 只关弹层，不退出详情页。
+    if (m_shared.HandleBack()) return true;
     if (m_picker != 0)
     {
       ClosePicker();
@@ -973,11 +723,13 @@ private:
     return false;
   }
 
-  // 方向键：面板打开时把按键留给面板，否则焦点到边缘后页面继续滚（官方 `TrBoxScrollView`）。
+  // 方向键：简介弹窗打开时全部转给弹窗（上下滚弹窗、不动底页）；面板打开时留给面板；
+  // 否则焦点到边缘后页面继续滚（官方 `TrBoxScrollView`）。
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
+    if (m_shared.profile.IsOpen()) return m_shared.profile.OnDirection(ev);
     if (m_picker != 0) return false;
-    return m_page.OnDirection(ev, Host().Focus());
+    return m_shared.page.OnDirection(ev, Host().Focus());
   }
 
   void SetStatus(std::wstring text)
@@ -1162,10 +914,10 @@ private:
 
   void LoadStreams(std::string const& mediaGuid = std::string())
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
+    auto token = m_shared.token;
+    const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
+    const std::string guid = m_shared.guid;
     // 【竞态守卫】本页有两条加载线：进页面的预拉（`mediaGuid` 为空 = 服务端按首个视频流，
     // 可能未过滤）与 play/info 回包后按 `media_guid` 的重拉。两句回包谁先到不定，
     // 未过滤的那份晚到就会把已过滤的列表覆盖回去 —— 即「字幕两两重复」。
@@ -1176,14 +928,15 @@ private:
         [this, queue, token, epoch, guid, seq](ApiResult result, MediaStreams streams) {
           queue->Post(0, [this, token, epoch, guid, seq, result,
                           streams = std::move(streams)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!token->alive || epoch != m_shared.epoch || guid != m_shared.guid) return;
             if (!result.transportOk || result.code != 0) return;
             if (seq <= m_streamsAcceptedSeq) return;  // 更旧的一次，丢弃
             m_streamsAcceptedSeq = seq;
             m_streams = std::move(streams);
             // 官方 `C2107qN.java:408`：详情接口 `item/{guid}` 的 `duration` 是 0，
             // 用视频流时长覆盖它，`C2638wb0.e()` 的续播判据才拿得到总时长。
-            if (m_streams.videoDurationSec > 0) m_detail.durationSec = m_streams.videoDurationSec;
+            if (m_streams.videoDurationSec > 0)
+              m_shared.detail.durationSec = m_streams.videoDurationSec;
             FnTv::Log("UI 详情：流信息 视频=%s 音频=%d 字幕=%d（seq=%u media=%s）",
                       m_streams.videoCodec.c_str(), m_streams.audioCount,
                       m_streams.subtitleCount, seq, m_streams.mediaGuid.c_str());
@@ -1223,16 +976,16 @@ private:
   // ——「详情页选中文、进片变英文」的根因。
   void LoadRememberedStreams()
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
+    auto token = m_shared.token;
+    const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
+    const std::string guid = m_shared.guid;
     ui::PlayInfoRequest request;
     request.itemGuid = guid;  // 其余 4 个留空 = 让服务端用它记住的值（官方同）
     Host().Context().vod.GetPlayUrlAsync(
         request, [this, queue, token, epoch, guid](ApiResult result, PlayUrl play) {
           queue->Post(0, [this, token, epoch, guid, result, play = std::move(play)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!token->alive || epoch != m_shared.epoch || guid != m_shared.guid) return;
             if (!result.transportOk || result.code != 0) return;
             m_rememberedAudioGuid = play.audioGuid;
             // 会话字幕覆盖为空时才用服务端记忆做种子：覆盖（播放页退出写入 / 本页手选）
@@ -1254,46 +1007,17 @@ private:
 
   void SeedSubtitleChoiceFromMemory(ScreenContext& ctx, std::string const& remembered)
   {
-    if (remembered.empty() || m_guid.empty()) return;
-    if (!ctx.watched.SubtitleChoice(m_guid).empty()) return;
+    if (remembered.empty() || m_shared.guid.empty()) return;
+    if (!ctx.watched.SubtitleChoice(m_shared.guid).empty()) return;
     // 只种「能落到当前轨上」的值：关闭哨兵，或轨列表里存在的 guid。列表还没到（或
     // 条目不完整）时先不种，等 `LoadStreams` 回包后再试一次 —— 否则未知旧 guid
     // 会占住覆盖，详情页显示关闭（空轨）而起播参数却把它原样发出去。
     if (m_streams.subtitleOptions.empty()) return;
     const bool valid = remembered == kCloseSubtitleGuid || SubtitleIndexForGuid(remembered) >= 0;
     if (!valid) return;
-    ctx.watched.SetSubtitleChoice(m_guid, remembered);
+    ctx.watched.SetSubtitleChoice(m_shared.guid, remembered);
     SyncSubtitleChoiceFromSession(ctx);
     FnTv::Log("UI 详情：会话字幕覆盖为空，采用 play/info 记忆 %s", remembered.c_str());
-  }
-
-  void DrawEpisodeCard(IDrawContext& dc, EpisodeItem const& episode, Rect const& rect)
-  {
-    const bool focused = Host().Focus().IsFocused("detail-ep-" + episode.guid);
-    const Rect poster{rect.x, rect.y, size::episodeCardW, size::episodeCardH};
-    dc.FillRoundedRect(poster, style::radiusCard, style::bgPlaceholder);
-    auto found = m_episodePosters.find(episode.posterUrl);
-    if (found != m_episodePosters.end() && found->second)
-      DrawCover(dc, found->second, poster, style::radiusCard, style::bgPlaceholder);
-    dc.StrokeRoundedRect(poster, style::radiusCard, focused ? 4.0f : 1.0f,
-                         focused ? style::borderBorder4 : style::borderBorder0);
-
-    TextStyle title = Text(32.0f, style::textTitle, style::weightBold);
-    const std::wstring number = episode.index > 0 ? std::to_wstring(episode.index) + L"." : L"";
-    dc.DrawText(number + Wide(episode.title),
-                Rect{rect.x, poster.Bottom() + 16.0f, rect.w, 44.0f}, title);
-    TextStyle duration = Text(24.0f, style::textDesc);
-    if (episode.durationSec > 0)
-      dc.DrawText(FmtTime(static_cast<int64_t>(episode.durationSec) * 1000),
-                  Rect{rect.x, poster.Bottom() + 62.0f, rect.w, 34.0f}, duration);
-    if (episode.watched)
-    {
-      IconStyle eye;
-      eye.size = 28.0f;
-      eye.color = style::textTitle;
-      dc.DrawIcon(kIconEyeCheck,
-                  Rect{rect.Right() - 48.0f, poster.Bottom() + 20.0f, 28.0f, 28.0f}, eye);
-    }
   }
 
   // 服务端记忆的轨 guid（`play/info` 回包）：进页与重试都清掉，两处共用一份复位。
@@ -1307,12 +1031,8 @@ private:
   // 官方详情页的错误态「重试」：清空本轮数据后重新拉 item（电影页还会补 person/stream）。
   void Reload()
   {
-    if (m_token) m_token->alive = false;
-    m_token = std::make_shared<AsyncToken>();
-    ++m_epoch;
-    m_detail = MediaDetail{};
     m_actors.clear();
-    m_episodes.clear();
+    m_avatars.clear();
     m_streams = MediaStreams{};
     // 与 `OnEnter` 同口径复位服务端记忆与音频选择（共用同一个函数，避免以后一边加字段
     // 另一边漏掉）：`Reload` 现在只从首屏加载失败的错误态进入（此时这些字段必为空），
@@ -1324,60 +1044,29 @@ private:
     // epoch 已自增，旧回调会在存活检查处丢弃；序号从 0 重起是安全的。
     m_streamsSeq = 0;
     m_streamsAcceptedSeq = 0;
-    m_backdrop.reset();
-    m_metaRects.clear();
-    m_overviewSource.clear();
-    m_overviewLines.clear();
-    m_error.clear();
-    m_loading = true;
-    m_page = ScrollablePage{};
-    Load(Host().Context());
-    FnTv::Log("UI 详情：重试 %s", m_guid.c_str());
+    m_shared.Reload([this](ScreenContext& c) { OnDetailLoaded(c); });
+    FnTv::Log("UI 详情：重试 %s", m_shared.guid.c_str());
   }
 
-  void Load(ScreenContext& ctx)
+  // 详情回调（公共层拿到 `item/{guid}` 后调用）：电影页补 person / stream / play/info。
+  void OnDetailLoaded(ScreenContext&)
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
-    ctx.vod.GetItemDetailAsync(guid, [this, queue, token, epoch, guid](ApiResult result,
-                                                                      MediaDetail detail) {
-      queue->Post(0, [this, token, epoch, guid, result, detail = std::move(detail)]() {
-        if (!token->alive || epoch != m_epoch || guid != m_guid) return;
-        m_loading = false;
-        if (!result.transportOk)
-        {
-          m_error = Narrow(detail::kErrorOffline);
-          return;
-        }
-        if (result.code != 0)
-        {
-          m_error = Narrow(detail::TxtDetailError(result.code));
-          return;
-        }
-        m_detail = detail;
-        RequestPoster(m_detail.backdropUrl, true);
-        RequestPoster(m_detail.posterUrl, false);
-        LoadActors();
-        LoadStreams();
-        LoadRememberedStreams();
-        if (m_detail.type == "TV") LoadSeasons();
-      });
-    });
+    LoadActors();
+    LoadStreams();
+    LoadRememberedStreams();
   }
 
   void LoadActors()
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
+    auto token = m_shared.token;
+    const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
+    const std::string guid = m_shared.guid;
     Host().Context().vod.GetActorListAsync(
         guid, [this, queue, token, epoch, guid](ApiResult result,
                                                 std::vector<PersonInfo> persons) {
           queue->Post(0, [this, token, epoch, guid, result, persons = std::move(persons)]() {
-            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            if (!token->alive || epoch != m_shared.epoch || guid != m_shared.guid) return;
             if (!result.transportOk || result.code != 0) return;
             m_actors = std::move(persons);
             for (auto const& person : m_actors) RequestAvatar(person.avatarUrl);
@@ -1386,26 +1075,10 @@ private:
         });
   }
 
-  void RequestEpisodePoster(std::string const& url)
-  {
-    if (url.empty() || m_episodePosters.count(url) != 0) return;
-    auto token = m_token;
-    MessageQueue* queue = &Host().Messages();
-    m_episodePosters[url] = nullptr;
-    Host().Context().services.Posters().Request(
-        url, 600, 340, [this, queue, token, url](std::shared_ptr<IBitmap> bitmap) {
-          if (!bitmap) return;
-          queue->Post(0, [this, token, url, bitmap = std::move(bitmap)]() {
-            if (!token->alive) return;
-            m_episodePosters[url] = bitmap;
-          });
-        });
-  }
-
   void RequestAvatar(std::string const& url)
   {
     if (url.empty() || m_avatars.count(url) != 0) return;
-    auto token = m_token;
+    auto token = m_shared.token;
     MessageQueue* queue = &Host().Messages();
     m_avatars[url] = nullptr;
     Host().Context().services.Posters().Request(
@@ -1427,87 +1100,14 @@ private:
     Host().Nav().Push("person", std::move(params));
   }
 
-  void LoadSeasons()
-  {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
-    Host().Context().vod.GetSeasonsAsync(guid, [this, queue, token, epoch, guid](
-                                                        ApiResult result,
-                                                        std::vector<MediaCard> seasons) {
-      queue->Post(0, [this, token, epoch, guid, result, seasons = std::move(seasons)]() {
-        if (!token->alive || epoch != m_epoch || guid != m_guid) return;
-        if (!result.transportOk || result.code != 0) return;
-        m_seasons = seasons;
-        if (!m_seasons.empty()) SelectSeason(0);
-      });
-    });
-  }
-
-  void SelectSeason(int index)
-  {
-    if (index < 0 || index >= static_cast<int>(m_seasons.size())) return;
-    m_selectedSeason = m_seasons[static_cast<size_t>(index)].guid;
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string season = m_selectedSeason;
-    Host().Context().vod.GetEpisodesAsync(
-        season, [this, queue, token, epoch, season](ApiResult result,
-                                                    std::vector<EpisodeItem> episodes) {
-          queue->Post(0, [this, token, epoch, season, result, episodes = std::move(episodes)]() {
-            if (!token->alive || epoch != m_epoch || season != m_selectedSeason) return;
-            if (!result.transportOk || result.code != 0) return;
-            m_episodes = episodes;
-            for (auto const& episode : m_episodes) RequestEpisodePoster(episode.posterUrl);
-          });
-        });
-  }
-
-  void RequestPoster(std::string const& url, bool backdrop)
-  {
-    if (url.empty()) return;
-    auto token = m_token;
-    MessageQueue* queue = &Host().Messages();
-    Host().Context().services.Posters().Request(
-        url, backdrop ? 1920 : 600, backdrop ? 1080 : 900,
-        [this, queue, token, backdrop](std::shared_ptr<IBitmap> bitmap) {
-          if (!bitmap) return;
-          queue->Post(0, [this, token, backdrop, bitmap = std::move(bitmap)]() {
-            if (!token->alive) return;
-            if (backdrop) m_backdrop = bitmap;
-            else m_poster = bitmap;
-          });
-        });
-  }
-
   void Play()
   {
-    std::string guid = m_detail.guid;
-    std::wstring title = Wide(m_detail.title);
-    if (!m_episodes.empty())
-    {
-      guid = m_episodes.front().guid;
-      title += L" · " + Wide(m_episodes.front().title);
-    }
+    std::string guid = m_shared.detail.guid;
+    std::wstring title = Wide(m_shared.detail.title);
     if (guid.empty()) return;
     ScreenParams params;
     params.guid = guid;
     params.title = Narrow(title);
-    AttachStreamChoice(params);
-    Host().Nav().Push("player", std::move(params));
-  }
-
-  void PlayEpisode(int index)
-  {
-    if (index < 0 || index >= static_cast<int>(m_episodes.size())) return;
-    ScreenParams params;
-    params.guid = m_episodes[static_cast<size_t>(index)].guid;
-    params.title = m_detail.title + " · " + m_episodes[static_cast<size_t>(index)].title;
-    params.index = index;
-    // 不传季 guid：播放页的「选集」判据只认 play/info 的 parent_guid（见 PlayerScreen::HasEpisodeTab）。
-    params.extra.push_back({"series", m_detail.title});
     AttachStreamChoice(params);
     Host().Nav().Push("player", std::move(params));
   }
@@ -1562,104 +1162,12 @@ private:
     return options.empty() ? nullptr : &options.front();
   }
 
-  void ToggleFavorite()
-  {
-    if (m_detail.guid.empty()) return;
-    const bool want = !m_detail.favorite;
-    m_detail.favorite = want;
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_detail.guid;
-    Host().Context().vod.SetFavoriteAsync(
-        guid, want, [this, queue, token, epoch, guid, want](ApiResult result) {
-          queue->Post(0, [this, token, epoch, guid, want, result]() {
-            if (!token->alive || epoch != m_epoch) return;
-            if (!result.transportOk || result.code != 0)
-            {
-              m_detail.favorite = !want;
-              SetStatus(detail::kToastCollectFail);
-            }
-            else
-            {
-              SetStatus(want ? detail::kToastCollectOk : detail::kToastUncollectOk);
-            }
-          });
-        });
-  }
-
-  void ToggleWatched()
-  {
-    if (m_detail.guid.empty()) return;
-    const bool want = !m_detail.watched;
-    m_detail.watched = want;
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    ScreenHost* host = &Host();
-    IWatchedState* watched = &Host().Context().watched;
-    const std::string guid = m_detail.guid;
-    const int progressBefore = watched->Progress(guid);
-    Host().Context().vod.SetWatchedAsync(
-        guid, want,
-        [this, queue, token, epoch, host, watched, guid, want, progressBefore](ApiResult result) {
-          queue->Post(0, [this, token, epoch, host, watched, guid, want, progressBefore,
-                          result]() {
-            if (!result.transportOk || result.code != 0 || !result.dataTrue)
-            {
-              if (token->alive && epoch == m_epoch) m_detail.watched = !want;
-              FnTv::Log("UI 详情：已看写入未确认（transport=%d code=%d data=%d）",
-                        result.transportOk ? 1 : 0, result.code, result.dataTrue ? 1 : 0);
-              return;
-            }
-            // 即使详情页已经返回，也要把结果写进会话覆盖层并弹出窗口级提示：
-            // 官方 Toast 归 Activity 所有，不随 Fragment 销毁。
-            watched->Set(guid, want);
-            if (want && watched->Progress(guid) == progressBefore)
-              watched->SetProgress(guid, 0);
-            if (token->alive && epoch == m_epoch && want) m_detail.watchedSec = 0;
-            host->ShowToast(want ? kToastMarkWatched : kToastMarkUnwatched);
-          });
-        });
-  }
-
-  std::shared_ptr<AsyncToken> m_token;
-  unsigned m_epoch = 0;
+  detail::DetailShared m_shared;
+  unsigned m_resumeSeq = 0;  // 进度刷新的请求序号（旧回包丢弃）
   std::uint64_t m_watchedRevision = 0;
-  std::string m_guid;
-  std::string m_titleHint;
-  MediaDetail m_detail;
-  std::vector<MediaCard> m_seasons;
-  std::vector<EpisodeItem> m_episodes;
-  std::string m_selectedSeason;
-  std::vector<FocusRect> m_focusRects;
-  std::vector<Rect> m_chips;
-  std::vector<Rect> m_seasonRects;
-  std::vector<Rect> m_episodeRects;
-  ScrollablePage m_page;
-  std::shared_ptr<IBitmap> m_backdrop;
-  std::shared_ptr<IBitmap> m_poster;
-  std::map<std::string, std::shared_ptr<IBitmap>> m_episodePosters;
-  std::set<std::string> m_episodePosterRequests;
-  std::string m_lastFocus;
-  std::wstring m_status;
-  std::string m_error;
-  bool m_loading = false;
-  double m_clock = 0.0;
-  double m_statusSeconds = 0.0;
-
-  Rect m_posterRect{};
-  Rect m_logoRect{};
-  Rect m_titleRect{};
-  Rect m_subtitleRect{};
-  Rect m_badgeRect{};
-  Rect m_retryRect{};
-  detail::ActionButtonLayout m_buttons;
-  std::vector<detail::MetaRunRect> m_metaRects;
-  std::vector<std::wstring> m_overviewLines;
-  std::wstring m_overviewSource;
-  float m_overviewWidth = 0.0f;
-  float m_overviewLineH = 0.0f;
+  std::vector<Rect> m_badgeRects;
+  std::vector<std::wstring> m_badgeLabels;
+  float m_badgeEndX = 0.0f;
   Rect m_subtitleLabelRect{};
   Rect m_subtitleBoxRect{};
   Rect m_audioLabelRect{};
@@ -1669,20 +1177,24 @@ private:
   Rect m_playInfoTitleRect{};
   Rect m_playInfoRect{};
   Rect m_playInfoMoreRect{};
+  Rect m_actorTitleRect{};
+  std::vector<Rect> m_actorRects;
+  std::vector<PersonInfo> m_actors;
+  std::map<std::string, std::shared_ptr<IBitmap>> m_avatars;
   MediaStreams m_streams{};
   // 轨列表加载的竞态守卫（见 LoadStreams）：每次加载取一个递增序号，
   // 只接受序号大于已落地的回包，旧请求晚到不会覆盖新结果。
   unsigned m_streamsSeq = 0;
   unsigned m_streamsAcceptedSeq = 0;
-  unsigned m_resumeSeq = 0;  // 进度刷新的请求序号（旧回包丢弃）
   int m_picker = 0;  // 0 关闭 / 1 字幕面板 / 2 音频面板
   Rect m_pickerRect{};
   Rect m_pickerListRect{};
   std::vector<Rect> m_pickerRects;
   // 面板列表的内部滚动（官方 `TrBoxListRecyclerView`）；行数少时不产生偏移。
   ScrollModel m_pickerScroll;
+  std::string m_lastPickerFocus;
   int m_selectedAudio = -1;
-  // 字幕选择的本地镜像：唯一权威是 `IWatchedState::SubtitleChoice(m_guid)`，
+  // 字幕选择的本地镜像：唯一权威是 `IWatchedState::SubtitleChoice(guid)`，
   // 这里只是每帧/OnResume 从覆盖层同步过来供渲染与 B 键回调读取，不单独增删改。
   // 空串 = 未定（覆盖为空且 `play/info` 记忆还没到），`_no_display_` = 关闭字幕。
   std::string m_subtitleChoice;
@@ -1694,20 +1206,8 @@ private:
   std::string m_rememberedSubtitleGuid;
   // ISO639 码 → 中文名（服务端语言表，官方同源）；空 = 还没拉到，退回内置兜底。
   std::map<std::string, std::string> m_langNames;
-  Rect m_overviewRect{};
-  Rect m_actorTitleRect{};
-  std::vector<Rect> m_actorRects;
-  std::vector<PersonInfo> m_actors;
-  std::map<std::string, std::shared_ptr<IBitmap>> m_avatars;
-  float m_badgeEndX = 0.0f;
-  std::vector<Rect> m_badgeRects;
-  std::vector<std::wstring> m_badgeLabels;
-  std::wstring m_metaText;
-  Rect m_playRect{};
-  Rect m_favRect{};
-  Rect m_watchedRect{};
-  Rect m_allEpisodesRect{};
-  bool m_showAllEpisodes = false;
+  std::wstring m_status;
+  double m_statusSeconds = 0.0;
 };
 
 UI_REGISTER_SCREEN("detail", DetailScreen, false);
