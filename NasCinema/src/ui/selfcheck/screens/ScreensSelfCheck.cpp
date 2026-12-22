@@ -2299,8 +2299,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.6.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.6.0"; }
+  // 值与清单当前版本一致（1.5.7.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.7.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -3589,6 +3589,218 @@ int main()
     for (int i = 0; i < 3; ++i) Step(host, input);
     Check(host.ToastVisible() && host.CurrentToast() == ui::screens::detail::kToastUncollectOk,
           "#88 电视详情：收藏成功弹窗口级 Toast（取消收藏成功）");
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+  }
+
+  // ---- issue #84：电影详情续播进度条（官方 fragment_movie.xml ll_progress + Rg0.p0()）----
+  // 显示条件与「继续播放」共用 ComputeResumeProgress（官方 Rg0.p0 的计算部分）；
+  // 底 progress_remain_time = bg_progress_0 #59FFFFFF / brand_default #3374DB，圆角 6。
+  {
+    using ui::screens::ComputeResumeProgress;
+    using ui::screens::FmtDuration;
+    using ui::screens::ResumeProgress;
+    {
+      const ResumeProgress hidden0 = ComputeResumeProgress(0, 6000);
+      const ResumeProgress atOne = ComputeResumeProgress(60, 6000);      // 1% 不算
+      const ResumeProgress half = ComputeResumeProgress(600, 6000);      // 10%
+      const ResumeProgress at99 = ComputeResumeProgress(5940, 6000);     // 99% 不算
+      const ResumeProgress nearEnd = ComputeResumeProgress(5939, 6000);  // 98.98% → 98
+      const ResumeProgress noDuration = ComputeResumeProgress(600, 0);
+      const ResumeProgress over = ComputeResumeProgress(6000, 6000);
+      Check(!hidden0.visible && !atOne.visible && !at99.visible && !noDuration.visible &&
+                !over.visible,
+            "#84 进度条判据：未看 / 1% / 99% / 无时长 / 看完不显示（官方 Rg0.p0 的 1<d<99）");
+      Check(half.visible && half.percent == 10 && half.remainingSec == 5400,
+            "#84 进度条判据：10% → 截断取整 10、剩余 5400 秒");
+      Check(nearEnd.visible && nearEnd.percent == 98 && nearEnd.remainingSec == 61,
+            "#84 进度条判据：5939/6000 → 98%、剩余 61 秒（浮点截断，不是四舍五入）");
+      Check(FmtDuration(5400) == L"1 小时 30 分钟" && FmtDuration(61) == L"1 分钟 1 秒" &&
+                FmtDuration(45) == L"45 秒" && FmtDuration(3600) == L"60 分钟" &&
+                FmtDuration(3601) == L"1 小时",
+            "#84 剩余时长：官方 C2638wb0.b 口径（小时分钟 / 分钟秒 / 秒 / 60 分钟边界）");
+    }
+
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    host.Context().watched.Clear();
+    auto playRect = [&]() {
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id == "detail-play") return entry.rect;
+      return Rect{};
+    };
+    auto overviewRect = [&]() {
+      for (auto const& entry : host.Focus().Entries())
+        if (entry.id == "detail-overview") return entry.rect;
+      return Rect{};
+    };
+    // 简介底 → 按钮顶的间距（页面滚动只平移两者，间距不变，适合做占位断言）。
+    auto headGap = [&]() {
+      const Rect p = playRect();
+      const Rect o = overviewRect();
+      return o.w > 0.0f && p.w > 0.0f ? p.y - o.Bottom() : -1.0f;
+    };
+
+    // 基线：未看（watched=0）→ 不显示进度条，按钮紧跟简介下 16（官方 media_detail_view marginBottom）。
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      enter83("detail", std::move(p));
+    }
+    auto* bp = Probe(host);
+    const Rect basePlay = playRect();
+    const float baseGap = headGap();
+    std::printf("  #84 base: %s play=(%.1f,%.1f) gap=%.1f\n",
+                bp ? bp->DebugState().c_str() : "(null)", basePlay.x, basePlay.y, baseGap);
+    Check(bp && bp->DebugState().find("progress=0") != std::string::npos &&
+              bp->DebugState().find("pct=0") != std::string::npos,
+          "#84 电影未看：进度条隐藏（progress=0）");
+    Check(basePlay.w > 0.0f, "#84 电影未看：播放按钮已布局");
+
+    // 播一半（10%）：显示进度条 + 「剩余 1 小时 30 分钟」，按钮整体下移（行高 + 12）。
+    g_detailWatchedSec = 600;
+    g_detailDurationSec = 0;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      enter83("detail", std::move(p));
+    }
+    auto* pp = Probe(host);
+    const Rect progPlay = playRect();
+    std::printf("  #84 progress: %s play=(%.1f,%.1f)\n",
+                pp ? pp->DebugState().c_str() : "(null)", progPlay.x, progPlay.y);
+    Check(pp && pp->DebugState().find("progress=1") != std::string::npos &&
+              pp->DebugState().find("pct=10") != std::string::npos &&
+              pp->DebugState().find("remain=剩余 1 小时 30 分钟") != std::string::npos,
+          "#84 电影 10%：progress=1 pct=10 文案「剩余 1 小时 30 分钟」");
+    Check(pp && pp->DebugState().find("playLabel=继续播放") != std::string::npos,
+          "#84 电影 10%：主按钮文案同期为「继续播放」");
+    // 插到按钮前的占位 = 26sp 行盒（字体度量，40 上下）+ 12；给 [38, 72] 的合理区间。
+    const float progressGap = headGap();
+    std::printf("  #84 gap=%.1f (base %.1f)\n", progressGap, baseGap);
+    Check(progressGap - baseGap > 38.0f && progressGap - baseGap < 72.0f,
+          "#84 电影 10%：进度条占位把按钮行下移（行高 + 12，不是浮在按钮上）");
+
+    // 像素回读：bgra 里找品牌蓝进度段（#3374DB），量它的位置与宽度（10% → 40px）。
+    std::vector<uint8_t> progPixels;
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"08o-detail-movie-progress.png", false, &progPixels);
+    if (progPixels.size() == static_cast<size_t>(target.width) * target.height * 4)
+    {
+      int minX = 100000, maxX = -1, minY = 100000, maxY = -1;
+      for (int y = static_cast<int>(basePlay.y) - 4;
+           y < static_cast<int>(progPlay.y) && y < target.height; ++y)
+      {
+        for (int x = 0; x < target.width; ++x)
+        {
+          const size_t i = (static_cast<size_t>(y) * target.width + static_cast<size_t>(x)) * 4;
+          const int b = progPixels[i], g = progPixels[i + 1], r = progPixels[i + 2];
+          if (std::abs(r - 0x33) <= 6 && std::abs(g - 0x74) <= 6 && std::abs(b - 0xDB) <= 6)
+          {
+            minX = std::min(minX, x);
+            maxX = std::max(maxX, x);
+            minY = std::min(minY, y);
+            maxY = std::max(maxY, y);
+          }
+        }
+      }
+      std::printf("  #84 fill bbox x=[%d,%d] y=[%d,%d]\n", minX, maxX, minY, maxY);
+      Check(minX >= 78 && minX <= 82, "#84 进度条：进度段左缘贴内容区 80（root padding 80）");
+      Check(std::abs((maxX - minX + 1) - 40) <= 3,
+            "#84 进度条：10% 填充宽 ≈ 40（400 × 10%）");
+      Check(std::abs((maxY - minY + 1) - 6) <= 1, "#84 进度条：轨道高 6");
+      if (maxX >= 0)
+      {
+        const int cy = (minY + maxY) / 2;
+        auto bright = [&](int x, int y) {
+          const size_t i = (static_cast<size_t>(y) * target.width + static_cast<size_t>(x)) * 4;
+          return std::max({progPixels[i], progPixels[i + 1], progPixels[i + 2]});
+        };
+        const int track = bright(300, cy);
+        const int above = bright(300, minY - 12);
+        std::printf("  #84 track=%d above=%d\n", track, above);
+        Check(track > above + 40, "#84 进度条：剩余 90% 画半透明白底条（bg_progress_0）");
+        Check(bright(maxX + 2, cy) > above + 40,
+              "#84 进度条：填充段右侧紧接底条（填充宽不越界也不缺）");
+      }
+    }
+
+    // 标记已看：进度归零 → 进度条立即隐藏、按钮回到基线位置。
+    g_watchedCalls.clear();
+    host.Focus().SetFocusById("detail-watched");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);  // Layout 在 Render 里，断言前必须跑一帧
+    auto* wp = Probe(host);
+    const float watchedGap = headGap();
+    std::printf("  #84 watched: %s gap=%.1f\n", wp ? wp->DebugState().c_str() : "(null)",
+                watchedGap);
+    Check(wp && wp->DebugState().find("progress=0") != std::string::npos &&
+              wp->DebugState().find("playLabel=播放") != std::string::npos,
+          "#84 标记已看：进度条隐藏、主按钮回「播放」");
+    Check(std::abs(watchedGap - baseGap) < 0.5f,
+          "#84 标记已看：按钮行回到无进度时的位置（占位随进度条一起消失）");
+
+    // 边界：1%（60 s）与 99%（5940 s）都不显示，覆盖端点由 ComputeResumeProgress 同源保证。
+    g_detailWatchedSec = 60;
+    g_detailDurationSec = 0;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    host.Context().watched.Clear();
+    {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      enter83("detail", std::move(p));
+    }
+    auto* ep = Probe(host);
+    Check(ep && ep->DebugState().find("progress=0") != std::string::npos,
+          "#84 电影 1%（60/6000）：进度条不显示");
+    g_detailWatchedSec = 5940;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    host.Context().watched.Clear();
+    {
+      ScreenParams p;
+      p.guid = "test-movie";
+      p.title = "测试影片";
+      enter83("detail", std::move(p));
+    }
+    auto* ep2 = Probe(host);
+    Check(ep2 && ep2->DebugState().find("progress=0") != std::string::npos,
+          "#84 电影 99%（5940/6000）：进度条不显示");
+
+    // TV 页：官方 fragment_teleplay.xml 没有 ll_progress，即使条目带进度也不显示、不占位。
+    g_detailWatchedSec = 600;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    host.Context().watched.Clear();
+    {
+      ScreenParams tv;
+      tv.guid = "test-show";
+      tv.title = "测试剧集";
+      tv.type = "TV";
+      enter83("detail-tv", std::move(tv));
+    }
+    auto* tp2 = Probe(host);
+    Check(tp2 && tp2->DebugState().find("progress=0") != std::string::npos,
+          "#84 电视节目页：没有续播进度条（官方 TeleplayRootView 无 ll_progress）");
+
+    g_detailWatchedSec = 0;
+    g_detailDurationSec = 0;
+    host.Context().watched.Clear();
     host.Nav().Replace("home", ScreenParams{});
     for (int i = 0; i < 5; ++i) Step(host, input);
     host.Nav().FinishTransition();
@@ -5583,6 +5795,14 @@ int main()
     auto* resumeProbe = Probe(host);
     Check(resumeProbe && resumeProbe->DebugState().find("playLabel=继续播放") != std::string::npos,
           "返回详情：有进度时主按钮文案 = 继续播放（时长来自 stream/list 视频流）");
+    std::printf("  #84 resume: %s\n", resumeProbe ? resumeProbe->DebugState().c_str() : "(null)");
+    // #84：进度条跟着同一份 watchedSec / durationSec 出现在详情页。这里的 watchedSec 是
+    // 播放页退出时写进会话覆盖的值（优先于服务端回包的 600 s），只断言「显示 + 文案口径」，
+    // 不锁死具体百分比。
+    Check(resumeProbe && resumeProbe->DebugState().find("progress=1") != std::string::npos &&
+              resumeProbe->DebugState().find("remain=剩余 ") != std::string::npos &&
+              resumeProbe->DebugState().find("pct=0 ") == std::string::npos,
+          "#84 返回详情：续播进度条出现（会话进度覆盖 → 百分比 +「剩余 xx」）");
     g_detailWatchedSec = 0;
     g_detailDurationSec = 0;
   }
@@ -6300,6 +6520,11 @@ int main()
     Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
           "#51：自然播完退出回到详情");
     Check(labelIs("播放"), "#51：95% 续播播完返回详情后主按钮为「播放」");
+    {
+      auto* finishProbe = Probe(host);
+      Check(finishProbe && finishProbe->DebugState().find("progress=0") != std::string::npos,
+            "#84 播完返回详情：进度条隐藏（computed 从已看覆盖归零）");
+    }
     TapKey(host, input, Key::B);
     for (int i = 0; i < 3; ++i) Step(host, input);
     host.Nav().FinishTransition();

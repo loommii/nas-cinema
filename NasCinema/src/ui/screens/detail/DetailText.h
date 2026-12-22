@@ -77,6 +77,11 @@ inline std::wstring TxtEpisodeCount(int count)  // strings.collect_together「�
   return L"共 " + std::to_wstring(count) + L" 集";
 }
 
+inline std::wstring TxtPlayRemaining(std::wstring const& duration)  // strings.play_remaining_s
+{
+  return L"剩余 " + duration;
+}
+
 inline std::wstring TxtDetailError(int code)
 {
   return std::wstring(kErrorDetailPrefix) + std::to_wstring(code) + L"）";

@@ -139,15 +139,40 @@ inline std::wstring BuildPlayLabelFor(int seasonNumber, int episodeNumber, bool 
   return detail::kUnknownEpisode;
 }
 
+// 电影详情续播进度条（官方 `Rg0.p0(ItemDetailModel)` 的计算部分）：只算「显不显示、
+// 百分比（截断取整）、剩余秒数」，不碰绘制 —— 官方那边是持三个 View 句柄的命令式 delegate，
+// 这里每帧由 Layout 重新算，不存视图状态。
+struct ResumeProgress
+{
+  bool visible = false;
+  int percent = 0;       // (int)(watched / duration * 100)，官方 setProgress((int) d)
+  int remainingSec = 0;  // duration - watched
+};
+
+// 显示条件与官方 `Rg0.p0()` 一致：duration 非 0 且 watched < duration，百分比严格落在
+// 1 与 99 之间。首播 / 续播判据 `C2638wb0.e()` 的 `z` 用同一个谓词，按钮文案与进度条
+// 由同一个函数派生，不会一边改了另一边漏改。
+inline ResumeProgress ComputeResumeProgress(int watchedSec, int durationSec)
+{
+  ResumeProgress out;
+  if (watchedSec <= 0 || durationSec <= 0) return out;
+  const double percent = static_cast<double>(watchedSec) / durationSec * 100.0;
+  if (percent > 1.0 && percent < 99.0 && watchedSec < durationSec)
+  {
+    out.visible = true;
+    out.percent = static_cast<int>(percent);
+    out.remainingSec = durationSec - watchedSec;
+  }
+  return out;
+}
+
 // 首播 / 续播判据（官方 `C2638wb0.e()` 开头的 `z`）：watched_ts 与 duration 都有、
 // duration 非 0、且进度百分比**严格落在 1 与 99 之间**。=1% 或 >=99% 都不算续播
 // （刚开头几个镜头、或者已经看完）。注意不是 `watched_ts > 0`：
 // `ItemDetailModel.isResumePlay()` 那个更宽松的判定官方没有用在按钮文案上。
 inline bool IsResumePlayable(int watchedSec, int durationSec)
 {
-  if (watchedSec <= 0 || durationSec <= 0) return false;
-  const double percent = static_cast<double>(watchedSec) / durationSec * 100.0;
-  return percent > 1.0 && percent < 99.0;
+  return ComputeResumeProgress(watchedSec, durationSec).visible;
 }
 
 // 兜底入口（电影/季页/数据未齐时）：没有真实集号就给「播放」，不要自造「第 1 集」。

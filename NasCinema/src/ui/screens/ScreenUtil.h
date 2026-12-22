@@ -25,6 +25,10 @@ std::string Narrow(std::wstring const& text);
 
 // mm:ss；>=1 小时用 h:mm:ss（PlayerPage 的显示口径）。
 std::wstring FmtTime(int64_t ms);
+// 官方 `C2638wb0.b(int seconds)` 的时长口径：<60「N 秒」、==60「1 分钟」、
+// <3600「N 分钟 M 秒」/「N 分钟」、==3600「60 分钟」、否则「N 小时 M 分钟」/「N 小时」。
+// 空串表示不知道时长。播放结束页与详情页续播进度条共用。
+std::wstring FmtDuration(int seconds);
 // 评分固定一位小数（官方 `DecimalFormat("#.0")`，`AbstractC1454ik0.o`）。
 std::wstring FmtScore(double score);
 

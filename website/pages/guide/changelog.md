@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.7.0 {#v1-5-7-0}
+
+*2026-12-23* · [Download NasCinema-1.5.7.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.7.0/NasCinema-1.5.7.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.7.0)
+
+Movie pages now show how far you've watched.
+
+For a movie you're partway through, a progress bar appears below the description with the time left ("剩余 xx") next to it, so you can tell at a glance where you are and how much is left. It doesn't show for movies you haven't started or have already finished.
+
+Upgrade: install directly from 1.5.6.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.6.0 {#v1-5-6-0}
 
 *2026-12-23* · [Download NasCinema-1.5.6.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.6.0/NasCinema-1.5.6.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.6.0)

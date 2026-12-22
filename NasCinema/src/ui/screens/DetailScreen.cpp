@@ -295,7 +295,7 @@ public:
     constexpr float pad = detail::tokens::pagePadMovie;
 
     float y = m_shared.LayoutHead(tm, pad, BuildPlayLabel(m_shared.detail),
-                                  [this]() { Play(); });
+                                  [this]() { Play(); }, true);
     y += detail::tokens::buttonToSelectGap;
 
     // 角标行（官方 `ll_resolutions` 同款）：清晰度 / 动态范围 / 音频格式，高 44、圆角 8、底 #14FFFFFF。

@@ -92,6 +92,11 @@ struct DetailShared
   ActionButtonLayout buttons;
   std::wstring playLabel;
   Rect retryRect{};
+  // 续播进度条（issue #84，仅电影页）：LayoutHead 算结果与矩形，DrawHead 画。
+  Rect progressBar{};
+  Rect progressText{};
+  std::wstring progressLabel;
+  int progressPercent = 0;
 
   bool ShowsSkeleton() const { return loading && detail.guid.empty() && error.empty(); }
 
@@ -127,6 +132,10 @@ struct DetailShared
     buttons = ActionButtonLayout{};
     playLabel.clear();
     retryRect = Rect{};
+    progressBar = Rect{};
+    progressText = Rect{};
+    progressLabel.clear();
+    progressPercent = 0;
     Load(std::move(onDetail));
   }
 
@@ -171,6 +180,10 @@ struct DetailShared
     focusRects.clear();
     lastFocus.clear();
     backdropFade = BackdropFade{};
+    progressBar = Rect{};
+    progressText = Rect{};
+    progressLabel.clear();
+    progressPercent = 0;
     Load(std::move(onDetail));
   }
 
@@ -292,10 +305,16 @@ struct DetailShared
   // 顶部信息块（官方 `view_media_detail_info.xml`）：logo 或 56sp 标题 → `IntroduceFlowView`
   // 元信息（最多两行）→ 类型 / 角标行（高 44 + 16，内容由屏自绘）→ 简介 `ProfileView`
   // （TV 3 行、其余 4 行，可聚焦 → 简介弹窗）→ 按钮行。`pad` 是各页根内边距（电影 80、电视 104）。
-  // 返回按钮行底边，屏在下方接自己的差异段。
-  float LayoutHead(TextMetrics& tm, float pad, std::wstring const& label, std::function<void()> onPlay)
+  // `showProgress` = 电影页（fragment_movie.xml 有 `ll_progress`）：简介后按官方 16 + 续播进度条
+  // （可见时行高 + 12）；TV 页没有这一块，保持原间距 28。返回按钮行底边，屏在下方接自己的差异段。
+  float LayoutHead(TextMetrics& tm, float pad, std::wstring const& label, std::function<void()> onPlay,
+                   bool showProgress = false)
   {
     playLabel = label;
+    progressBar = Rect{};
+    progressText = Rect{};
+    progressLabel.clear();
+    progressPercent = 0;
     const float infoW = tokens::infoWidth;
     float y = page.ContentTop();
 
@@ -345,15 +364,42 @@ struct DetailShared
       }
       overviewMetrics = LayoutProfileView(tm, pad, y, infoW, 0.0f, overviewLines);
       overviewRect = overviewMetrics.textBox;
+      // 官方 fragment_movie.xml：media_detail_view layout_marginBottom=16，下方紧接
+      // ll_progress（marginBottom=12）与 media_btn_view；ll_progress GONE 时 margin 不占位。
+      // TV 页（fragment_teleplay.xml）的 MediaButtonView 是 marginTop=28，保持既有版面。
+      const float afterOverview = showProgress ? tokens::progressInfoGap : 28.0f;
       if (!overviewLines.empty())
       {
         AddFocus("detail-overview", overviewMetrics.focusBox, [this]() { OpenProfile(); }, -1.0f,
                  tokens::profileFocusZoom);
-        y = overviewMetrics.focusBox.Bottom() + 28.0f;
+        y = overviewMetrics.focusBox.Bottom() + afterOverview;
       }
       else
       {
-        y += 28.0f;
+        y += afterOverview;
+      }
+    }
+
+    // 续播进度条（官方 `fragment_movie.xml` 的 `ll_progress` + `Rg0.p0()`）：只认
+    // watchedSec / durationSec，显示条件与「继续播放」共用 ComputeResumeProgress。
+    // gravity=center_vertical：400×6 的条在行内垂直居中，右侧 8 间距接 26dp 的「剩余 xx」。
+    if (showProgress)
+    {
+      const ResumeProgress progress =
+          ComputeResumeProgress(detail.watchedSec, detail.durationSec);
+      if (progress.visible)
+      {
+        const TextStyle progressStyle = Text(tokens::progressTextSize, color::textProse, 400.0f,
+                                             HAlign::Left, VAlign::Middle);
+        const float rowH =
+            std::max(tokens::progressTrackH, std::max(LineHeight(tm, progressStyle), 1.0f));
+        progressBar = Rect{pad, y + (rowH - tokens::progressTrackH) * 0.5f,
+                           tokens::progressTrackW, tokens::progressTrackH};
+        progressText = Rect{progressBar.Right() + tokens::progressTextGap, y,
+                            infoW - tokens::progressTrackW - tokens::progressTextGap, rowH};
+        progressPercent = progress.percent;
+        progressLabel = TxtPlayRemaining(FmtDuration(progress.remainingSec));
+        y += rowH + tokens::progressRowBottom;
       }
     }
 
@@ -409,6 +455,21 @@ struct DetailShared
 
     if (!overviewLines.empty())
       DrawProfileView(dc, host->Focus(), "detail-overview", overviewMetrics, overviewLines);
+
+    // 续播进度条（官方 progress_remain_time：底 bg_progress_0 #59FFFFFF、进度 brand_default
+    // #3374DB，圆角 6 在 6px 高的条上被夹成 3 = 两端半圆）；宽度按 (int) 百分比截断。
+    if (!progressBar.IsEmpty())
+    {
+      dc.FillRoundedRect(progressBar, tokens::progressRadius, tokens::progressTrack);
+      const float fillW =
+          tokens::progressTrackW * static_cast<float>(progressPercent) / 100.0f;
+      if (fillW > 0.0f)
+        dc.FillRoundedRect(Rect{progressBar.x, progressBar.y, fillW, progressBar.h},
+                           tokens::progressRadius, tokens::progressFill);
+      TextStyle progressStyle = Text(tokens::progressTextSize, color::textProse, 400.0f,
+                                     HAlign::Left, VAlign::Middle, Overflow::Clip);
+      dc.DrawText(progressLabel, progressText, progressStyle);
+    }
 
     DrawActionButtons(dc, host->Focus(), {"detail-play", "detail-fav", "detail-watched"}, buttons,
                       playLabel, detail.favorite, detail.watched);
@@ -557,6 +618,9 @@ struct DetailShared
            " loading=" + (loading ? "1" : "0") + " fade=" + fade +
            " head=" + (detail.logoUrl.empty() ? "title" : "logo") +
            " pagelogo=" + ((logo && logo->Width() > 0 && logo->Height() > 0) ? "1" : "0") +
+           " progress=" + (progressBar.IsEmpty() ? "0" : "1") +
+           " pct=" + std::to_string(progressPercent) +
+           " remain=" + Narrow(progressLabel) +
            " " + profile.StateText();
   }
 };

@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.5.7.0 {#v1-5-7-0}
+
+*2026-12-23* · [下载 NasCinema-1.5.7.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.7.0/NasCinema-1.5.7.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.7.0)
+
+电影详情页现在能看到观看进度了。
+
+看了一半的电影，在简介下方会多出一条进度条，右边写着「剩余 xx」，一眼就能知道看到哪、还剩多久。没看过或者已经看完的影片不会显示这一块。
+
+升级：直接从 1.5.6.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.6.0 {#v1-5-6-0}
 
 *2026-12-23* · [下载 NasCinema-1.5.6.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.6.0/NasCinema-1.5.6.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.6.0)

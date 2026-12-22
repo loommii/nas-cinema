@@ -121,6 +121,21 @@ inline constexpr float profileFocusZoom = 1.06f;
 // 人物页 profile_view layout_marginTop="16.0dp" 在 PersonDetailScreen 里保留自己的值。
 inline constexpr float profileTopGap = 8.0f;
 
+// ---- 续播进度条（fragment_movie.xml：ll_progress / pb_view / tv_play_record）----
+// 只挂在电影页（Movie / Video / Episode）；fragment_teleplay.xml 与 fragment_season.xml 没有这一块。
+// media_detail_view marginBottom=16 → ll_progress（marginBottom=12）→ media_btn_view。
+inline constexpr float progressInfoGap = 16.0f;    // media_detail_view layout_marginBottom 16dp
+inline constexpr float progressTrackW = 400.0f;    // pb_view layout_width 400dp
+inline constexpr float progressTrackH = 6.0f;      // pb_view layout_height 6dp
+inline constexpr float progressRadius = 6.0f;      // progress_remain_time corners radius 6dp
+inline constexpr float progressTextGap = 8.0f;     // tv_play_record layout_marginStart 8dp
+inline constexpr float progressTextSize = 26.0f;   // tv_play_record textSize 26.0dp
+inline constexpr float progressRowBottom = 12.0f;  // ll_progress layout_marginBottom 12dp
+// progress_remain_time.xml：background = bg_progress_0 #59FFFFFF；progress = brand_default #FF3374DB。
+// 文字色 text_prose #CCFFFFFF 复用 `color::textProse`。
+inline constexpr Color progressTrack = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x59);
+inline constexpr Color progressFill = Color::FromBytes(0x33, 0x74, 0xDB);
+
 } // namespace tokens
 
 } // namespace ui::screens::detail

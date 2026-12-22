@@ -10,7 +10,7 @@
        改它们等于换一个包 —— 已装设备必须卸载重装，LocalState（登录态、服务器列表）一并清空。
        Publisher 必须与签名证书 Subject 一致（certs\NasCinema.pfx）；
        商店版不读这张清单的身份，由 store-identity.json 覆写。 -->
-  <Identity Name="NasCinema" Publisher="CN=NasCinema" Version="1.5.6.0" />
+  <Identity Name="NasCinema" Publisher="CN=NasCinema" Version="1.5.7.0" />
   <mp:PhoneIdentity PhoneProductId="7a3c9e42-1b8d-4f56-a2c7-3e4d5f6a7b81" PhonePublisherId="00000000-0000-0000-0000-000000000000"/>
   <Properties>
     <!-- 显示名不能以所引用的产品名开头（商店审核驳回过一次：标题以「飞牛」开头
