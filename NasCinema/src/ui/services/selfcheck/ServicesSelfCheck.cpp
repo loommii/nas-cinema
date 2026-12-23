@@ -1188,6 +1188,62 @@ void TestVodApi()
     Check(info.audioOptions.size() == 2 && info.audioOptions[0].channels == 8 &&
               info.audioOptions[0].sampleRate == 48000 && info.audioOptions[0].bps == 3500000,
           "播放信息：音频列按每条轨带规格（channels/sample_rate/bps，字符串转 int）");
+    // 「查看全部」弹窗（issue #87）：三组全量流按服务端原始顺序保留、不按 media_guid 过滤
+    // （官方 `VideoInfoView.dispatchKeyEvent` 直接列 `MediaStreamInfoModel` 的全量数组）。
+    Check(info.videoStreams.size() == 1 && info.videoStreams[0].width == 3840 &&
+              info.videoStreams[0].height == 2160 && info.videoStreams[0].profile.empty() &&
+              info.videoStreams[0].hasBitDepth && info.videoStreams[0].bitDepth == 10 &&
+              info.videoStreams[0].hasBps && info.videoStreams[0].bps == 20000000 &&
+              !info.videoStreams[0].hasRefs && info.videoStreams[0].pixFmt == "yuv420p10le",
+          "查看全部：视频流全量字段（含 hasBps/hasBitDepth/hasRefs 区分缺失）");
+    Check(info.audioStreams.size() == 2 && info.audioStreams[0].language.empty() &&
+              info.audioStreams[0].sampleRate == "48000" && info.audioStreams[0].bps == "3500000" &&
+              info.audioStreams[0].hasChannels && info.audioStreams[0].channels == 8 &&
+              info.audioStreams[0].isDefault && !info.audioStreams[1].isDefault &&
+              info.audioStreams[1].sampleRate == "44100" && info.audioStreams[1].bps == "128000",
+          "查看全部：音频流全量字段（sample_rate/bps 保留原文本，字符串或数字都收）");
+    services.http.handler = defaultHandler;
+  }
+  {
+    // 「查看全部」弹窗（issue #87）：全量流不按媒体文件过滤（多文件条目里两个文件的流都列），
+    // 字幕的 is_default / forced / is_external 各自映射。
+    auto const defaultHandler = services.http.handler;
+    services.http.handler = [](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/stream/list/g-all") != std::string::npos)
+        return JsonResponse(0, R"json({
+          "video_streams":[{"guid":"v0","media_guid":"m0","codec_name":"hevc","width":1920,"height":1080},
+                           {"guid":"v1","media_guid":"m1","codec_name":"h264","width":1280,"height":720}],
+          "audio_streams":[{"guid":"a0","media_guid":"m0","language":"chi","sample_rate":48000,"bps":640000,"is_default":1},
+                           {"guid":"a1","media_guid":"m1","language":"jpn","sample_rate":"44100","bps":128000}],
+          "subtitle_streams":[
+            {"guid":"s0","media_guid":"m0","language":"chi","codec_name":"ass","is_default":1,"forced":1,"is_external":0},
+            {"guid":"s1","media_guid":"m1","language":"eng","codec_name":"srt","is_default":0,"forced":0,"is_external":1}],
+          "files":[{"guid":"m0","path":"/v/a.mkv","size":1}]})json");
+      return JsonResponse(0, "null");
+    };
+    ui::MediaStreams all;
+    api->GetMediaStreamsForMediaAsync("g-all", std::string(),
+                                      [&](ui::ApiResult, ui::MediaStreams value) {
+                                        all = std::move(value);
+                                      });
+    Check(all.videoStreams.size() == 2 && all.audioStreams.size() == 2 &&
+              all.subtitleStreams.size() == 2 && all.audioOptions.size() == 1 &&
+              all.subtitleOptions.size() == 1,
+          "查看全部：全量流不按 media_guid 过滤（2/2/2），过滤后的下拉仍按单文件（1/1）");
+    if (all.subtitleStreams.size() == 2)
+    {
+      Check(all.subtitleStreams[0].language == "chi" && all.subtitleStreams[0].codecName == "ass" &&
+                all.subtitleStreams[0].isDefault && all.subtitleStreams[0].isForced &&
+                !all.subtitleStreams[0].isExternal && all.subtitleStreams[1].isExternal &&
+                !all.subtitleStreams[1].isDefault && !all.subtitleStreams[1].isForced,
+            "查看全部：字幕 default/forced/external 三位各自映射");
+    }
+    if (all.audioStreams.size() == 2)
+    {
+      Check(all.audioStreams[0].sampleRate == "48000" && all.audioStreams[0].bps == "640000" &&
+                all.audioStreams[1].language == "jpn",
+            "查看全部：sample_rate/bps 数字字段也转成文本（48000 / 640000）");
+    }
     services.http.handler = defaultHandler;
   }
   {

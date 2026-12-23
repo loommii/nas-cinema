@@ -16,6 +16,7 @@
 #include "ui/screens/ScreenUtil.h"
 #include "ui/screens/detail/DetailParts.h"
 #include "ui/screens/detail/DetailShared.h"
+#include "ui/screens/detail/DetailStreamDialog.h"
 #include "ui/screens/detail/DetailStyle.h"
 #include "ui/screens/detail/DetailText.h"
 
@@ -53,8 +54,7 @@ public:
   void OnEnter(ScreenContext& ctx, ScreenParams const& params) override
   {
     m_shared.OnEnter(Host(), params, [this](ScreenContext& c) { OnDetailLoaded(c); });
-    m_status.clear();
-    m_statusSeconds = 0.0;
+    m_streamDialog.Close();
     m_langNames.clear();
     m_selectedAudio = -1;
     m_userPickedAudio = false;
@@ -95,7 +95,16 @@ public:
         });
   }
 
-  void OnLeave(ScreenContext&) override { m_shared.OnLeave(); }
+  void OnLeave(ScreenContext&) override
+  {
+    // 「查看全部」弹窗占着一个模态作用域：离屏必须弹掉，否则下一屏的焦点被它挡住。
+    if (m_streamDialog.IsOpen())
+    {
+      m_streamDialog.Close();
+      Host().Focus().PopModal();
+    }
+    m_shared.OnLeave();
+  }
 
   // 从播放页/选集页返回：把本次会话的已看覆盖层落到当前详情（官方 `refresh_movie_detail`
   // 事件同职责）。不重新请求，避免丢失滚动位置与已选的音轨/字幕。
@@ -263,8 +272,7 @@ public:
     SyncSubtitleChoiceFromSession(ctx);
     m_shared.Frame(dtSeconds, Metrics());
     m_pickerScroll.Update(dtSeconds);
-    m_statusSeconds += dtSeconds;
-    if (!m_status.empty() && m_statusSeconds > 3.0) m_status.clear();
+    m_streamDialog.Update(dtSeconds);
     // 选择面板是模态层，焦点项要滚进面板视口，不是详情页视口。
     // 用立即落位而不是动画：焦点框由框架统一画在裁剪区外，动画途中行还在视口外，
     // 焦点框会悬空（`EnsureItemVisible` 走的是 `SetTarget`）。
@@ -437,11 +445,19 @@ public:
     m_playInfoMoreRect = Rect{m_playInfoRect.Right() - 24.0f - 200.0f,
                               m_playInfoRect.y + 42.0f, 200.0f, 40.0f};
     m_shared.AddFocus("detail-play-info-more", m_playInfoMoreRect,
-                      [this]() { SetStatus(L"更多播放信息待接"); }, -1.0f);
+                      [this]() { OpenStreamDialog(); }, -1.0f);
     y += 124.0f + 26.0f;
 
     m_shared.page.Mark(y);
     m_shared.LayoutProfileModal(tm);
+    // 「查看全部」弹窗（官方 MediaStreamDialog）：模态层全屏条目接住方向键/B，内容由
+    // 弹窗自己画（没有可聚焦行，方向键直接滚动列表）。
+    if (m_streamDialog.IsOpen())
+    {
+      m_streamDialog.Layout(tm, m_streams, [this](std::string const& code) { return LangName(code); });
+      Host().Focus().AddModal(streamDialogFocusId(), Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight},
+                              true, []() {}, {}, -1.0f);
+    }
     m_shared.page.End();
   }
 
@@ -467,7 +483,6 @@ public:
         d.DrawText(L"/   " + kind, Rect{m_badgeEndX + 4.0f, row.y, 400.0f, 44.0f}, chip);
       }
     });
-
     if (!m_actors.empty() && m_actorTitleRect.w > 0.0f)
     {
       TextStyle sectionTitle =
@@ -614,16 +629,9 @@ public:
       dc.PopClip();
     }
 
-    if (!m_status.empty())
-    {
-      const Rect toast{(kDesignWidth - 760.0f) * 0.5f, 952.0f, 760.0f, 64.0f};
-      dc.FillRoundedRect(toast, 32.0f, style::overlayDim);
-      TextStyle text = Text(28.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
-      dc.DrawText(m_status, toast, text);
-    }
-
     // 弹窗画在整页之上（官方是独立 Dialog 窗口，盖住底页与底页焦点态）。
     m_shared.DrawProfileModal(dc, rf);
+    m_streamDialog.Draw(dc);
   }
 
   std::string DebugState() const override
@@ -652,7 +660,9 @@ public:
            " subclosed=" + (SubtitleClosed() ? "1" : "0") +
            " subsummary=" + Narrow(SubtitleSummary()) +
            // 主按钮文案（「播放 / 继续播放 / 第 N 集」）：自测据此断言续播判据。
-           " playLabel=" + Narrow(BuildPlayLabel(m_shared.detail));
+           " playLabel=" + Narrow(BuildPlayLabel(m_shared.detail)) +
+           " " + m_streamDialog.StateText() +
+           " streamtext=" + m_streamDialog.DebugText();
   }
 
 private:
@@ -704,6 +714,28 @@ private:
     Host().Focus().PopModal();
   }
 
+  static std::string streamDialogFocusId() { return detail::StreamDialog::kFocusId; }
+
+  // 「查看全部」：官方 `VideoInfoView.dispatchKeyEvent` 按 A 弹 `MediaStreamDialog`，数据是
+  // 已加载的 `MediaStreams` 全量流（不重复请求）。模态层打开后方向键只滚弹窗（官方
+  // 上下 = listView.o0(0, ±100)），B 只关弹窗。
+  void OpenStreamDialog()
+  {
+    if (m_streamDialog.IsOpen()) return;
+    if (m_streams.videoStreams.empty() && m_streams.audioStreams.empty() &&
+        m_streams.subtitleStreams.empty())
+      return;
+    m_streamDialog.Open();
+    Host().Focus().PushModal(detail::StreamDialog::kModalId);
+  }
+
+  void CloseStreamDialog()
+  {
+    if (!m_streamDialog.IsOpen()) return;
+    m_streamDialog.Close();
+    Host().Focus().PopModal();
+  }
+
   static std::string UpperAscii(std::string value)
   {
     for (auto& ch : value)
@@ -713,8 +745,13 @@ private:
 
   bool OnBack(ScreenContext&) override
   {
-    // 简介弹窗 / 字幕音频面板打开时，B 只关弹层，不退出详情页。
+    // 简介弹窗 / 「查看全部」/ 字幕音频面板打开时，B 只关弹层，不退出详情页。
     if (m_shared.HandleBack()) return true;
+    if (m_streamDialog.IsOpen())
+    {
+      CloseStreamDialog();
+      return true;
+    }
     if (m_picker != 0)
     {
       ClosePicker();
@@ -728,14 +765,9 @@ private:
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
     if (m_shared.profile.IsOpen()) return m_shared.profile.OnDirection(ev);
+    if (m_streamDialog.IsOpen()) return m_streamDialog.OnDirection(ev);
     if (m_picker != 0) return false;
     return m_shared.page.OnDirection(ev, Host().Focus());
-  }
-
-  void SetStatus(std::wstring text)
-  {
-    m_status = std::move(text);
-    m_statusSeconds = 0.0;
   }
 
   void DrawSelector(IDrawContext& dc, Rect const& rect, std::wstring const& text,
@@ -933,6 +965,7 @@ private:
             if (seq <= m_streamsAcceptedSeq) return;  // 更旧的一次，丢弃
             m_streamsAcceptedSeq = seq;
             m_streams = std::move(streams);
+            m_streamDialog.Invalidate();
             // 官方 `C2107qN.java:408`：详情接口 `item/{guid}` 的 `duration` 是 0，
             // 用视频流时长覆盖它，`C2638wb0.e()` 的续播判据才拿得到总时长。
             if (m_streams.videoDurationSec > 0)
@@ -1206,8 +1239,7 @@ private:
   std::string m_rememberedSubtitleGuid;
   // ISO639 码 → 中文名（服务端语言表，官方同源）；空 = 还没拉到，退回内置兜底。
   std::map<std::string, std::string> m_langNames;
-  std::wstring m_status;
-  double m_statusSeconds = 0.0;
+  detail::StreamDialog m_streamDialog;
 };
 
 UI_REGISTER_SCREEN("detail", DetailScreen, false);

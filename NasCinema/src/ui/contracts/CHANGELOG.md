@@ -3,6 +3,14 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-23（详情页「查看全部」播放信息弹窗，issue #87）`MediaStreams` 追加（additive）**
+  - `IVodApi.h` 新增 `MediaStreamVideo` / `MediaStreamAudio` / `MediaStreamSubtitle` 与
+    `MediaStreams::{videoStreams, audioStreams, subtitleStreams}`：`stream/list` 三组全量流的原始字段，
+    不按媒体文件过滤（官方 `VideoInfoView.dispatchKeyEvent` 直接列 `MediaStreamInfoModel` 的三组数组，
+    与详情页下拉用的 `videoCodec` / `audioOptions` / `subtitleOptions` 是两套口径）。
+    实现方：`ui/services/VodApi::GetMediaStreamsForMediaAsync` 已填充；`ScreensSelfCheck::FakeVod` 与
+    `ServicesSelfCheck` 补夹具/断言。旧实现者不改也能编译（新字段默认空数组）。
+
 - **2026-12-23（播放页「跳过片头片尾」时长设置，issue #86）`IVodApi` / `PlayUrl` 追加（additive）**
   - `IVodApi` 新增 `PlayConfig{guid, skipOpeningSec, skipEndingSec}` 与纯虚
     `SetPlayConfigAsync(PlayConfig const&, ResultCallback)` → `POST /v/api/v1/play/setConfigByItem`

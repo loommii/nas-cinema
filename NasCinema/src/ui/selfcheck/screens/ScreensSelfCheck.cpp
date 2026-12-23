@@ -29,6 +29,7 @@
 #include "ui/screens/AccountPrefs.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/DetailCommon.h"
+#include "ui/screens/detail/DetailStreamDialog.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
@@ -1927,6 +1928,31 @@ public:
     streams.mediaGuid = mediaGuid.empty()
                             ? (g_splitMediaSubtitlesForTest ? "media-file-0" : "media-test-movie")
                             : mediaGuid;
+    // 「查看全部」弹窗（issue #87）：三组全量流（与 options 同受开关控制），字段取典型值。
+    {
+      MediaStreamVideo video;
+      video.resolutionType = streams.resolutionType;
+      video.codecName = streams.videoCodec;
+      video.profile = "Main 10";
+      video.level = "120";
+      video.displayAspectRatio = "16:9";
+      video.rFrameRate = "23.98 fps";
+      video.colorRangeType = "HDR10";
+      video.colorPrimaries = "bt2020";
+      video.colorSpace = "bt2020nc";
+      video.colorTransfer = "smpte2084";
+      video.pixFmt = "yuv420p10le";
+      video.width = 3840;
+      video.height = 2160;
+      video.progressive = 0;
+      video.hasBps = true;
+      video.bps = 15000000;
+      video.hasBitDepth = true;
+      video.bitDepth = 10;
+      video.hasRefs = true;
+      video.refs = 1;
+      streams.videoStreams.push_back(video);
+    }
     // 字幕轨：一条内置 + 一条外挂，用来验证列表排序与选中态。
     // 桩只造一组轨，不看 mediaGuid；过滤规则由服务层自测覆盖。
     if (g_subtitleStreamsForTest)
@@ -1968,7 +1994,20 @@ public:
       // 服务端原始 index 即使非负，外挂也不能被当作内嵌轨传下去。
       external.index = 7;
       external.guid = "sub-external";
+      external.languageName = "eng";
+      external.codecName = "ass";
       streams.subtitleOptions.push_back(external);
+      // 弹窗全量字幕流：与上面两条轨对应（外挂条的 forced 也设为 1，验证两个开关独立映射）。
+      for (auto const& option : streams.subtitleOptions)
+      {
+        MediaStreamSubtitle sub;
+        sub.language = option.languageName;
+        sub.codecName = option.codecName;
+        sub.isDefault = option.isDefault;
+        sub.isForced = option.isExternal;
+        sub.isExternal = option.isExternal;
+        streams.subtitleStreams.push_back(sub);
+      }
     }
     // 音轨：一条默认（eng/eac3 5.1）+ 一条备用（chi/aac 2.0），
     // index 用 1 / 3（与服务端 track 号同语义、与字幕的 2 错开）。
@@ -1991,6 +2030,21 @@ public:
       chinese.guid = "audio-chi";
       chinese.index = 3;
       streams.audioOptions.push_back(chinese);
+      // 弹窗全量音频流：与上面两条轨对应。
+      for (auto const& option : streams.audioOptions)
+      {
+        MediaStreamAudio audio;
+        audio.language = option.languageName;
+        audio.codecName = option.codecName;
+        audio.profile = "Dolby Digital Plus";
+        audio.channelLayout = option.channelLayout;
+        audio.sampleRate = "48000";
+        audio.bps = "640000";
+        audio.channels = option.channelLayout == "2.0" ? 2 : 6;
+        audio.hasChannels = true;
+        audio.isDefault = option.isDefault;
+        streams.audioStreams.push_back(audio);
+      }
     }
     // 竞态用例（P0-1）：空 mediaGuid 的预拉按时序先发起，这里给它加一条只有预拉
     // 才有的「重复轨」（模拟服务端未过滤时把两个媒体文件的轨都返回）。
@@ -2364,8 +2418,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.9.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.9.0"; }
+  // 值与清单当前版本一致（1.5.10.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.10.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -3814,6 +3868,9 @@ int main()
           "#84 标记已看：进度条隐藏、主按钮回「播放」");
     Check(std::abs(watchedGap - baseGap) < 0.5f,
           "#84 标记已看：按钮行回到无进度时的位置（占位随进度条一起消失）");
+    // 标记已看的窗口级 Toast 显示 2 s：后续小节截图前先跑够帧让它自然消失，
+    // 免得 Toast「标记成已观看」盖在 #87 弹窗截图中央。
+    for (int i = 0; i < 140; ++i) Step(host, input);
 
     // 边界：1%（60 s）与 99%（5940 s）都不显示，覆盖端点由 ComputeResumeProgress 同源保证。
     g_detailWatchedSec = 60;
@@ -3882,6 +3939,160 @@ int main()
     p.guid = "test-movie";
     p.title = "测试影片";
     enter83("detail", std::move(p));
+  }
+
+  // ---- issue #87：「查看全部」播放信息弹窗（官方 MediaStreamDialog + dialog_movies_stream）----
+  // 官方 `VideoInfoView.dispatchKeyEvent` 按 A 弹 `MediaStreamDialog`：单向滚动（上下 100dp /
+  // 次、左右吞掉），B 关闭不退出详情页；数据是 `MediaStreamInfoModel` 的全量三组流，按
+  // 视频 → 音频 → 字幕插分组标题（各组非空才插）。这里断言行模型文本、滚动、模态与 B 关闭。
+  {
+    using namespace ui::screens;
+    using namespace ui::screens::detail;
+    // 行文案纯函数：格式化规则照官方 `C2175r8.c()` / `ik0.f/g` / `C2638wb0.a`。
+    Check(StreamBitrateText(15000000) == "15.0 mbps" && StreamBitrateText(648000) == "648.0 kbps" &&
+              StreamBitrateText(4806177) == "4.81 mbps" && StreamBitrateText(1000000) == "1.0 mbps" &&
+              StreamBitrateText(999999) == "1000.0 kbps",
+          "#87 码率文案：≥1 Mbps 取两位小数去尾零 + 小写 mbps；否则 kbps（C2638wb0.a + toLowerCase）");
+    Check(StreamField("") == L"--" && StreamField("N/A") == L"--" && StreamField("Main 10") == L"Main 10",
+          "#87 字段文案：空 / N/A → --，其余原样（ik0.f）");
+    Check(StreamFieldWithSuffix("48000", L"Hz") == L"48000 Hz" &&
+              StreamFieldWithSuffix("N/A", L"Hz") == L"--",
+          "#87 带后缀文案：值 + 空格 + 后缀，空 / N/A → --（ik0.g）");
+
+    // 空数据构造的行列表：没有流就没有分组标题。
+    MediaStreams empty;
+    auto emptyRows = BuildStreamDialogRows(empty, [](std::string const& code) { return Wide(code); });
+    Check(emptyRows.empty(), "#87 行模型：三组全空 → 0 行（不插空分组标题）");
+
+    ResetVodCalls();
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    host.Context().watched.Clear();
+    ScreenParams sv;
+    sv.guid = "test-movie";
+    sv.title = "测试影片";
+    enter83("detail", std::move(sv));
+    auto* sp = Probe(host);
+    std::printf("  stream dialog pre: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+    Check(sp && fieldOf(sp->DebugState(), "streamdlg") == "closed",
+          "#87 初始：查看全部弹窗关闭");
+    // 桩的 stream/list 给 1 视频 + 2 音频 + 2 字幕（见 FakeVod）→ 3 个分组标题 + 5 行。
+    Check(host.Focus().SetFocusById("detail-play-info-more"),
+          "#87 「查看全部」可聚焦（detail-play-info-more）");
+
+    // 先记下底页焦点，打开弹窗后断言模态层接管、底页条目不可达。
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  stream dialog open: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+    const std::string openState = sp ? sp->DebugState() : std::string();
+    Check(fieldOf(openState, "streamdlg") == "open" && fieldOf(openState, "rows") == "8" &&
+              fieldOf(openState, "headers") == "3" && fieldOf(openState, "videos") == "1" &&
+              fieldOf(openState, "audios") == "2" && fieldOf(openState, "subtitles") == "2",
+          "#87 按 A 打开弹窗：3 个分组标题 + 1 视频 + 2 音频 + 2 字幕 = 8 行（官方装配顺序）");
+    Check(host.Focus().FocusedId() == "detail-stream-dialog-body",
+          "#87 弹窗占模态作用域（焦点在弹窗接收器上，底页条目不可达）");
+    Check(openState.find(u8"视频") != std::string::npos &&
+              openState.find("4k hevc HDR10") != std::string::npos &&
+              openState.find("3840*2160") != std::string::npos &&
+              openState.find("23.98 fps") != std::string::npos &&
+              openState.find("15.0 mbps") != std::string::npos &&
+              openState.find(u8"隔行扫描：是") != std::string::npos &&
+              openState.find(u8"参考帧：1") != std::string::npos,
+          "#87 视频行：标题=resolution+codec+colorRange，分辨率 width*height，progressive=0 → 隔行扫描「是」，码率 mbps");
+    Check(openState.find("EAC3 5.1(side)") != std::string::npos &&
+              openState.find("Dolby Digital Plus") != std::string::npos &&
+              openState.find("5.1(side)") != std::string::npos &&
+              openState.find("6 ch") != std::string::npos &&
+              openState.find("48000 Hz") != std::string::npos &&
+              openState.find("640000 bit") != std::string::npos &&
+              openState.find(u8"语言：英语") != std::string::npos &&
+              openState.find(u8"默认：是") != std::string::npos &&
+              openState.find(u8"默认：否") != std::string::npos,
+          "#87 音频行：标题=CODEC+布局，声道/采样率/码率带单位，默认 是/否");
+    Check(openState.find(u8"中文 (subrip)") != std::string::npos &&
+              openState.find(u8"英语 (ass)") != std::string::npos &&
+              openState.find(u8"编码器：SUBRIP") != std::string::npos &&
+              openState.find(u8"强制：是") != std::string::npos &&
+              openState.find(u8"外部：是") != std::string::npos &&
+              openState.find(u8"外部：否") != std::string::npos,
+          "#87 字幕行：标题=语言 (codec)，默认/强制/外部 三位独立映射");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08o-detail-stream-dialog.png");
+
+    // 方向键只滚弹窗（scroll 0 → 100），左右被吞掉、底页焦点不动。
+    const std::string mid = sp ? sp->DebugState() : std::string();
+    PushKey(input, Key::DPadRight);
+    Step(host, input);
+    PushKey(input, Key::DPadLeft);
+    Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(sp && fieldOf(sp->DebugState(), "scroll") == fieldOf(mid, "scroll") &&
+              host.Focus().FocusedId() == "detail-stream-dialog-body",
+          "#87 弹窗：左右键被吞掉（滚动值与焦点都不变）");
+    PushKey(input, Key::DPadDown);
+    Step(host, input);
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    std::printf("  stream dialog scrolled: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+    Check(sp && fieldOf(sp->DebugState(), "scroll") == "100" &&
+              host.Focus().FocusedId() == "detail-stream-dialog-body",
+          "#87 弹窗：DPadDown 滚 100dp（官方 listView.o0(0, 100)）、底页焦点不动");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08p-detail-stream-dialog-scrolled.png");
+    for (int i = 0; i < 12; ++i) { PushKey(input, Key::DPadDown); Step(host, input); }
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    {
+      const std::string st = sp ? sp->DebugState() : std::string();
+      const std::string sc = fieldOf(st, "scroll");
+      const std::string mx = fieldOf(st, "max");
+      Check(!sc.empty() && !mx.empty() && std::atoi(sc.c_str()) == std::atoi(mx.c_str()) &&
+                std::atoi(mx.c_str()) > 100,
+            "#87 弹窗：滚到底停在 max（不越界），列表内容高于视口");
+    }
+    for (int i = 0; i < 12; ++i) { PushKey(input, Key::DPadUp); Step(host, input); }
+    for (int i = 0; i < 30; ++i) Step(host, input);
+    Check(sp && fieldOf(sp->DebugState(), "scroll") == "0", "#87 弹窗：DPadUp 滚回顶部（scroll = 0）");
+
+    // B 只关弹窗：焦点回 detail-play-info-more，仍在详情屏。
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(sp && fieldOf(sp->DebugState(), "streamdlg") == "closed" &&
+              host.Focus().FocusedId() == "detail-play-info-more" &&
+              std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "#87 B 关闭：弹窗关闭、焦点回「查看全部」、不退出详情页");
+
+    // 只有一条标题不会出现的组：无字幕、无音频时只插视频组标题。
+    {
+      MediaStreams onlyVideo;
+      MediaStreamVideo v;
+      v.resolutionType = "1080p";
+      v.codecName = "h264";
+      v.colorRangeType = "SDR";
+      v.width = 1920;
+      v.height = 1080;
+      v.progressive = 1;
+      onlyVideo.videoStreams.push_back(v);
+      auto rows = BuildStreamDialogRows(onlyVideo, [](std::string const& code) { return Wide(code); });
+      Check(rows.size() == 2 && rows[0].kind == StreamDialogRow::Kind::Header &&
+                rows[0].title == L"视频" && rows[1].kind == StreamDialogRow::Kind::Video &&
+                rows[1].title == L"1080p h264 SDR" && rows[1].columns[1][0].value == L"否" &&
+                rows[1].columns[1][2].value == L"--",
+            "#87 行模型：只有视频流时仅插「视频」标题；缺字段显示 --；progressive=1 显示「否」");
+    }
+    g_subtitleStreamsForTest = false;
+    g_audioStreamsForTest = false;
+    host.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 5; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    // 还原进入下一段前的屏栈（home 焦点记忆 + test-movie 详情），与 #84 末尾同口径。
+    host.Focus().SetFocusById("home-p-test-movie");
+    Settle(host, input, drawContext, context.Get(), target);
+    g_subtitleStreamsForTest = true;
+    g_audioStreamsForTest = true;
+    ScreenParams restore;
+    restore.guid = "test-movie";
+    restore.title = "测试影片";
+    enter83("detail", std::move(restore));
   }
 
   // 详情 → 播放

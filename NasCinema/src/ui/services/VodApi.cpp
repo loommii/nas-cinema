@@ -2293,6 +2293,89 @@ void VodApiImpl::GetMediaStreamsForMediaAsync(std::string const& guid,
         streams.subtitleLanguage = json::Str(&subtitle, "language");
         streams.subtitleCodec = json::Str(&subtitle, "codec_name");
       }
+      // 「查看全部」弹窗（官方 `MediaStreamDialog`）：三组流按服务端原始顺序全量保留，
+      // 不按媒体文件过滤。弹窗行文案照 `C2175r8.c()` 逐字段拼，所以这里原值照收。
+      auto textField = [](ui::IJsonValue const* obj, std::string_view name) -> std::string {
+        auto const* value = obj ? obj->Find(name) : nullptr;
+        if (!value || value->IsNull()) return std::string();
+        const std::string text = value->AsString();
+        if (!text.empty()) return text;
+        if (value->AsNumber() != 0.0)
+        {
+          char buffer[64] = {};
+          std::snprintf(buffer, sizeof(buffer), "%.0f", value->AsNumber());
+          return buffer;
+        }
+        return std::string();
+      };
+      auto present = [](ui::IJsonValue const* obj, std::string_view name) -> bool {
+        auto const* value = obj ? obj->Find(name) : nullptr;
+        return value && !value->IsNull();
+      };
+      if (videos && videos->IsArray())
+      {
+        streams.videoStreams.reserve(videos->Size());
+        for (size_t i = 0; i < videos->Size(); ++i)
+        {
+          auto const& entry = videos->At(i);
+          ui::MediaStreamVideo video;
+          video.resolutionType = json::Str(&entry, "resolution_type");
+          video.codecName = json::Str(&entry, "codec_name");
+          video.profile = json::Str(&entry, "profile");
+          video.level = json::Str(&entry, "level");
+          video.displayAspectRatio = json::Str(&entry, "display_aspect_ratio");
+          video.rFrameRate = json::Str(&entry, "r_frame_rate");
+          video.colorRangeType = json::Str(&entry, "color_range_type");
+          video.colorPrimaries = json::Str(&entry, "color_primaries");
+          video.colorSpace = json::Str(&entry, "color_space");
+          video.colorTransfer = json::Str(&entry, "color_transfer");
+          video.pixFmt = json::Str(&entry, "pix_fmt");
+          video.width = json::Int(&entry, "width");
+          video.height = json::Int(&entry, "height");
+          video.progressive = json::Int(&entry, "progressive");
+          video.hasBps = present(&entry, "bps");
+          video.bps = static_cast<int64_t>(json::Num(&entry, "bps"));
+          video.hasBitDepth = present(&entry, "bit_depth");
+          video.bitDepth = json::Int(&entry, "bit_depth");
+          video.hasRefs = present(&entry, "refs");
+          video.refs = json::Int(&entry, "refs");
+          streams.videoStreams.push_back(std::move(video));
+        }
+      }
+      if (audios && audios->IsArray())
+      {
+        streams.audioStreams.reserve(audios->Size());
+        for (size_t i = 0; i < audios->Size(); ++i)
+        {
+          auto const& entry = audios->At(i);
+          ui::MediaStreamAudio audio;
+          audio.language = json::Str(&entry, "language");
+          audio.codecName = json::Str(&entry, "codec_name");
+          audio.profile = json::Str(&entry, "profile");
+          audio.channelLayout = json::Str(&entry, "channel_layout");
+          audio.sampleRate = textField(&entry, "sample_rate");
+          audio.bps = textField(&entry, "bps");
+          audio.hasChannels = present(&entry, "channels");
+          audio.channels = json::Int(&entry, "channels");
+          audio.isDefault = json::Int(&entry, "is_default") == 1;
+          streams.audioStreams.push_back(std::move(audio));
+        }
+      }
+      if (subtitles && subtitles->IsArray())
+      {
+        streams.subtitleStreams.reserve(subtitles->Size());
+        for (size_t i = 0; i < subtitles->Size(); ++i)
+        {
+          auto const& entry = subtitles->At(i);
+          ui::MediaStreamSubtitle subtitle;
+          subtitle.language = json::Str(&entry, "language");
+          subtitle.codecName = json::Str(&entry, "codec_name");
+          subtitle.isDefault = json::Int(&entry, "is_default") == 1;
+          subtitle.isForced = json::Int(&entry, "forced") == 1;
+          subtitle.isExternal = json::Int(&entry, "is_external") == 1;
+          streams.subtitleStreams.push_back(std::move(subtitle));
+        }
+      }
       if (files && files->IsArray() && files->Size() > 0)
       {
         // 文件按 `guid` 匹配过滤键；匹配不到退回 files[0]（单文件的老服务端照旧）。
