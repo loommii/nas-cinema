@@ -1043,8 +1043,9 @@ void TestVodApi()
               play.durationSec == 7200,
           "play/info 会话字段（上报用）");
     Check(play.parentGuid == "s1", "play/info parent_guid（选集 tab 判据）");
-    Check(play.type == "Episode" && play.skipOpeningSec == 90 && play.skipEndingSec == 45,
-          "play/info type + play_config（片头/片尾跳过）");
+    Check(play.type == "Episode" && play.skipOpeningSec == 90 && play.skipEndingSec == 45 &&
+              play.hasPlayConfig,
+          "play/info type + play_config（片头/片尾跳过 + hasPlayConfig）");
     Check(play.itemTitle == "集名" && play.tvTitle == "剧名" && play.episodeNumber == 3 &&
               play.seasonNumber == 2 && play.numberOfSeasons == 4,
           "play/info item 标题字段（播放页两行）");
@@ -1078,8 +1079,8 @@ void TestVodApi()
     api->GetPlayUrlAsync(request, [&](ui::ApiResult, ui::PlayUrl value) {
       play = std::move(value);
     });
-    Check(play.startMs == 0 && play.durationSec == 7200,
-          "续播夹逼：watched_ts >= duration 时从 0 起");
+    Check(play.startMs == 0 && play.durationSec == 7200 && !play.hasPlayConfig,
+          "续播夹逼：watched_ts >= duration 时从 0 起；play_config 缺失时 hasPlayConfig=false");
     // 恢复默认 handler，后面的用例（收藏计数等）仍按原响应走。
     services.http.handler = defaultHandler;
   }
@@ -1254,6 +1255,26 @@ void TestVodApi()
       Check(body.find("watched") == std::string::npos, "进度上报不带 watched（不覆盖已看）");
       Check(body.find("direct_link_audio_index") == std::string::npos,
             "directLinkAudioIndex<0 时不带该字段");
+    }
+  }
+  {
+    // issue #86：POST play/setConfigByItem，body 字段照官方 PlayConfig（guid 原名、skip_* snake_case）。
+    ui::PlayConfig config;
+    config.guid = "s1";
+    config.skipOpeningSec = 90;
+    config.skipEndingSec = 45;
+    bool done = false;
+    api->SetPlayConfigAsync(config, [&done](ui::ApiResult result) {
+      done = result.transportOk && result.code == 0;
+    });
+    auto const* call = services.http.Find("/v/api/v1/play/setConfigByItem");
+    Check(done && call != nullptr, "片头片尾保存走 POST play/setConfigByItem");
+    if (call)
+    {
+      Check(call->request.method == "POST", "setConfigByItem 是 POST");
+      const std::string& body = call->request.body;
+      Check(body == "{\"guid\":\"s1\",\"skip_opening\":90,\"skip_ending\":45}",
+            "setConfigByItem body（guid/skip_opening/skip_ending）", body);
     }
   }
   {

@@ -4,6 +4,18 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.5.9.0 {#v1-5-9-0}
+
+*2026-12-23* · [下载 NasCinema-1.5.9.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.9.0/NasCinema-1.5.9.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.9.0)
+
+现在可以给剧集设置跳过片头和片尾了。
+
+在播放页控制条里打开「设置」，左栏的「连播/片头片尾」里多出「片头时长」和「片尾时长」两行。打开后可以直接把当前播放时间设为片头，或者把剩余时间设为片尾，也可以自己选一个时长；超过 10 分钟的时间不支持一键设置，需要手动选。
+
+设置好后，这一季的剧集都会按设定自动跳过片头，播到片尾时自动跳过并接着播放下一集，进度条上也会标出片头和片尾的位置。
+
+升级：直接从 1.5.8.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.8.0 {#v1-5-8-0}
 
 *2026-12-23* · [下载 NasCinema-1.5.8.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.8.0/NasCinema-1.5.8.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.8.0)

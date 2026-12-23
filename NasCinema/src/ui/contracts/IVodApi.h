@@ -435,6 +435,9 @@ struct PlayUrl
   // 片尾另需 `>=3`。「继续观看」起点取 `max(ts, skip_opening)`（`C0839bi.y(firstPlay)`）。
   int skipOpeningSec = 0;
   int skipEndingSec = 0;
+  // `play_config` 对象是否存在（官方 `playInfoModel.getPlayConfig() != null`）：
+  // 设置页的「连播/片头片尾」只在 Episode 且对象存在时出现，两个 0 不能代替存在性（issue #86）。
+  bool hasPlayConfig = false;
   // ---- `play/info` 的 `item`：播放页标题两行与结束页名字的唯一来源 ----
   // 官方 `PlayerMediaInfoView.setMediaInfo`（PlayerMediaInfoView.java:55-110）：
   //   剧集：大标题 = tvTitle（剧名），上一行 = [第N季 · ]第N集 · 集名（item.title）；
@@ -573,6 +576,17 @@ struct SubtitleStyle
   int fontScale = 100;   // 90/100/125/150/200（官方 `FontScale` 枚举）
   int marginV = 30;      // 距底部像素（1080p 设计画布）
   int offsetMs = 0;      // 时间偏移，clamp 到 ±60000
+};
+
+// issue #86：`POST /v/api/v1/play/setConfigByItem` 的请求体（官方 `PlayConfig`，
+// `com.trim.base.entity.play.PlayConfig`）：`guid` 传当前内容的 `parent_guid`（季 guid），
+// `skip_opening` / `skip_ending` 单位秒。字段名在 JSON 里是 snake_case（跳过字段用 Gson
+// 注解），`guid` 保持原样。
+struct PlayConfig
+{
+  std::string guid;
+  int skipOpeningSec = 0;
+  int skipEndingSec = 0;
 };
 
 // t108 追加：一次进度上报（`POST /v/api/v1/play/record`，官方 `PlayingRecordParams` 的子集）。
@@ -981,6 +995,9 @@ public:
   virtual void GetPlayUrlAsync(PlayInfoRequest const& request, PlayUrlCallback cb) = 0;
   virtual void SetWatchedAsync(std::string const& guid, bool watched, ResultCallback cb) = 0;
   virtual void SetFavoriteAsync(std::string const& guid, bool favorite, ResultCallback cb) = 0;
+  // issue #86：按条目保存片头/片尾跳过时长（官方 `VB.x`）。成功时 `code==0`；失败按业务错误处理
+  // （屏弹「设置失败」或服务端 msg）。实现方不负责改本地 `PlayUrl`，由调用屏保存成功后自行更新。
+  virtual void SetPlayConfigAsync(PlayConfig const& config, ResultCallback cb) = 0;
   virtual void GetPlayListAsync(CardsCallback cb) = 0;   // 继续观看
   virtual void RemovePlayRecordAsync(std::string const& guid, ResultCallback cb) = 0;
   // t108 追加：播放进度上报（官方每 15 s + 起播/暂停/恢复/seek/退出各一次）。

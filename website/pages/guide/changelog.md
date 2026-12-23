@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.9.0 {#v1-5-9-0}
+
+*2026-12-23* · [Download NasCinema-1.5.9.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.9.0/NasCinema-1.5.9.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.9.0)
+
+You can now set skip intro and skip outro times for TV episodes.
+
+Open the settings page from the playback controls, and under the autoplay section you'll find "Intro length" and "Outro length" rows. You can set the intro to the current playback time or the outro to the time remaining, or pick a length yourself. Times over 10 minutes can't be set from the current position — pick them manually instead.
+
+Once set, episodes in that season skip the intro automatically, jump to the next episode when the outro begins, and the progress bar marks where the intro and outro are.
+
+Upgrade: install directly from 1.5.8.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.8.0 {#v1-5-8-0}
 
 *2026-12-23* · [Download NasCinema-1.5.8.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.8.0/NasCinema-1.5.8.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.8.0)
