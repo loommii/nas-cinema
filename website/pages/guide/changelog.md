@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.8.0 {#v1-5-8-0}
+
+*2026-12-23* · [Download NasCinema-1.5.8.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.8.0/NasCinema-1.5.8.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.8.0)
+
+Cards in the "Continue Watching" row on the home page now support a long-press menu.
+
+A short press still resumes playback as before. Hold A for about 0.8 seconds (or just press X) and a menu opens for that card: remove it from Continue Watching, view the details, play from the start, mark it as watched or unwatched, add or remove it from favorites, or cancel. The favorite and watched entries change their label to match the current state.
+
+On an episode card, "View Details" opens the season it belongs to; on a video file card it opens the folder the file is in; on a movie card it opens the movie's detail page. Live channel cards only show remove, favorite and cancel.
+
+Upgrade: install directly from 1.5.7.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.7.0 {#v1-5-7-0}
 
 *2026-12-23* · [Download NasCinema-1.5.7.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.7.0/NasCinema-1.5.7.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.7.0)
@@ -18,13 +30,13 @@ Upgrade: install directly from 1.5.6.0 — no uninstall needed, servers and acco
 
 *2026-12-23* · [Download NasCinema-1.5.6.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.6.0/NasCinema-1.5.6.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.6.0)
 
-This release reworks the movie, TV show, season and person detail pages: descriptions open in full, and the background behavior now matches the official app.
+This release reworks the movie, TV show, season and person detail pages: descriptions open in full, and the background behavior has been reworked too.
 
 The description on movie, season and person pages can now be selected. Move the focus onto it and press A to open the full text across the screen, with the cover image, title and body laid out cleanly. Scroll with the direction keys, and press B to return with the focus still on the description.
 
 The description dialog on TV show pages uses the same full-screen layout now — the old small panel and its close button are gone.
 
-Detail page backgrounds match the official app: movie and TV show pages show the cover image clearly. It stays bright while the focus is on the description, Play, favorite or watched, and dims when the focus moves to season cards, cast, subtitles or audio options. Season and person pages sit on a blurred cover image.
+Detail page backgrounds are now differentiated: movie and TV show pages show the cover image clearly. It stays bright while the focus is on the description, Play, favorite or watched, and dims when the focus moves to season cards, cast, subtitles or audio options. Season and person pages sit on a blurred cover image.
 
 Movie pages show the title logo when there is one, and fall back to the plain title otherwise. Favorite and unfavorite notices on movie pages now pop up the same way as on TV show pages; a failed favorite also shows a notice and puts the heart back.
 
@@ -84,7 +96,7 @@ Upgrade: install directly from 1.5.1.0 — no uninstall needed, servers and acco
 
 *2026-12-20* · [Download NasCinema-1.5.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.1.0/NasCinema-1.5.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.1.0)
 
-This release mainly fixes a few interaction issues on the accounts page, with gestures and hints now aligned with the official app.
+This release mainly fixes a few interaction issues on the accounts page, and unifies the gestures and hints along the way.
 
 Previously, selecting another account first opened a box saying "Remove account" even though the intent was to switch accounts. Now selecting another account switches to it directly, with no extra layer.
 

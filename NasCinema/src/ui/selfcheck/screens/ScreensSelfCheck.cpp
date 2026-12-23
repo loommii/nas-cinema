@@ -44,6 +44,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,14 @@ int g_streamCalls = 0;
 std::vector<PlayRecordReport> g_reports;
 // t108：SetWatchedAsync 的 guid 记录（区分「详情页手动标记」与「播放器播完自动标记」）。
 std::vector<std::pair<std::string, bool>> g_watchedCalls;
+// issue #85：续播卡长按菜单夹具（0 = 默认两张卡；1 = 电影/剧集/视频/直播四张，覆盖菜单分支）。
+int g_continueFixture = 0;
+std::vector<std::pair<std::string, bool>> g_favoriteCalls;
+std::vector<std::string> g_removedRecords;
+bool g_failNextRemoveRecord = false;
+// issue #85：ReportPlayRecordAsync 写 ts=0 的条目（「从头播放」清续播点）；GetPlayUrlAsync 见到
+// 这些 guid 就当服务端续播点已是 0，返回 startMs=0。
+std::set<std::string> g_resetStartGuids;
 // 延迟 SetWatched 回包：模拟用户已退出结束页、item/watched 的成功回包才到。
 bool g_deferSetWatched = false;
 std::vector<std::function<void()>> g_watchedPending;
@@ -264,6 +273,8 @@ void ResetVodCalls()
   g_streamCalls = 0;
   g_reports.clear();
   g_watchedCalls.clear();
+  g_favoriteCalls.clear();
+  g_removedRecords.clear();
   g_qualityCalls = 0;
   g_playStreams.clear();
   g_qualityResets.clear();
@@ -1559,7 +1570,9 @@ public:
     }
     PlayUrl url;
     url.url = "http://stub-host:5667/media/range/" + guid;
-    url.startMs = g_playStartMs >= 0 ? g_playStartMs : (g_zeroResume ? 0 : 682000);
+    url.startMs = g_resetStartGuids.count(guid) != 0
+                      ? 0
+                      : (g_playStartMs >= 0 ? g_playStartMs : (g_zeroResume ? 0 : 682000));
     // t108：进度上报的会话字段（与真实 play/info 回包同源）。
     url.mediaGuid =
         g_playInfoMediaGuidOverride.empty() ? "media-" + guid : g_playInfoMediaGuidOverride;
@@ -1625,8 +1638,9 @@ public:
     }
     deliver();
   }
-  void SetFavoriteAsync(std::string const&, bool, ResultCallback cb) override
+  void SetFavoriteAsync(std::string const& guid, bool favorite, ResultCallback cb) override
   {
+    g_favoriteCalls.emplace_back(guid, favorite);
     ApiResult result;
     result.transportOk = true;
     result.code = 0;
@@ -1641,19 +1655,49 @@ public:
   void GetPlayListAsync(CardsCallback cb) override
   {
     if (g_holdVod) return;
+    if (g_continueFixture == 1)
+    {
+      auto movie = MakeCard("cont-movie", "继续观看 1");
+      movie.type = "Movie";
+      movie.favorite = true;
+      movie.mediaGuid = "media-cont-movie";
+      auto episode = MakeCard("cont-ep", "测试剧名");
+      episode.type = "Episode";
+      episode.parentGuid = "test-season-1";
+      episode.mediaGuid = "media-cont-ep";
+      auto video = MakeCard("cont-video", "目录视频");
+      video.type = "Video";
+      video.parentGuid = "test-folder";
+      video.mediaGuid = "media-cont-video";
+      auto live = MakeCard("cont-live", "直播频道");
+      live.type = "LiveChannel";
+      if (cb) cb(ApiResult{true, 0, {}, false}, {movie, episode, video, live});
+      return;
+    }
     MediaCard first = MakeCard("continue-1", "继续观看 1");
     MediaCard second = MakeCard("continue-2", "继续观看 2");
     if (cb) cb(ApiResult{true, 0, {}, false}, {first, second});
   }
-  void RemovePlayRecordAsync(std::string const&, ResultCallback cb) override
+  void RemovePlayRecordAsync(std::string const& guid, ResultCallback cb) override
   {
-    if (cb) cb(ApiResult{true, 0, {}, false});
+    g_removedRecords.push_back(guid);
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    result.dataTrue = true;
+    if (g_failNextRemoveRecord)
+    {
+      g_failNextRemoveRecord = false;
+      result.code = 5001;
+    }
+    if (cb) cb(result);
   }
   // t108：记录进度上报（屏内节拍器 → IVodApi），供播放用例断言「起播立即发 / 暂停发 /
   // seek 发 / 退出补发 / 播完只发一次 item/watched」。
   void ReportPlayRecordAsync(PlayRecordReport const& report, ResultCallback cb) override
   {
     g_reports.push_back(report);
+    if (report.ts == 0 && !report.itemGuid.empty()) g_resetStartGuids.insert(report.itemGuid);
     ApiResult result;
     result.transportOk = true;
     result.code = 0;
@@ -2299,8 +2343,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.7.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.7.0"; }
+  // 值与清单当前版本一致（1.5.8.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.8.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -9993,6 +10037,416 @@ int main()
     g_seedSessionToken = savedSeedTokenR;
     g_useUserInfoForTest = savedUserInfoFlagR;
     g_userInfoForTest = savedUserInfoR;
+  }
+
+  // ================= issue #85：续播卡长按菜单（官方 PlayListMenuDialog）=================
+  // 菜单几何/文案/焦点/动作各一条；独立 host，落种子会话（startup 校验通过进 home）。
+  {
+    const std::string savedSeedHost85 = g_seedSessionHost;
+    const std::string savedSeedUser85 = g_seedSessionUser;
+    const std::string savedSeedToken85 = g_seedSessionToken;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "tester";
+    g_seedSessionToken = "seed-token";
+    g_checkTokenMode = 0;
+
+    UiHostImpl h;
+    Check(initHost(h), "issue85：host 初始化");
+    Step(h, input);
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    auto* home = Probe(h);
+    Check(home && home->DebugState().find("continue=2") != std::string::npos,
+          "issue85：首页继续播放行 2 张卡");
+    Check(home && home->DebugState().find("menu=0") != std::string::npos, "issue85：初始无菜单");
+
+    // 长按续播卡（Enter 按住 0.8 s）→ 菜单打开：6 项、标题、焦点首项、504 宽居中。
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    std::printf("  issue85 menu: %s\n", home ? home->DebugState().c_str() : "(null)");
+    Check(home && home->DebugState().find("menu=1") != std::string::npos &&
+              home->DebugState().find("items=remove:从“继续观看”中移除,detail:查看影片详情,"
+                                      "start:从头开始播放,watch:标记为已观看,favorite:收藏,"
+                                      "cancel:取消") != std::string::npos,
+          "issue85：长按打开菜单（六项文案与官方一致）");
+    Check(h.Focus().FocusedId() == "home-menu-remove", "issue85：菜单默认焦点在第一项");
+    {
+      Rect cardRect{};
+      for (auto const& e : h.Focus().Entries())
+        if (e.id == "home-menu-remove") cardRect = e.rect;
+      Check(std::fabs(cardRect.x - (960.0f - 504.0f * 0.5f + 32.0f)) < 0.6f &&
+                std::fabs(cardRect.w - 440.0f) < 0.6f && std::fabs(cardRect.h - 66.0f) < 0.6f,
+            "issue85：菜单卡片宽 504 居中、按钮宽 440 高 66");
+    }
+    RenderPng(h, drawContext, device.Get(), context.Get(), target, L"07b-home-continue-menu.png");
+
+    // 抬手（长按已触发）：不得再补短按起播。
+    releaseKey(Key::Enter);
+    Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue85：长按抬手不触发短按起播");
+
+    // 方向键在菜单内走：DOWN → 查看影片详情；B 关闭菜单并回到原卡片。
+    TapKey(h, input, Key::DPadDown);
+    Check(h.Focus().FocusedId() == "home-menu-detail", "issue85：DOWN → 第二项");
+    TapKey(h, input, Key::DPadUp);
+    Check(h.Focus().FocusedId() == "home-menu-remove", "issue85：UP → 第一项");
+    TapKey(h, input, Key::B);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    Check(home && home->DebugState().find("menu=0") != std::string::npos,
+          "issue85：B 关闭菜单");
+    Check(h.Focus().FocusedId() == "home-c-continue-1", "issue85：关菜单焦点回原续播卡");
+
+    // X 键等价于长按 A（与账号页一致）：续播卡上按 X 直接开菜单，不经过 0.8 s 计时。
+    TapKey(h, input, Key::X);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    Check(home && home->DebugState().find("menu=1") != std::string::npos &&
+              home->DebugState().find("n=6") != std::string::npos,
+          "issue85：按 X 打开续播卡菜单（六项）");
+    Check(h.Focus().FocusedId() == "home-menu-remove", "issue85：X 开菜单默认焦点在第一项");
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue85：按 X 只开菜单不起播");
+    // 菜单已开时再按 X：不重复开、不误关（被菜单吞键分支吸收）。
+    TapKey(h, input, Key::X);
+    Settle(h, input, drawContext, context.Get(), target);
+    Check(home && home->DebugState().find("menu=1") != std::string::npos &&
+              h.Focus().FocusedId() == "home-menu-remove",
+          "issue85：菜单打开时再按 X 无副作用（仍停在第一项）");
+    TapKey(h, input, Key::B);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    Check(home && home->DebugState().find("menu=0") != std::string::npos &&
+              h.Focus().FocusedId() == "home-c-continue-1",
+          "issue85：X 开的菜单 B 可关、焦点回原卡");
+    // 非续播卡焦点（顶栏搜索）按 X：不弹菜单、也不被吞去起播。
+    h.Focus().SetFocusById("home-search");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::X);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    Check(home && home->DebugState().find("menu=0") != std::string::npos &&
+              std::strcmp(h.CurrentScreenName(), "home") == 0,
+          "issue85：非续播卡焦点按 X 不弹菜单");
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+
+    // 短按续播卡仍是起播（不弹菜单）。
+    ResetVodCalls();
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(h, input);
+    Check(std::strcmp(h.CurrentScreenName(), "player") == 0 &&
+              home->DebugState().find("menu=0") != std::string::npos,
+          "issue85：短按续播卡直接起播（不弹菜单）");
+    // 回首页：B 收 HUD → B 退出确认 → 2 秒内再 B 退出。
+    TapKey(h, input, Key::B);
+    Step(h, input);
+    TapKey(h, input, Key::B);
+    Step(h, input);
+    TapKey(h, input, Key::B);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue85：播放页退出回首页");
+
+    // 「查看影片详情」：Movie 续播卡 → 普通详情页。
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::DPadDown);  // remove → detail
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    Check(std::strcmp(h.CurrentScreenName(), "detail") == 0,
+          "issue85：查看影片详情 → Movie 进详情页");
+    TapKey(h, input, Key::B);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+
+    // 「标记为已观看」：SetWatchedAsync(guid, true) + 会话覆盖 + Toast「标记成已观看」。
+    g_watchedCalls.clear();
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    // 焦点 item 顺序：remove → detail → start → watch
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    Check(h.Focus().FocusedId() == "home-menu-watch", "issue85：焦点到「标记为已观看」");
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(h, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls[0].first == "continue-1" &&
+              g_watchedCalls[0].second,
+          "issue85：标记已观看调用 SetWatchedAsync(continue-1, true)");
+    Check(h.ToastVisible() && h.CurrentToast() == L"标记成已观看", "issue85：已看成功 Toast");
+    Check(h.Context().watched.Resolve("continue-1", false),
+          "issue85：会话覆盖层记为已看");
+
+    // 再开菜单：文案变「标记成未观看」（官方切换语义）。
+    Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    home = Probe(h);
+    Check(home && home->DebugState().find("watch:标记成未观看") != std::string::npos,
+          "issue85：已看后续播卡菜单显示「标记成未观看」");
+    // 点「标记成未观看」→ SetWatchedAsync(guid, false)。
+    g_watchedCalls.clear();
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(h, input);
+    Check(g_watchedCalls.size() == 1 && g_watchedCalls[0].first == "continue-1" &&
+              !g_watchedCalls[0].second,
+          "issue85：标记未观看调用 SetWatchedAsync(continue-1, false)");
+    Check(h.ToastVisible() && h.CurrentToast() == L"标记成未观看", "issue85：未看成功 Toast");
+
+    // 收藏：第一次点 → SetFavoriteAsync(continue-1, true) + Toast「收藏成功」；再开 → 文案「取消收藏」。
+    g_favoriteCalls.clear();
+    Settle(h, input, drawContext, context.Get(), target);
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    Check(h.Focus().FocusedId() == "home-menu-favorite", "issue85：焦点到「收藏」");
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(h, input);
+    Check(g_favoriteCalls.size() == 1 && g_favoriteCalls[0].first == "continue-1" &&
+              g_favoriteCalls[0].second,
+          "issue85：收藏调用 SetFavoriteAsync(continue-1, true)");
+    Check(h.ToastVisible() && h.CurrentToast() == L"收藏成功", "issue85：收藏成功 Toast");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    home = Probe(h);
+    Check(home && home->DebugState().find("favorite:取消收藏") != std::string::npos,
+          "issue85：收藏后菜单显示「取消收藏」");
+    // 取消收藏（直接点第五项）。
+    g_favoriteCalls.clear();
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(h, input);
+    Check(g_favoriteCalls.size() == 1 && g_favoriteCalls[0].first == "continue-1" &&
+              !g_favoriteCalls[0].second,
+          "issue85：取消收藏调用 SetFavoriteAsync(continue-1, false)");
+    Check(h.ToastVisible() && h.CurrentToast() == L"取消收藏成功", "issue85：取消收藏 Toast");
+
+    // 「取消」项：直接关菜单、不调接口。
+    ResetVodCalls();
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    for (int i = 0; i < 5; ++i) TapKey(h, input, Key::DPadDown);
+    Check(h.Focus().FocusedId() == "home-menu-cancel", "issue85：焦点到「取消」");
+    TapKey(h, input, Key::Enter);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    Check(home && home->DebugState().find("menu=0") != std::string::npos &&
+              g_watchedCalls.empty() && g_favoriteCalls.empty() && g_removedRecords.empty() &&
+              std::strcmp(h.CurrentScreenName(), "home") == 0,
+          "issue85：取消关菜单、不调接口、留在首页");
+
+    // 「从“继续观看”中移除」：删 continue-1 → 卡片从列表消失（剩 1 张）。
+    g_removedRecords.clear();
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    Check(h.Focus().FocusedId() == "home-menu-remove", "issue85：移除项默认焦点");
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    Settle(h, input, drawContext, context.Get(), target);
+    home = Probe(h);
+    std::printf("  issue85 after remove: %s\n", home ? home->DebugState().c_str() : "(null)");
+    Check(g_removedRecords.size() == 1 && g_removedRecords[0] == "continue-1",
+          "issue85：移除调用 RemovePlayRecordAsync(continue-1)");
+    Check(home && home->DebugState().find("continue=1") != std::string::npos &&
+              home->DebugState().find("menu=0") != std::string::npos,
+          "issue85：移除后剩 1 张、菜单已关");
+    Check(h.Focus().FocusedId() == "home-c-continue-2", "issue85：移除后焦点落到下一张卡");
+
+    // 「从头播放」：POST play/record ts=0（清服务端续播点）→ 成功后起播，startMs=0。
+    g_resetStartGuids.clear();
+    ResetVodCalls();
+    h.Focus().SetFocusById("home-c-continue-2");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::DPadDown);  // remove → detail
+    TapKey(h, input, Key::DPadDown);  // detail → start
+    Check(h.Focus().FocusedId() == "home-menu-start", "issue85：焦点到「从头开始播放」");
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    Check(!g_reports.empty() && g_reports.back().itemGuid == "continue-2" &&
+              g_reports.back().ts == 0,
+          "issue85：从头播放先上报 play/record ts=0");
+    Check(std::strcmp(h.CurrentScreenName(), "player") == 0, "issue85：从头播放成功后进播放页");
+    {
+      auto* pp = Probe(h);
+      Check(pp && pp->DebugState().find(" start=0 ") != std::string::npos &&
+                pp->DebugState().find("resume=0") != std::string::npos,
+            "issue85：从头播放 startMs=0、不弹续播提示条");
+    }
+    TapKey(h, input, Key::B);
+    Step(h, input);
+    TapKey(h, input, Key::B);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+
+    // 从「继续播放」清续播点后 `play/info` 回 startMs=0：不弹续播提示条、从 0 起。
+    // （续播卡短按/长按起播走的是同一入口；这里验证「清零点 → 起播」链路本身。）
+    {
+      g_resetStartGuids.insert("continue-2");
+      ScreenParams sp;
+      sp.guid = "continue-2";
+      sp.title = "继续观看 2";
+      h.Nav().Push("player", std::move(sp));
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      auto* pp = Probe(h);
+      Check(pp && pp->DebugState().find(" start=0 ") != std::string::npos &&
+                pp->DebugState().find("resume=0") != std::string::npos,
+            "issue85：清续播点后起播 start=0、不弹续播提示条");
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      g_resetStartGuids.erase("continue-2");
+    }
+
+    // 剧集/视频/直播续播卡的菜单分支：剧集 查看详情→季详情（parentGuid）；直播隐藏三项。
+    g_continueFixture = 1;
+    h.Nav().Replace("home", ScreenParams{});
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue85 夹具：重进首页（4 张续播卡）");
+    home = Probe(h);
+    Check(home && home->DebugState().find("continue=4") != std::string::npos,
+          "issue85 夹具：continue=4");
+    // 剧集卡（cont-ep）菜单 → 查看详情 → 季详情。
+    h.Focus().SetFocusById("home-c-cont-ep");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    auto* seasonProbe = Probe(h);
+    Check(std::strcmp(h.CurrentScreenName(), "detail-season") == 0 && seasonProbe &&
+              seasonProbe->DebugState().find("guid=test-season-1") != std::string::npos,
+          "issue85：Episode 续播卡查看详情 → 季详情（parent_guid）");
+    TapKey(h, input, Key::B);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+
+    // 视频卡（cont-video，parentGuid=目录）→ 查看详情 → 目录页。
+    h.Focus().SetFocusById("home-c-cont-video");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    TapKey(h, input, Key::DPadDown);
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    auto* folderProbe = Probe(h);
+    Check(std::strcmp(h.CurrentScreenName(), "library") == 0 && folderProbe &&
+              folderProbe->DebugState().find("folder=1") != std::string::npos,
+          "issue85：Video 续播卡查看详情 → 目录页（parent_guid）");
+    TapKey(h, input, Key::B);
+    for (int i = 0; i < 5; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+
+    // 直播卡（cont-live）：菜单只有 3 项（移除/收藏/取消），无详情/从头/已看。
+    h.Focus().SetFocusById("home-c-cont-live");
+    Settle(h, input, drawContext, context.Get(), target);
+    holdDown(Key::Enter);
+    Step(h, input, 0.016);
+    Step(h, input, 0.8);
+    Settle(h, input, drawContext, context.Get(), target);
+    releaseKey(Key::Enter);
+    Step(h, input);
+    home = Probe(h);
+    std::printf("  issue85 live menu: %s\n", home ? home->DebugState().c_str() : "(null)");
+    Check(home && home->DebugState().find("items=remove:从“继续观看”中移除,favorite:收藏,"
+                                          "cancel:取消") != std::string::npos,
+          "issue85：直播续播卡菜单隐藏详情/从头/已看三项");
+    Check(h.Focus().FocusedId() == "home-menu-remove", "issue85：直播菜单焦点在第一项");
+    // 直播菜单高 417（官方 LiveChannel 分支）：卡片 y = (1080-417)/2。
+    {
+      Rect first{};
+      for (auto const& e : h.Focus().Entries())
+        if (e.id == "home-menu-remove") first = e.rect;
+      const float cardY = (1080.0f - 417.0f) * 0.5f;
+      Check(std::fabs(first.y - (cardY + 48.0f + 42.0f + 43.0f)) < 0.6f,
+            "issue85：直播菜单按 417 高居中（官方 f()=417）");
+    }
+    TapKey(h, input, Key::B);
+    Settle(h, input, drawContext, context.Get(), target);
+    g_continueFixture = 0;
+
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHost85;
+    g_seedSessionUser = savedSeedUser85;
+    g_seedSessionToken = savedSeedToken85;
   }
 
   // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。

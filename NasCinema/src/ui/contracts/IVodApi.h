@@ -221,6 +221,12 @@ struct MediaCard            // 作品墙/列表卡片
   // issue #62：库卡平铺标志（mediadb/list 的 view_type == 1，官方 `MediaAlbumModel.isTiled()`）。
   // 库根排序字段强制规则（非 IPTV 且非平铺 → sort_title）要用，从首页库卡传进列表页。
   bool tiled = false;
+  // issue #85：续播卡长按菜单（官方 `PlayListMenuDialog` 读 `PlayListItemModel` 的这三个字段）。
+  // `parentGuid`：Episode = 所属季（查看详情走季页）；Video = 所属目录 guid（非空走目录页）。
+  // `favorite`：`is_favorite == 1`，决定菜单显示「收藏 / 取消收藏」。
+  std::string parentGuid;
+  bool favorite = false;
+  std::string mediaGuid;  // `media_guid`：「从头播放」重置播放记录（play/record ts=0）带上
 };
 
 struct MediaSection          // 首页分区（推荐/最近/库）

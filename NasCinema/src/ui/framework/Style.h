@@ -29,6 +29,8 @@ inline constexpr Color bgTabDefault = Color::FromBytes(0x2F, 0x30, 0x35, 0xCC);
 inline constexpr Color bgTabFocus = Color::FromBytes(0xFF, 0xFF, 0xFF);
 // 官方 `bg_pop` #FF2F3035：排序/布局弹窗与设置浮层底色。
 inline constexpr Color popBg = Color::FromBytes(0x2F, 0x30, 0x35);
+// 官方 `btn_default` #B2525459：深底上的胶囊/菜单按钮常态底色（续播卡长按菜单、播放信息关闭胶囊等）。
+inline constexpr Color btnDefault = Color::FromBytes(0x52, 0x54, 0x59, 0xB2);
 // 品牌蓝 #FF3374DB（官方 colors.xml `brand_default`）：筛选标签选中态的文字色。
 inline constexpr Color textBrand = Color::FromBytes(0x33, 0x74, 0xDB);
 inline constexpr Color btnDefaultDim = Color::FromBytes(0x23, 0x25, 0x2B);
