@@ -172,6 +172,9 @@ ui::MediaCard MakePlayRecordCard(PlayRecord const& record, std::string const& ba
     card.progressPercent =
         std::max(0, std::min(100, record.ts * 100 / record.duration));
   card.type = record.type;
+  card.parentGuid = record.parentGuid;
+  card.favorite = record.favorite;
+  card.mediaGuid = record.mediaGuid;
   card.resolutions = record.resolutions;
   card.watched = record.watched;
   card.seasonNumber = record.seasonNumber;

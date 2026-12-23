@@ -276,6 +276,8 @@ PlayRecord MapPlayRecord(ui::IJsonValue const& object)
   record.favorite = FirstFlag(&object, {"is_favorite", "favorite"});
   record.type = json::Str(&object, "type");
   record.tvTitle = json::Str(&object, "tv_title");
+  record.parentGuid = json::Str(&object, "parent_guid");
+  record.mediaGuid = json::Str(&object, "media_guid");
   record.seasonNumber = json::Int(&object, "season_number");
   record.episodeNumber = json::Int(&object, "episode_number");
   record.numberOfEpisodes = json::Int(&object, "local_number_of_episodes");

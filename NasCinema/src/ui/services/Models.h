@@ -123,6 +123,8 @@ struct PlayRecord
   // 标题对 Episode 用 tv_title（`GA.onBindViewHolder`）。
   std::string type;
   std::string tvTitle;
+  std::string parentGuid; // issue #85：`parent_guid`（Episode → 季 guid；Video → 目录 guid）
+  std::string mediaGuid;  // issue #85：`media_guid`
   std::vector<std::string> resolutions;
   int seasonNumber = 0;
   int episodeNumber = 0;

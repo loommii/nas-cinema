@@ -632,10 +632,12 @@ void TestModels()
   {
     auto records = ui::services::ParseJson(
         "[{\"guid\":\"c1\",\"title\":\"继续看\",\"poster\":\"/c.webp\",\"ts\":123,"
-        "\"watched\":1,\"is_favorite\":1}]");
+        "\"watched\":1,\"is_favorite\":1,\"parent_guid\":\"s1\",\"media_guid\":\"m1\"}]");
     auto mapped = ui::services::MapPlayRecords(records.get());
     Check(mapped.size() == 1 && mapped[0].ts == 123 && mapped[0].watched && mapped[0].favorite,
           "播放记录");
+    Check(mapped.size() == 1 && mapped[0].parentGuid == "s1" && mapped[0].mediaGuid == "m1",
+          "播放记录：issue #85 parent_guid / media_guid 映射（菜单跳转与从头播放用）");
   }
   {
     auto libraries = ui::services::ParseJson("[{\"guid\":\"lib1\",\"title\":\"电影库\"}]");

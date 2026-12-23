@@ -7,6 +7,7 @@
 #include "ui/framework/Animator.h"
 #include "ui/framework/Focus.h"
 #include "ui/framework/FocusZoom.h"
+#include "ui/framework/LongPressGesture.h"
 #include "ui/framework/RenderFrame.h"
 #include "ui/framework/ScrollAnim.h"
 #include "ui/framework/Navigation.h"
@@ -15,6 +16,7 @@
 #include "ui/screens/AssetView.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/CardRouter.h"
+#include "ui/screens/DetailCommon.h"
 #include "ui/screens/Skeleton.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
@@ -117,6 +119,72 @@ struct CardSlot
   int cardIndex = 0;
 };
 
+// ---- issue #85：续播卡长按菜单（官方 `PlayListMenuDialog` + `dialog_play_list_menu.xml`）----
+// 504 宽居中、圆角 48、底 bg_pop #2F3035 + 1dp #26FFFFFF 描边；左右内边距 32 → 按钮宽 440。
+// 标题 32sp 粗体、marginTop 48；按钮 28sp 粗体、常态底 btn_default #B2525459 / 聚焦白底、
+// 文字常态 text_title / 聚焦 text_prose_fix，聚焦 1.04 放大（O4.a：120ms Decelerate）。
+// 高度与间距逐项抄 XML：66/66/68/68/68/66，按钮下边距 16/16/16/16/32/32。
+// 官方 Dialog 窗口高度 f() = 663（非直播）/ 417（直播）dp：XML 根布局写死的 565 只是不含
+// 取消按钮（初始 gone）的和，打开时取消项可见，卡片高度按实际可见项累计。
+enum class MenuAction
+{
+  Remove,
+  Detail,
+  PlayFromStart,
+  Watch,
+  Favorite,
+  Cancel,
+};
+
+struct MenuButtonSpec
+{
+  MenuAction action;
+  char const* id;
+  float height;
+  float marginBottom;
+};
+
+inline constexpr MenuButtonSpec kMenuButtons[] = {
+    {MenuAction::Remove, "home-menu-remove", 66.0f, 16.0f},
+    {MenuAction::Detail, "home-menu-detail", 66.0f, 16.0f},
+    {MenuAction::PlayFromStart, "home-menu-start", 68.0f, 16.0f},
+    {MenuAction::Watch, "home-menu-watch", 68.0f, 16.0f},
+    {MenuAction::Favorite, "home-menu-favorite", 68.0f, 32.0f},
+    {MenuAction::Cancel, "home-menu-cancel", 66.0f, 32.0f},
+};
+inline constexpr float kMenuWidth = 504.0f;
+inline constexpr float kMenuPadX = 32.0f;
+inline constexpr float kMenuTitleTop = 48.0f;
+inline constexpr float kMenuTitleH = 42.0f;      // 32sp 粗体单行行盒（官方 wrap_content，约 42）
+inline constexpr float kMenuTitleToButtons = 43.0f;
+inline constexpr float kMenuRadius = 48.0f;
+inline constexpr float kMenuButtonRadius = 16.0f;
+inline constexpr float kMenuButtonText = 28.0f;
+inline constexpr float kMenuTitleText = 32.0f;
+inline constexpr char const* kMenuModalId = "home-continue-menu";
+
+struct MenuRow
+{
+  MenuAction action = MenuAction::Cancel;
+  std::string id;
+  std::wstring label;
+  Rect rect{};
+};
+
+inline std::string MenuActionKey(MenuAction action)
+{
+  switch (action)
+  {
+  case MenuAction::Remove: return "remove";
+  case MenuAction::Detail: return "detail";
+  case MenuAction::PlayFromStart: return "start";
+  case MenuAction::Watch: return "watch";
+  case MenuAction::Favorite: return "favorite";
+  case MenuAction::Cancel: return "cancel";
+  }
+  return "?";
+}
+
 class HomeScreen final : public Screen, public ScreenProbe
 {
 public:
@@ -131,6 +199,7 @@ public:
     m_rows.clear();
     m_slots.clear();
     m_continue.clear();
+    m_favoriteOverlay.clear();
     m_libraries.clear();
     m_itemsByLib.clear();
     m_pendingRows.clear();
@@ -143,6 +212,13 @@ public:
     m_posterFailed.clear();
     m_error.clear();
     m_toast.clear();
+    m_press.Reset();
+    m_menuOpen = false;
+    m_menuCard = MediaCard{};
+    m_menuTitle.clear();
+    m_menuRows.clear();
+    m_menuRect = Rect{};
+    m_menuTitleRect = Rect{};
     m_vscroll = ScrollAnim{};
     // issue #70：进入首页直接聚焦顶栏「搜索」按钮，让用户一眼看到当前选中项
     // （官方是 1×1 的不可见 `temp_focus_view` 占位，用户要按方向键才知道焦点在哪）。
@@ -158,6 +234,15 @@ public:
     (void)ctx;
     if (m_token) m_token->alive = false;
     ++m_epoch;
+    // 菜单占着模态作用域：离屏（ResetRoot/Replace 等不经过 OnBack 的路径）必须弹掉，
+    // 否则下一屏的焦点会被残留的模态层挡住。
+    if (m_menuOpen)
+    {
+      m_menuOpen = false;
+      m_menuRows.clear();
+      Host().Focus().PopModal();
+    }
+    m_press.Reset();
     // 本屏实例会留在导航栈里，OnLeave 已让这一批的回调全部作废；把还没回来的库塞回队列，
     // 否则返回首页后这些行永远空着（官方 viewModel 活得比页面久，没这个问题）。
     for (auto it = m_batchRows.rbegin(); it != m_batchRows.rend(); ++it)
@@ -218,6 +303,7 @@ public:
         if (!token->alive || epoch != m_epoch) return;
         if (!result.transportOk || result.code != 0) return;
         m_continue = std::move(cards);
+        m_favoriteOverlay.clear();  // 新回包是权威值
         RebuildRows();
         FnTv::Log("UI 首页：返回刷新继续播放 %zu", m_continue.size());
       });
@@ -254,6 +340,17 @@ public:
       m_toastSeconds += dtSeconds;
       if (m_toastSeconds > 3.0) m_toast.clear();
     }
+    // 续播卡长按：按住计时由帧 dt 推进（LongPressGesture），到点立即打开菜单（不等抬手）。
+    if (!m_menuOpen && m_press.Frame(dtSeconds))
+    {
+      const std::string target = m_press.Target();
+      const int index = ContinueCardIndexFromFocusId(target);
+      if (index >= 0)
+      {
+        FnTv::Log("UI 首页：长按续播卡 %s → 打开菜单", target.c_str());
+        OpenMenu(index);
+      }
+    }
 
     // 滚动目标跟随焦点：横向把聚焦卡摆到 960、竖向把聚焦行摆到 540（官方两个 LayoutManager 的
     // `requestChildRectangleOnScreen` 就是这两条）。
@@ -272,6 +369,7 @@ public:
       cardIndex = slot.cardIndex;
       break;
     }
+    if (m_menuOpen) return;  // 菜单打开时底页不滚动（官方 Dialog 是独立窗口）
     if (rowIndex >= 0 && rowIndex < static_cast<int>(m_rows.size()) && !m_rows.empty())
     {
       HomeRow& row = m_rows[static_cast<size_t>(rowIndex)];
@@ -288,6 +386,86 @@ public:
     m_vscroll.Step(m_uiClock);
 
     MaybeLoadMoreRows();
+  }
+
+  // issue #85：续播卡长按菜单与焦点系统。
+  // A/Enter 的短按/长按互斥由 LongPressGesture 统一（与账号页、播放页字幕删除同一套）：
+  // KeyDown 必须先消费，否则宿主当帧 ActivateFocus 直接起播、长按永远走不到。
+  // 菜单打开后新的 A/Enter 不归手势（canStart=false → None），交给宿主激活模态项；
+  // 但上一次长按的抬手 KeyUp 仍喂给手势复位（否则下一次按压会被当成「还按着」吞掉）。
+  // X 键是「长按 A 开菜单」的等价快捷入口（与账号页 X=长按 A 同款约定，官方无 X 手势）。
+  bool OnInput(ScreenContext& ctx, InputEvent const& ev) override
+  {
+    if (ev.key == Key::A || ev.key == Key::Enter)
+    {
+      const std::string& focused = Host().Focus().FocusedId();
+      const bool canStart = !m_menuOpen && ContinueCardIndexFromFocusId(focused) >= 0;
+      const LongPressGesture::Action action = m_press.OnInput(ev, canStart, focused);
+      switch (action)
+      {
+      case LongPressGesture::Action::None:
+        return false;  // 交给宿主（菜单项激活 / 非续播卡的默认激活）
+      case LongPressGesture::Action::Swallowed:
+        return true;
+      case LongPressGesture::Action::Tap:
+      {
+        // 按下时锁定的卡片仍是当前焦点才短按起播（按住期间焦点变了不误触发别的卡）。
+        const std::string target = m_press.Target();
+        if (!m_menuOpen && Host().Focus().FocusedId() == target)
+        {
+          const int index = ContinueCardIndexFromFocusId(target);
+          if (index >= 0) PlayContinueCard(m_continue[static_cast<size_t>(index)]);
+        }
+        return true;
+      }
+      }
+    }
+    // X 只对续播卡打开菜单（其余焦点不吞，避免抢走别的屏/控件的 X 语义）；
+    // 菜单已打开时 X 落到下面的吞键分支，不会重复开或误关。
+    if (!m_menuOpen && ev.kind == InputKind::KeyDown && ev.key == Key::X)
+    {
+      const std::string& focused = Host().Focus().FocusedId();
+      const int index = ContinueCardIndexFromFocusId(focused);
+      if (index >= 0)
+      {
+        FnTv::Log("UI 首页：按 X 续播卡 %s → 打开菜单", focused.c_str());
+        // 若此时 A 还按着（长按计时中），先复位手势，免得菜单关掉后那次抬手又触发短按/长按。
+        m_press.Reset();
+        OpenMenu(index);
+        return true;
+      }
+      return false;
+    }
+    // 菜单打开时方向键交给焦点系统（模态作用域里只有菜单项）；B 交给宿主走 OnBack 关菜单；
+    // 其余键（X/Y/Menu…）吞掉。
+    if (m_menuOpen && ev.kind != InputKind::KeyUp)
+    {
+      switch (ev.key)
+      {
+      case Key::DPadUp:
+      case Key::DPadDown:
+      case Key::LeftThumbUp:
+      case Key::LeftThumbDown:
+      case Key::Up:
+      case Key::Down:
+      case Key::B:
+      case Key::Escape:
+      case Key::Backspace:
+        return false;
+      default:
+        return true;
+      }
+    }
+    (void)ctx;
+    return false;
+  }
+
+  bool OnBack(ScreenContext& ctx) override
+  {
+    (void)ctx;
+    if (!m_menuOpen) return false;
+    CloseMenu();
+    return true;
   }
 
   void Layout(ScreenContext&, TextMetrics& tm, Size) override
@@ -333,6 +511,8 @@ public:
     {
       Host().Focus().Add("home-retry", m_retryRect, true, [this]() { Reload(); }, {}, -1.0f);
     }
+    // 菜单项属于模态作用域（AddModal）：必须在 PushModal 之后注册；高亮与放大跟 Focus 走。
+    if (m_menuOpen) LayoutMenu();
   }
 
   void Render(ScreenContext&, RenderFrame& rf) override
@@ -402,21 +582,44 @@ public:
       TextStyle text = Text(28.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
       dc.DrawText(m_toast, toast, text);
     }
+
+    if (m_menuOpen) DrawMenu(dc);
   }
 
   std::string DebugState() const override
   {
-    return "rows=" + std::to_string(m_rows.size()) + " libraries=" +
-           std::to_string(m_libraries.size()) + " continue=" + std::to_string(m_continue.size()) +
-           " posters=" + std::to_string(m_posters.size()) +
-           " scorePref=" + (m_badges.score ? "1" : "0") +
-           " watchedPref=" + (m_badges.watched ? "1" : "0") +
-           " resolutionPref=" + (m_badges.resolution ? "1" : "0") +
-           " vscroll=" + std::to_string(static_cast<int>(m_vscroll.value)) +
-           " tokgen=" + std::to_string(m_epoch) +
-           " postinflight=" + std::to_string(m_posterInFlight.size()) +
-           " error=" + (m_error.empty() ? "0" : "1") +
-           " loading=" + (m_loading ? "1" : "0");
+    std::string state = "rows=" + std::to_string(m_rows.size()) + " libraries=" +
+                        std::to_string(m_libraries.size()) +
+                        " continue=" + std::to_string(m_continue.size()) +
+                        " posters=" + std::to_string(m_posters.size()) +
+                        " scorePref=" + (m_badges.score ? "1" : "0") +
+                        " watchedPref=" + (m_badges.watched ? "1" : "0") +
+                        " resolutionPref=" + (m_badges.resolution ? "1" : "0") +
+                        " vscroll=" + std::to_string(static_cast<int>(m_vscroll.value)) +
+                        " tokgen=" + std::to_string(m_epoch) +
+                        " postinflight=" + std::to_string(m_posterInFlight.size()) +
+                        " error=" + (m_error.empty() ? "0" : "1") +
+                        " loading=" + (m_loading ? "1" : "0");
+    if (m_menuOpen)
+    {
+      state += " menu=1 guid=" + m_menuCard.guid + " title=" + Narrow(m_menuTitle) +
+               " n=" + std::to_string(m_menuRows.size()) + " items=";
+      for (size_t i = 0; i < m_menuRows.size(); ++i)
+      {
+        if (i != 0) state += ",";
+        state += MenuActionKey(m_menuRows[i].action) + ":" + Narrow(m_menuRows[i].label);
+      }
+      state += " rect=" + std::to_string(static_cast<int>(m_menuRect.x)) + "," +
+               std::to_string(static_cast<int>(m_menuRect.y)) + "," +
+               std::to_string(static_cast<int>(m_menuRect.w)) + "," +
+               std::to_string(static_cast<int>(m_menuRect.h));
+    }
+    else
+    {
+      state += " menu=0 armed=" + std::string(m_press.Active() ? "1" : "0") +
+               " longfired=" + std::string(m_press.LongFired() ? "1" : "0");
+    }
+    return state;
   }
 
 private:
@@ -631,6 +834,7 @@ private:
         if (result.transportOk && result.code == 0)
         {
           m_continue = cards;
+          m_favoriteOverlay.clear();
           RebuildRows();
         }
       });
@@ -820,6 +1024,7 @@ private:
   {
     m_rows.clear();
     m_continue.clear();
+    m_favoriteOverlay.clear();
     m_libraries.clear();
     m_itemsByLib.clear();
     m_pendingRows.clear();
@@ -914,6 +1119,358 @@ private:
       Host().Nav().Push("player", std::move(params));
     else
       OpenMediaCard(Host(), card);
+  }
+
+  // ---------------- issue #85：续播卡长按菜单（官方 `PlayListMenuDialog`）----------------
+
+  // Focus id `home-c-<guid>` → `m_continue` 下标（-1 = 不是续播卡）。
+  // 只在「继续播放」行存在时成立：行是 `m_rows[0]`（`RebuildRows` 的顺序）。
+  int ContinueCardIndexFromFocusId(std::string const& focusId) const
+  {
+    static constexpr std::string_view kPrefix = "home-c-";
+    if (focusId.rfind(kPrefix, 0) != 0) return -1;
+    if (m_rows.empty() || m_rows[0].kind != HomeRow::Kind::Continue) return -1;
+    const std::string guid = focusId.substr(kPrefix.size());
+    for (size_t i = 0; i < m_continue.size(); ++i)
+      if (m_continue[i].guid == guid) return static_cast<int>(i);
+    return -1;
+  }
+
+  // 打开菜单：锁定卡片、推模态作用域、焦点落第一项（官方 PlayListMenuDialog 的第一个
+  // 可聚焦项 tv_play_move =「从“继续观看”中移除」）。
+  void OpenMenu(int index)
+  {
+    if (index < 0 || index >= static_cast<int>(m_continue.size()) || m_menuOpen) return;
+    m_menuOpen = true;
+    m_menuCard = m_continue[static_cast<size_t>(index)];
+    m_menuTitle = Wide(m_menuCard.title);
+    m_menuRows.clear();
+    BuildMenuRows();
+    // 打开者（卡片）的焦点 id 记在模态作用域里：PopModal 时恢复，卡片被移除时另说。
+    Host().Focus().PushModal(kMenuModalId);
+    const std::string cardFocusId = "home-c-" + m_menuCard.guid;
+    Host().Focus().SetFocusById(m_menuRows.empty() ? cardFocusId : m_menuRows.front().id);
+  }
+
+  void CloseMenu()
+  {
+    if (!m_menuOpen) return;
+    m_menuOpen = false;
+    m_menuRows.clear();
+    m_menuRect = Rect{};
+    m_menuTitleRect = Rect{};
+    Host().Focus().PopModal();
+  }
+
+  // 菜单文案与可见项（官方 `PlayListMenuDialog.j()`）：
+  //   标题：Episode 用 `tv_title`（续播卡标题本来就是它），其余用 `title`；
+  //   「标记成未观看 / 标记为已观看」按当前 watched 切换（官方 mark_unwatched / menu_mark_watched）；
+  //   「取消收藏 / 收藏」按 isFavorite 切换（cancel_collection / menu_collect）；
+  //   LiveChannel 只保留「从“继续观看”中移除 / 收藏|取消收藏 / 取消」（详情/从头/已看隐藏）。
+  // 状态读取：watched 走会话覆盖层（详情页/播放页刚改过的值及时反映），favorite 用卡片字段。
+  void BuildMenuRows()
+  {
+    const bool live = m_menuCard.type == "LiveChannel";
+    const bool watched = Host().Context().watched.Resolve(m_menuCard.guid, m_menuCard.watched);
+    const bool favorite = ResolveFavorite(m_menuCard.guid, m_menuCard.favorite);
+    for (auto const& spec : kMenuButtons)
+    {
+      if (live && (spec.action == MenuAction::Detail || spec.action == MenuAction::PlayFromStart ||
+                   spec.action == MenuAction::Watch))
+        continue;
+      MenuRow row;
+      row.action = spec.action;
+      row.id = spec.id;
+      switch (spec.action)
+      {
+      case MenuAction::Remove: row.label = L"从“继续观看”中移除"; break;
+      case MenuAction::Detail: row.label = L"查看影片详情"; break;
+      case MenuAction::PlayFromStart: row.label = L"从头开始播放"; break;
+      case MenuAction::Watch: row.label = watched ? L"标记成未观看" : L"标记为已观看"; break;
+      case MenuAction::Favorite: row.label = favorite ? L"取消收藏" : L"收藏"; break;
+      case MenuAction::Cancel: row.label = L"取消"; break;
+      }
+      m_menuRows.push_back(std::move(row));
+    }
+  }
+
+  // 收藏状态：本屏没有独立的收藏覆盖层（官方靠 EventBus `movie_favorite` 刷新首页卡），
+  // 所以菜单打开期间改过的值先记在 `m_favoriteOverlay`（`guid → favorite`），下次打开同一张卡
+  // 或重拉继续播放时生效；重拉继续播放后清空（服务端回包是权威值）。
+  bool ResolveFavorite(std::string const& guid, bool fallback) const
+  {
+    auto it = m_favoriteOverlay.find(guid);
+    return it == m_favoriteOverlay.end() ? fallback : it->second;
+  }
+
+  // 弹窗卡片几何（官方 dialog_play_list_menu.xml，1080p 下 1dp = 1px）：
+  //   宽 504，水平居中；Dialog 窗口高 f() = 663（非直播）/ 417（直播），gravity=Center。
+  //   左右 padding 32 → 按钮宽 440；标题 marginTop 48、32sp 粗体单行盒 42；标题→按钮 43；
+  //   每个按钮按下边距串下去：66/16、66/16、68/16、68/16、68/32、取消 66/32 ——
+  //   全项合计 48+42+43+82+82+84+84+100+98 = 663，正好是官方窗口高；直播隐藏详情/从头/
+  //   已看三项后内容高 413，窗口高 417（官方 f() 的 LiveChannel 分支）。
+  void LayoutMenu()
+  {
+    const bool live = m_menuCard.type == "LiveChannel";
+    const float cardH = live ? 417.0f : 663.0f;
+    const float cardX = (kDesignWidth - kMenuWidth) * 0.5f;
+    const float cardY = (kDesignHeight - cardH) * 0.5f;
+    m_menuRect = Rect{cardX, cardY, kMenuWidth, cardH};
+    m_menuTitleRect = Rect{cardX + kMenuPadX, cardY + kMenuTitleTop, kMenuWidth - 2.0f * kMenuPadX,
+                           kMenuTitleH};
+    float y = cardY + kMenuTitleTop + kMenuTitleH + kMenuTitleToButtons;
+    const float btnX = cardX + kMenuPadX;
+    const float btnW = kMenuWidth - 2.0f * kMenuPadX;
+    for (auto& row : m_menuRows)
+    {
+      float h = 66.0f;
+      float mb = 16.0f;
+      for (auto const& spec : kMenuButtons)
+      {
+        if (spec.action != row.action) continue;
+        h = spec.height;
+        mb = spec.marginBottom;
+        break;
+      }
+      row.rect = Rect{btnX, y, btnW, h};
+      y += h + mb;
+    }
+    // 注册模态焦点项：激活回调只拷贝动作（回调里关菜单会清空 m_menuRows）。
+    for (auto const& row : m_menuRows)
+    {
+      const MenuAction action = row.action;
+      Host().Focus().AddModal(row.id, row.rect, true, [this, action]() { OnMenuAction(action); },
+                              {}, -1.0f, {}, false, style::focusZoomXXSmall, ZoomTiming::ListCard);
+    }
+  }
+
+  // 菜单绘制：全屏 50% 黑遮罩（Dialog 默认 dimAmount 0.5）→ 504 宽的圆角 48 卡片
+  // （bg_pop + 1dp border_border_1）→ 32sp 粗体标题 → 纵向按钮（常态 btn_default #B2525459 /
+  // 聚焦白底，圆角 16，28sp 粗体，常态字 text_title / 聚焦字 text_prose_fix，聚焦放大 1.04）。
+  void DrawMenu(IDrawContext& dc)
+  {
+    dc.FillRect(Rect{0.0f, 0.0f, kDesignWidth, kDesignHeight}, color::scrim);
+    if (m_menuRect.IsEmpty()) return;
+    dc.FillRoundedRect(m_menuRect, kMenuRadius, style::popBg);
+    dc.StrokeRoundedRect(m_menuRect, kMenuRadius, 1.0f, style::borderBorder1);
+    TextStyle title = Text(kMenuTitleText, style::textTitle, style::weightBold, HAlign::Center,
+                           VAlign::Middle);
+    dc.DrawText(m_menuTitle, m_menuTitleRect, title);
+    for (auto const& row : m_menuRows)
+    {
+      const bool focused = Host().Focus().IsFocused(row.id);
+      FocusZoomScope zoom(dc, Host().Focus(), row.id, row.rect);
+      dc.FillRoundedRect(row.rect, kMenuButtonRadius,
+                         focused ? style::bgTabFocus : style::btnDefault);
+      TextStyle text = Text(kMenuButtonText, focused ? style::textProseFix : style::textTitle,
+                            style::weightBold, HAlign::Center, VAlign::Middle);
+      dc.DrawText(row.label, row.rect, text);
+    }
+  }
+
+  void OnMenuAction(MenuAction action)
+  {
+    // 关闭菜单后执行动作：焦点由 PopModal 恢复回卡片（卡片被移除时由调用方重指）。
+    const MediaCard card = m_menuCard;
+    CloseMenu();
+    switch (action)
+    {
+    case MenuAction::Remove: RemoveContinueCard(card); break;
+    case MenuAction::Detail: OpenContinueDetail(card); break;
+    case MenuAction::PlayFromStart: PlayContinueFromStart(card); break;
+    case MenuAction::Watch: ToggleContinueWatched(card); break;
+    case MenuAction::Favorite: ToggleContinueFavorite(card); break;
+    case MenuAction::Cancel:
+    default: break;
+    }
+  }
+
+  // 从“继续观看”中移除：`DELETE play/record` 成功后把卡片从 m_continue 摘掉并重建行
+  // （官方 `C0910cb` 的 case 6：本地 remove → 空列表时把行清空）。失败不摘（保持原样）。
+  void RemoveContinueCard(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = card.guid;
+    int removedIndex = -1;
+    for (size_t i = 0; i < m_continue.size(); ++i)
+      if (m_continue[i].guid == guid) { removedIndex = static_cast<int>(i); break; }
+    Host().Context().vod.RemovePlayRecordAsync(
+        guid, [this, queue, token, epoch, guid, removedIndex](ApiResult result) {
+          queue->Post(0, [this, token, epoch, guid, removedIndex, result]() {
+            if (!token->alive || epoch != m_epoch) return;
+            if (!result.transportOk || result.code != 0)
+            {
+              // 官方 `C0637Yf(15)`：移除失败的 onFail 是空的（静默），卡片保持原样。
+              FnTv::Log("UI 首页：移除续播记录失败（guid=%s transport=%d code=%d）", guid.c_str(),
+                        result.transportOk ? 1 : 0, result.code);
+              return;
+            }
+            const size_t before = m_continue.size();
+            m_continue.erase(
+                std::remove_if(m_continue.begin(), m_continue.end(),
+                               [&guid](MediaCard const& c) { return c.guid == guid; }),
+                m_continue.end());
+            if (m_continue.size() == before) return;
+            m_favoriteOverlay.erase(guid);
+            FnTv::Log("UI 首页：已从继续播放移除 %s（剩 %zu）", guid.c_str(), m_continue.size());
+            RebuildRows();
+            // 焦点回同位置（被删卡的下一张 / 删的是最后一张则回上一张；空了回顶栏搜索）。
+            if (!m_continue.empty())
+            {
+              const size_t next =
+                  std::min(static_cast<size_t>(std::max(removedIndex, 0)), m_continue.size() - 1);
+              Host().Focus().SetFocusById("home-c-" + m_continue[next].guid);
+            }
+            else
+            {
+              Host().Focus().SetFocusById("home-search");
+            }
+          });
+        });
+  }
+
+  // 查看影片详情（官方 `PlayListMenuDialog` case 0 的 `Yh0.y`）：
+  //   Episode → 季详情（`parent_guid` + type Season）；
+  //   Video 且 `parent_guid` 非空 → 目录页（官方传的标题是 null）；
+  //   Video 无父 / Movie / TV / Season → 对应详情页（`OpenMediaCard` 的既有路由）。
+  void OpenContinueDetail(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    if (card.type == "Episode" && !card.parentGuid.empty())
+    {
+      ScreenParams params;
+      params.guid = card.parentGuid;
+      params.title = card.title;
+      params.type = "Season";
+      Host().Nav().Push("detail-season", std::move(params));
+      return;
+    }
+    if (card.type == "Video" && !card.parentGuid.empty())
+    {
+      ScreenParams params;
+      params.guid = card.parentGuid;
+      params.extra.push_back({"folder", "1"});
+      Host().Nav().Push("library", std::move(params));
+      return;
+    }
+    MediaCard target = card;
+    target.isFolder = false;
+    OpenMediaCard(Host(), target);
+  }
+
+  // 从头播放（官方 case 3）：先 `POST play/record {item_guid, ts:0, media_guid}` 把服务端
+  // 续播点清成 0，成功后起播（`Yh0.x` → 播放页；`play/info` 回来 `watched_ts=0` 就不会
+  // 自动跳转、也不弹续播提示条）。请求失败按官方 `C0637Yf(14)` 静默处理，不起播。
+  void PlayContinueFromStart(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = card.guid;
+    PlayRecordReport report;
+    report.itemGuid = guid;
+    report.ts = 0;
+    report.mediaGuid = card.mediaGuid;
+    // 服务端记录接口对 ts=0 的语义就是「从 0 开始」；`VodApiImpl::ReportPlayRecordAsync`
+    // 无条件写 ts（`writer.Key("ts").Int(report.ts)`），所以这里可以复用同一条上报链路。
+    Host().Context().vod.ReportPlayRecordAsync(report, [this, queue, token, epoch, guid, card](
+                                                           ApiResult result) {
+      queue->Post(0, [this, token, epoch, guid, card, result]() {
+        if (!token->alive || epoch != m_epoch) return;
+        if (!result.transportOk || result.code != 0)
+        {
+          // 官方 `C0637Yf(14)`：失败静默，不提示也不起播。
+          FnTv::Log("UI 首页：从头播放清续播点失败（guid=%s transport=%d code=%d）", guid.c_str(),
+                    result.transportOk ? 1 : 0, result.code);
+          return;
+        }
+        PlayContinueCard(card);
+      });
+    });
+  }
+
+  // 起播续播卡（短按与「从头播放」共用）：入口参数与 `Activate` 的续播分支持平。
+  void PlayContinueCard(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    ScreenParams params;
+    params.guid = card.guid;
+    params.title = card.title;
+    Host().Nav().Push("player", std::move(params));
+  }
+
+  // 标记已看/未看（官方 case 2→vS pswitch_2：`Luo.Y(guid, !watched)` → POST/DELETE item/watched）。
+  // 成功后写会话覆盖层（已看则同步把进度写成 0 墓碑）并弹官方成功 Toast；失败静默。
+  void ToggleContinueWatched(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    const bool want = !Host().Context().watched.Resolve(card.guid, card.watched);
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    ScreenHost* host = &Host();
+    const std::string guid = card.guid;
+    const int progressBefore = Host().Context().watched.Progress(guid);
+    Host().Context().vod.SetWatchedAsync(
+        guid, want, [this, queue, token, epoch, host, guid, want, progressBefore](
+                        ApiResult result) {
+          queue->Post(0, [this, token, epoch, host, guid, want, progressBefore, result]() {
+            if (!result.transportOk || result.code != 0 || !result.dataTrue)
+            {
+              FnTv::Log("UI 首页：已看写入未确认（guid=%s transport=%d code=%d data=%d）",
+                        guid.c_str(), result.transportOk ? 1 : 0, result.code,
+                        result.dataTrue ? 1 : 0);
+              return;
+            }
+            if (token->alive && epoch == m_epoch)
+            {
+              for (auto& c : m_continue)
+                if (c.guid == guid) c.watched = want;
+            }
+            // 会话覆盖层与提示归窗口，不随本屏存活（退出后回首页仍要对）。
+            IWatchedState& watched = host->Context().watched;
+            watched.Set(guid, want);
+            if (want && watched.Progress(guid) == progressBefore) watched.SetProgress(guid, 0);
+            host->ShowToast(want ? detail::kToastMarkWatched : detail::kToastMarkUnwatched);
+          });
+        });
+  }
+
+  // 收藏/取消收藏（官方 case 1→vS pswitch_3：`Luo.W(guid, !favorite)` → PUT/DELETE item/favorite）。
+  // 成功后记会话内覆盖并弹官方成功 Toast（collection_success / cancel_collection_success），
+  // 失败弹 collection_fail；菜单里没有卡片心形，覆盖只影响下次打开菜单的文案。
+  // 与详情页口径一致（官方同时看 data==true）：`SetFavoriteAsync` 在服务层把 data 映射成
+  // `dataTrue`，所以成功判据是 `transportOk && code==0`（失败分支已含 dataTrue==false 之外的 code）。
+  void ToggleContinueFavorite(MediaCard const& card)
+  {
+    if (card.guid.empty()) return;
+    const bool want = !ResolveFavorite(card.guid, card.favorite);
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    MessageQueue* queue = &Host().Messages();
+    ScreenHost* host = &Host();
+    const std::string guid = card.guid;
+    Host().Context().vod.SetFavoriteAsync(
+        guid, want, [this, queue, token, epoch, host, guid, want](ApiResult result) {
+          queue->Post(0, [this, token, epoch, host, guid, want, result]() {
+            if (!result.transportOk || result.code != 0 || !result.dataTrue)
+            {
+              host->ShowToast(detail::kToastCollectFail);
+              return;
+            }
+            if (token->alive && epoch == m_epoch)
+            {
+              m_favoriteOverlay[guid] = want;
+              for (auto& c : m_continue)
+                if (c.guid == guid) c.favorite = want;
+            }
+            host->ShowToast(want ? detail::kToastCollectOk : detail::kToastUncollectOk);
+          });
+        });
   }
 
   // 一个 URL 失败后不能永久钉死。旧实现用只增不减的 `m_requested` 做去重，回调里
@@ -1389,6 +1946,17 @@ private:
   // 只用来算「距目标变化多久」，进度本身不累加，掉帧只影响采样、不影响曲线。
   double m_uiClock = 0.0;
   const Rect m_retryRect{(kDesignWidth - 240.0f) * 0.5f, 580.0f, 240.0f, 64.0f};
+
+  // issue #85：续播卡长按菜单状态（LongPressGesture：短按起播 / 长按到点开菜单）。
+  LongPressGesture m_press;
+  bool m_menuOpen = false;
+  MediaCard m_menuCard;
+  std::wstring m_menuTitle;
+  std::vector<MenuRow> m_menuRows;
+  Rect m_menuRect{};
+  Rect m_menuTitleRect{};
+  // 本屏会话内的收藏覆盖（打开菜单时改过的收藏状态；重拉继续播放后以服务端为准）。
+  std::map<std::string, bool> m_favoriteOverlay;
 };
 
 UI_REGISTER_SCREEN("home", HomeScreen, false);
