@@ -61,6 +61,7 @@ public:
   void GetPlayUrlAsync(PlayInfoRequest const& request, PlayUrlCallback cb) override;
   void SetWatchedAsync(std::string const& guid, bool watched, ResultCallback cb) override;
   void SetFavoriteAsync(std::string const& guid, bool favorite, ResultCallback cb) override;
+  void SetPlayConfigAsync(ui::PlayConfig const& config, ResultCallback cb) override;
   void GetPlayListAsync(CardsCallback cb) override;
   void RemovePlayRecordAsync(std::string const& guid, ResultCallback cb) override;
   void ReportPlayRecordAsync(ui::PlayRecordReport const& report, ResultCallback cb) override;

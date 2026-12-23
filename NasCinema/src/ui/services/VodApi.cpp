@@ -1297,6 +1297,7 @@ void VodApiImpl::GetPlayUrlAsync(ui::PlayInfoRequest const& request, PlayUrlCall
              {
                if (pc->IsObject())
                {
+                 play.hasPlayConfig = true;
                  play.skipOpeningSec = json::Int(pc, "skip_opening");
                  play.skipEndingSec = json::Int(pc, "skip_ending");
                }
@@ -1359,6 +1360,21 @@ void VodApiImpl::SetFavoriteAsync(std::string const& guid, bool favorite, Result
            GuidBody(guid), true, [cb  ](ApiResult response) mutable {
              cb(ToUiResult(response));
            });
+}
+
+void VodApiImpl::SetPlayConfigAsync(ui::PlayConfig const& config, ResultCallback cb)
+{
+  // 官方 `PlayConfig` 的字段是 `guid` / `skip_opening` / `skip_ending`；`skip_*` 是 Gson
+  // `@SerializedName` 的 snake_case，`guid` 保持原名。`guid` 是服务端要求的条目 key
+  // （官方传 `playInfoModel.getParentGUID()`）。
+  JsonWriter writer;
+  writer.BeginObject();
+  writer.Key("guid").String(config.guid);
+  writer.Key("skip_opening").Int(config.skipOpeningSec);
+  writer.Key("skip_ending").Int(config.skipEndingSec);
+  writer.EndObject();
+  SendWith(CurrentBaseUrl(), "POST", "/v/api/v1/play/setConfigByItem", writer.Build(), true,
+           [cb  ](ApiResult response) mutable { cb(ToUiResult(response)); });
 }
 
 void VodApiImpl::GetPlayListAsync(CardsCallback cb)

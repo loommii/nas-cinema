@@ -109,6 +109,10 @@ struct PlayConfigStub
   bool applied = false;
 };
 PlayConfigStub g_playConfigStub;
+// issue #86：SetPlayConfigAsync 请求记录与失败夹具。
+std::vector<PlayConfig> g_playConfigCalls;
+bool g_failNextSetPlayConfig = false;
+std::string g_setPlayConfigError;
 // 让下一次 play/info 不带续播点（startMs=0），验证「片头成为实际起点」的分支。
 bool g_zeroResume = false;
 // 下一次 play/info 的续播点（-1 = 走默认 682 s）；#51 用它从 95% 起播。
@@ -274,6 +278,7 @@ void ResetVodCalls()
   g_reports.clear();
   g_watchedCalls.clear();
   g_favoriteCalls.clear();
+  g_playConfigCalls.clear();
   g_removedRecords.clear();
   g_qualityCalls = 0;
   g_playStreams.clear();
@@ -1590,6 +1595,7 @@ public:
     // 片头/片尾跳过（play_config）：只在用例显式设置时带上，默认不影响既有断言。
     if (g_playConfigStub.skipOpening >= 0 || g_playConfigStub.skipEnding >= 0)
     {
+      url.hasPlayConfig = true;
       url.skipOpeningSec = std::max(0, g_playConfigStub.skipOpening);
       url.skipEndingSec = std::max(0, g_playConfigStub.skipEnding);
       g_playConfigStub.applied = true;
@@ -1649,6 +1655,21 @@ public:
     {
       g_failNextSetFavorite = false;
       result.code = 5001;
+    }
+    if (cb) cb(result);
+  }
+  void SetPlayConfigAsync(PlayConfig const& config, ResultCallback cb) override
+  {
+    g_playConfigCalls.push_back(config);
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    if (g_failNextSetPlayConfig)
+    {
+      g_failNextSetPlayConfig = false;
+      result.code = 5001;
+      result.message = g_setPlayConfigError;
+      g_setPlayConfigError.clear();
     }
     if (cb) cb(result);
   }
@@ -2343,8 +2364,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.8.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.8.0"; }
+  // 值与清单当前版本一致（1.5.9.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.5.9.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -7131,6 +7152,278 @@ int main()
     Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "片尾结束页 B 退出");
     bridge.SetDurationMs(3600000);
     g_playConfigStub = PlayConfigStub{};
+  }
+
+  // issue #86：跳过片头片尾时长设置（play/setConfigByItem + 设置框 + 分秒选择器）。
+  // 先验证条件：电影即使有 play_config 也不出现「跳过片头片尾」两行（官方 Y() 判 Episode）。
+  {
+    g_playConfigStub = PlayConfigStub{10, 0, false};
+    g_playStartMs = 120000;
+    bridge.SetDurationMs(500000);
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* movieProbe = Probe(host);
+    // 电影设置页在第 4 位 tab（非剧集 5 个 tab）；tile 0 不显示（非 Episode/Video）。
+    host.Focus().SetFocusById("player-tab-4");
+    Settle(host, input, drawContext, context.Get(), target);
+    bool hasTrailerRow = false;
+    for (auto const& entry : host.Focus().Entries())
+      if (entry.id.rfind("player-trailer-", 0) == 0) hasTrailerRow = true;
+    Check(!hasTrailerRow && movieProbe &&
+              movieProbe->DebugState().find("haspc=1") != std::string::npos,
+          "片头片尾：电影有 play_config 也不显示设置行（官方 Y() 判 Episode）");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    g_playConfigStub = PlayConfigStub{};
+    g_playStartMs = -1;
+  }
+  {
+    // 剧集 + play_config：设置页右栏多出两行，草稿/校验/选择器/保存/失败全链路。
+    g_playConfigStub = PlayConfigStub{10, 0, false};
+    g_playStartMs = 120000;
+    bridge.SetDurationMs(500000);
+    g_playConfigCalls.clear();
+    ScreenParams params;
+    params.guid = "test-season-1-ep2";
+    params.title = "测试剧 · 测试剧集 2";
+    params.index = 1;
+    params.extra.push_back({"series", "测试剧"});
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* tp = Probe(host);
+    std::printf("  trailer player: %s\n", tp ? tp->DebugState().c_str() : "(null)");
+    Check(tp && tp->DebugState().find("haspc=1") != std::string::npos &&
+              tp->DebugState().find("skipop=10") != std::string::npos,
+          "片头片尾：play/info 的 play_config 已保存（hasPlayConfig + 秒值）");
+    // 抽屉展开：seekbar DOWN → tab 条 → 设置 tab（剧集第 5 位）→ DOWN 进内容（默认 tile=连播 0）。
+    if (tp->DebugState().find("hud=0") != std::string::npos) TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-5");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-set-0",
+          "片头片尾：剧集设置默认 tile=连播（0）");
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-auto-open", "片头片尾：RIGHT 落「自动连播」首行");
+    bool openingRow = false, endingRow = false;
+    for (auto const& entry : host.Focus().Entries())
+    {
+      if (entry.id == "player-trailer-opening") openingRow = true;
+      if (entry.id == "player-trailer-ending") endingRow = true;
+    }
+    Check(openingRow && endingRow, "片头片尾：Episode+play_config 时右栏多出两行");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"86-trailer-settings-rows.png");
+    host.Focus().SetFocusById("player-trailer-opening");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  trailer open: focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                tp ? tp->DebugState().c_str() : "(null)");
+    Check(tp && tp->DebugState().find("trailerdlg=1") != std::string::npos &&
+              tp->DebugState().find("trailerdraft=10/0") != std::string::npos,
+          "片头片尾：打开设置框，草稿回显当前 play_config（10/0）");
+    Check(host.Focus().FocusedId() == "player-trailer-played",
+          "片头片尾：当前时间可用 → 默认焦点落「当前播放时间」行");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"86-trailer-setting.png");
+    // 点「当前播放时间」→ 片头草稿 = 当前已播 120 秒。
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdraft=120/0") != std::string::npos,
+          "片头片尾：「设为片头」把草稿片头设为当前播放秒数");
+    // 自定义 → 分秒选择器：初始 2:0（120 秒），改到 1:30（90 秒）后确定。
+    host.Focus().SetFocusById("player-trailer-custom");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdlg=2") != std::string::npos &&
+              tp->DebugState().find("trailerpick=2:0") != std::string::npos,
+          "片头片尾：自定义进分秒选择器（初始 2:0）");
+    // 分列 UP 减 1 分（2→1），RIGHT 切到秒列，DOWN 加 30 秒（0→30）→ 1:30 = 90 秒。
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 30; ++i) TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  trailer picker: focus=%s %s\n", host.Focus().FocusedId().c_str(),
+                tp ? tp->DebugState().c_str() : "(null)");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"86-trailer-picker.png");
+    Check(host.Focus().FocusedId() == "player-trailer-second" &&
+              tp->DebugState().find("trailerpick=1:30") != std::string::npos,
+          "片头片尾：选择器分列 UP 减 1 分、RIGHT 切到秒列、DOWN 加 30 秒");
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdlg=1") != std::string::npos &&
+              tp->DebugState().find("trailerdraft=90/0") != std::string::npos,
+          "片头片尾：选择器确认写回草稿 90 秒并回设置框");
+    // 重置：立即提交当前字段 0（片尾保持草稿 0），成功不关框。
+    g_playConfigCalls.clear();
+    host.Focus().SetFocusById("player-trailer-reset");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_playConfigCalls.size() == 1 && g_playConfigCalls[0].guid == "test-season-1" &&
+              g_playConfigCalls[0].skipOpeningSec == 0 &&
+              g_playConfigCalls[0].skipEndingSec == 0,
+          "片头片尾：重置提交 {guid=季 guid, skip_opening=0, skip_ending=0}");
+    Check(tp && tp->DebugState().find("trailerdlg=1") != std::string::npos &&
+              host.ToastVisible() && host.CurrentToast() == L"跳过片头设置成功",
+          "片头片尾：重置成功不关框并弹「跳过片头设置成功」");
+    // 确定：草稿 0/0 提交并关框。
+    host.Focus().SetFocusById("player-trailer-confirm");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdlg=0") != std::string::npos &&
+              tp->DebugState().find("skipop=0") != std::string::npos &&
+              tp->DebugState().find("trailerdraft=0/0") != std::string::npos,
+          "片头片尾：确定提交成功关框并就地更新（skipop=0）");
+    // 再开：草稿为新值；自定义设为 1:0，确定 → 保存 60 秒并重算毫秒。
+    host.Focus().SetFocusById("player-trailer-opening");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-trailer-custom");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);  // 2:0 → 1:0
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdraft=60/0") != std::string::npos,
+          "片头片尾：选择器从当前播放秒数起步并改到 60 秒");
+    g_playConfigCalls.clear();
+    host.Focus().SetFocusById("player-trailer-confirm");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_playConfigCalls.size() == 1 && g_playConfigCalls[0].skipOpeningSec == 60 &&
+              tp->DebugState().find("skipop=60") != std::string::npos &&
+              tp->DebugState().find("skipopms=60000") != std::string::npos,
+          "片头片尾：确定提交 60 秒并重算 m_skipOpeningMs");
+    // 片尾弹框：「当前播放剩余时间」行设为片尾（剩余 380 秒），确定后保存。
+    host.Focus().SetFocusById("player-trailer-ending");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("traileropen=0") != std::string::npos &&
+              tp->DebugState().find("traileravailable=1") != std::string::npos,
+          "片头片尾：片尾弹框剩余时间 <= 10 分钟可用");
+    host.Focus().SetFocusById("player-trailer-played");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdraft=60/380") != std::string::npos,
+          "片头片尾：「设为片尾」把草稿片尾设为当前剩余秒数");
+    g_playConfigCalls.clear();
+    host.Focus().SetFocusById("player-trailer-confirm");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(g_playConfigCalls.size() == 1 && g_playConfigCalls[0].skipOpeningSec == 60 &&
+              g_playConfigCalls[0].skipEndingSec == 380 &&
+              tp->DebugState().find("skipend=380") != std::string::npos &&
+              tp->DebugState().find("skipendms=380000") != std::string::npos,
+          "片头片尾：片尾确定保存 60/380 并更新 m_skipEndingMs");
+    // 警告：自定义到 9:59（599 秒）超过片长 500 秒。
+    host.Focus().SetFocusById("player-trailer-ending");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-trailer-custom");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    // 起点 380 秒 = 6:20 → 分列 DOWN 3 次到 9，RIGHT 切秒列，UP 20 次到 0 → 9:00 = 540 秒。
+    for (int i = 0; i < 3; ++i) TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    for (int i = 0; i < 20; ++i) TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp->DebugState().find("trailerpick=9:0") != std::string::npos,
+          "片头片尾：选择器加减能到达 9:0");
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    const bool warned = tp && tp->DebugState().find("trailerwarn=1") != std::string::npos;
+    Check(warned, "片头片尾：草稿超过片长时显示警告");
+    // 失败分支：草稿保留、不关框、toast 服务端文案 /「设置失败」。
+    host.Focus().SetFocusById("player-trailer-confirm");
+    Settle(host, input, drawContext, context.Get(), target);
+    g_failNextSetPlayConfig = true;
+    g_setPlayConfigError = "服务端拒绝";
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdlg=1") != std::string::npos &&
+              host.ToastVisible() && host.CurrentToast() == L"服务端拒绝",
+          "片头片尾：保存失败弹服务端 msg 且不关框");
+    g_failNextSetPlayConfig = true;
+    g_setPlayConfigError.clear();
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.ToastVisible() && host.CurrentToast() == L"设置失败",
+          "片头片尾：失败无 msg 时弹「设置失败」");
+    // B 关框回设置页；B 两次退出播放页。
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(tp && tp->DebugState().find("trailerdlg=0") != std::string::npos,
+          "片头片尾：B 关闭设置框");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    g_playConfigStub = PlayConfigStub{};
+    g_playStartMs = -1;
+    g_failNextSetPlayConfig = false;
+    g_setPlayConfigError.clear();
+    bridge.SetDurationMs(3600000);
+  }
+  {
+    // 进度条片头/片尾标记（官方 `CustomSeekBar` 的 `startMarkerPosition` /
+    // `endMarkerPosition`：`C0839bi.g()/i()` 喂给 seekbar，`onDraw` 在两端位置叠白竖线）。
+    g_playConfigStub = PlayConfigStub{60, 380, false};
+    g_zeroResume = true;
+    bridge.SetDurationMs(500000);
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    EnterScreen("player", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* markerProbe = Probe(host);
+    std::printf("  trailer markers: %s\n",
+                markerProbe ? markerProbe->DebugState().c_str() : "(null)");
+    Check(markerProbe && markerProbe->DebugState().find("skipopms=60000") != std::string::npos &&
+              markerProbe->DebugState().find("skipendms=380000") != std::string::npos,
+          "片头片尾标记：起播后跳过毫秒已就位（60 s / 380 s）");
+    std::vector<uint8_t> markerPixels;
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"86-trailer-markers.png", true, &markerPixels);
+    // track x=80..1840（w=1760）、y=864..880：片头 60/500=0.12 → x≈291；
+    // 片尾起点 (500−380)/500=0.24 → x≈502。白竖线 3px 宽，中心像素取 291 / 502。
+    Check(BrightnessAt(markerPixels, target.width, 291.0f, 872.0f) > 200,
+          "片头片尾标记：进度条上画出片头白竖线");
+    Check(BrightnessAt(markerPixels, target.width, 502.0f, 872.0f) > 200,
+          "片头片尾标记：进度条上画出片尾白竖线");
+    Check(BrightnessAt(markerPixels, target.width, 700.0f, 872.0f) < 200,
+          "片头片尾标记：无标记处不画白线");
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    g_playConfigStub = PlayConfigStub{};
+    g_zeroResume = false;
+    bridge.SetDurationMs(3600000);
   }
 
   // 骨架屏（加载态）：把数据源挂起 → 屏停在 loading → 截「6 列 2 行骨块 + 扫光」。

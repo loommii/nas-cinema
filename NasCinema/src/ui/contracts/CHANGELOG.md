@@ -3,6 +3,15 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-23（播放页「跳过片头片尾」时长设置，issue #86）`IVodApi` / `PlayUrl` 追加（additive）**
+  - `IVodApi` 新增 `PlayConfig{guid, skipOpeningSec, skipEndingSec}` 与纯虚
+    `SetPlayConfigAsync(PlayConfig const&, ResultCallback)` → `POST /v/api/v1/play/setConfigByItem`
+    （官方 `VB.x`，body `{guid, skip_opening, skip_ending}`；`guid` = `play/info` 的 `parent_guid`）。
+    实现方：`ui/services/VodApi`、自测桩 `ScreensSelfCheck::FakeVod` 与 `FrameworkSelfCheck::StubVodApi` 已补齐。
+  - `PlayUrl` 追加 `bool hasPlayConfig = false`：区分 `play_config` 对象存在与缺失（官方判
+    `playInfoModel.getPlayConfig() != null`，旧字段只摊平成两个 0，丢掉了存在性）。
+    实现方：`ui/services/VodApi::GetPlayUrlAsync` 在 `play_config` 为 object 时置真。
+
 - **2026-12-22（Movie / Season / 人物 简介弹窗对齐官方 `dialog_profile`，issue #83）四处 additive 追加**
   - `IDrawContext::FillGradientRect3(r, start, center, end, dir)`：带 0.5 色标的三段线性渐变，
     对应官方 drawable 的 startColor/centerColor/endColor（`bg_details`、`bg_details_trans_deep`）。

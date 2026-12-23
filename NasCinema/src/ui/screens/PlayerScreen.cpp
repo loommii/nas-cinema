@@ -128,6 +128,29 @@ constexpr float kEpisodePadTop = 20.0f;
 constexpr Color kBrandDefault = Color::FromBytes(0x33, 0x74, 0xDB);
 constexpr Color kTabSelectedBg = Color::FromBytes(0x52, 0x54, 0x59, 0xB2);
 constexpr Color kDrawerBorder = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x14);
+// ---- 跳过片头片尾时长设置（官方 `dialog_title_trailer_setting` / `dialog_title_trailer_picker`）----
+// 设置框 800 宽、内边距 44/24/44/32；行高 98（TrimListTile）、按钮 250×68 圆角 40；
+// 选择器 650×204 两列（245×68 胶囊、列距 24、行高 65）。
+// 底色 `bg_subtitle_adjust_size` = `text_prose_fix` #CC101114，1dp `border_border_0` 描边、圆角 16。
+// 警告条 `bg_title_trailer_war_tips` = `brand_default_light` #FF001942、圆角 8；图标/文字 `fn_text_brand` #FF0066FF。
+constexpr float kTrailerDialogW = 800.0f;
+constexpr float kTrailerDialogPadX = 44.0f;
+constexpr float kTrailerDialogPadTop = 24.0f;
+constexpr float kTrailerDialogPadBottom = 32.0f;
+constexpr float kTrailerRowH = 98.0f;
+constexpr float kTrailerBtnW = 250.0f;
+constexpr float kTrailerBtnH = 68.0f;
+constexpr float kTrailerPickerW = 650.0f;
+constexpr float kTrailerPickerH = 204.0f;
+constexpr float kTrailerPickerColW = 245.0f;
+constexpr float kTrailerPickerColGap = 24.0f;
+constexpr float kTrailerPickerItemH = 65.0f;
+constexpr float kTrailerPickerSelectH = 68.0f;
+constexpr int kTrailerMaxSeconds = 600;  // 片头/片尾上限 10 分钟（官方 `> 600` 判不可用）
+constexpr Color kTrailerDialogBg = Color::FromBytes(0x10, 0x11, 0x14, 0xCC);
+constexpr Color kTrailerWarnBg = Color::FromBytes(0x00, 0x19, 0x42);
+constexpr Color kTrailerWarnInk = Color::FromBytes(0x00, 0x66, 0xFF);
+constexpr wchar_t const* kIconAlertCircle = L"\uEABD";  // 官方 `icon_alert_circle`
 
 // ---- 分辨率页（官方 `fragment_resoluion.xml` + `AX.java`）----
 // 左列 2 个 tile（400×80，x=80，首行 y=40、间距 8）；右栏常规列表 `PlayerSelectListView`
@@ -202,6 +225,8 @@ public:
     m_episodeLine.clear();
     m_episodeItemTitle.clear();
     m_episodeNumber = -1;
+    m_seasonNumber = -1;
+    m_playDurationSec = 0;
     // 「选集」的唯一判据是 play/info 的 parent_guid（官方 `C0839bi.s()` → `TT.java:38-41`），
     // 入口参数一概不看。季 guid 只能等回包（见 StartPlayback）：回包到达前抽屉默认落在
     // 「分辨率」，到达后若 parent_guid 非空再切到「选集」。
@@ -248,6 +273,16 @@ public:
     m_endSkipCompleted = false;
     m_skipOpeningMs = 0;
     m_skipEndingMs = 0;
+    m_hasPlayConfig = false;
+    m_skipOpeningSec = 0;
+    m_skipEndingSec = 0;
+    m_trailerDialog = 0;
+    m_trailerIsOpening = true;
+    m_trailerDraftOpening = 0;
+    m_trailerDraftEnding = 0;
+    m_trailerPickerMinute = 0;
+    m_trailerPickerSecond = 0;
+    m_trailerBusy = false;
     m_endCover.reset();
     m_endCoverUrl.clear();
     m_resumeBarVisible = false;
@@ -551,6 +586,10 @@ public:
         m_startMs = url.startMs;
         m_url = url.url;
         m_headers = url.headers;
+        m_hasPlayConfig = url.hasPlayConfig;
+        m_skipOpeningSec = url.skipOpeningSec;
+        m_skipEndingSec = url.skipEndingSec;
+        m_playDurationSec = url.durationSec;
         // 进度上报的会话字段优先用本次请求带上去的值：`play/info` 不持久化，
         // 回包是服务端旧记忆；拿回包写心跳等于把用户刚选的轨覆盖回旧值
         // （官方 `PlayerViewModel.v()` 读的是 `VideoDataController.getSubtitleGuid()`，
@@ -662,6 +701,7 @@ public:
     // 官方判 `item.type`；services 已按「顶层 type → item.type」合并，值等价。
     // 设置页的「连播」tile 可见性也用它（官方 `C0722aR.Q()`：仅 Episode/Video 显示）。
     m_playType = url.type;
+    m_seasonNumber = url.seasonNumber;
     const bool isEpisode = url.type == "Episode";
     const bool isLive = url.type == "LiveChannel";
     // 播放信息面板：官方 `floatInfoView.setVisibility(isOpenPlayDetail() && !isLiveChannel)` ——
@@ -1639,6 +1679,13 @@ public:
       ctx.playback.CloseAsync();
       m_closed = true;
     }
+    // 模态设置框可能还开着就离开/切集：PopModal 与状态一起收，避免残留到下一个会话。
+    if (m_trailerDialog != 0)
+    {
+      m_trailerDialog = 0;
+      m_trailerBusy = false;
+      Host().Focus().PopModal();
+    }
     if (m_token) m_token->alive = false;
     ++m_epoch;
     ++m_epPrefSeq;
@@ -1995,7 +2042,8 @@ public:
       });
     }
 
-    if (m_hudVisible && info.state == PlaybackState::Playing && !m_drawerOpen && !m_seek.Active())
+    if (m_hudVisible && info.state == PlaybackState::Playing && !m_drawerOpen &&
+        !m_seek.Active() && m_trailerDialog == 0)
     {
       m_idleSeconds += dtSeconds;
       if (m_idleSeconds > kHudIdleSeconds)
@@ -2095,6 +2143,11 @@ public:
     if (m_subAddActionOpen)
     {
       LayoutAddSubtitleAction();
+      return;
+    }
+    if (m_trailerDialog != 0)
+    {
+      LayoutTrailerDialog();
       return;
     }
     if (m_nasBrowseOpen)
@@ -2796,6 +2849,10 @@ public:
     return m_playType == "Episode" || m_playType == "Video";
   }
 
+  // 官方 `C0722aR.Y()`：左列 tile 0 在 Episode 且 `play_config != null` 时改叫「连播/片头片尾」，
+  // 右栏在「自动连播」下方多出「跳过片头片尾」提示 + 两行设置入口（issue #86）。
+  bool ShowTitleTrailer() const { return m_playType == "Episode" && m_hasPlayConfig; }
+
   // 已接的设置项：连播（0，仅 Episode/Video 可见）、画面比例（1）、播放信息（2）。
   // 「连播」的运行行为已有（结束页「下个视频」按钮 + 3 秒倒计时自动下一集），
   // 缺的只是这里右栏的设置 UI（自动连播开关 / 片头片尾）。
@@ -2823,9 +2880,16 @@ public:
   {
     const bool showAuto = ShowAutoNextTile();
     const int count = showAuto ? 5 : 4;
-    const float contentH =
-        static_cast<float>(count) * (kDrawerItemH + kDrawerItemGap) - kDrawerItemGap;
-    m_drawerScroll.SetExtents(kDrawerH - 80.0f, contentH);
+    float contentH = static_cast<float>(count) * (kDrawerItemH + kDrawerItemGap) - kDrawerItemGap;
+    // 连播右栏带「跳过片头片尾」时内容比左列高（提示行 + 两行），滚动范围按右栏算，
+    // 否则焦点落到第二行时会被裁掉（issue #86）。
+    if (m_settingsTile == 0 && ShowTitleTrailer())
+    {
+      const float trailerBottom = 96.0f + (kDrawerItemH + kDrawerItemGap) * 2.0f + 36.0f + 36.0f +
+                                  20.0f + (kDrawerItemH + kDrawerItemGap) * 2.0f - kDrawerItemGap;
+      if (trailerBottom > contentH) contentH = trailerBottom;
+    }
+    m_drawerScroll.SetExtents(kDrawerH, contentH);
     int row = 0;
     for (int i = 0; i < 5; ++i)
     {
@@ -2854,6 +2918,17 @@ public:
                     [this]() { SelectAutoNext(true); });
       AddDrawerItem("player-auto-close", 520.0f, 96.0f + (kDrawerItemH + kDrawerItemGap),
                     1320.0f, kDrawerItemH, [this]() { SelectAutoNext(false); });
+      // 官方 `fragment_play_setting.xml` 的 `list_view_title_trailer_hint`（marginTop 36、28sp）
+      // + `list_view_title_trailer`（marginTop 20、行高 80、间距 8）：两行「片头时长 / 片尾时长」。
+      if (ShowTitleTrailer())
+      {
+        const float hintTop = 96.0f + (kDrawerItemH + kDrawerItemGap) * 2.0f + 36.0f;
+        const float listTop = hintTop + 36.0f + 20.0f;
+        AddDrawerItem("player-trailer-opening", 520.0f, listTop, 1320.0f, kDrawerItemH,
+                      [this]() { OpenTrailerSetting(true); });
+        AddDrawerItem("player-trailer-ending", 520.0f, listTop + (kDrawerItemH + kDrawerItemGap),
+                      1320.0f, kDrawerItemH, [this]() { OpenTrailerSetting(false); });
+      }
     }
     if (m_settingsTile == 1)
     {
@@ -2907,6 +2982,501 @@ public:
                                                   std::to_string(value));
     Host().Context().playback.SetAspectRatio(value);
     FnTv::Log("UI 播放：画面比例 -> %d（已落盘 player_aspect_%s）", value, m_guid.c_str());
+  }
+
+  // ---------------- issue #86：跳过片头片尾时长设置（官方 `TitleTrailerSettingDialog`）----------------
+  // 官方用两个 Dialog + 共享可变 `PlayConfig` + 事件总线（`O20`/`G10` + `notifyDataSetChanged`）
+  // 在设置框、分秒选择器和右栏列表之间同步。这里用同一份值类型草稿 + 每帧从成员重算：
+  //   · `m_trailerDialog`：0 关 / 1 设置框 / 2 分秒选择器（单一模态作用域，切换时只换状态）；
+  //   · 警告、灰态、时长文案都是草稿的纯函数，保存成功后改成员即可，下一帧自动刷新。
+
+  int TrailerDurationSec() const
+  {
+    // 官方 `TitleTrailerSettingDialog.j()` / `C0839bi.c()`：播放器时长优先，回包未到时用
+    // play/info 的 item.duration 兜底。
+    if (m_durationMs > 0) return static_cast<int>(m_durationMs / 1000);
+    return m_playDurationSec;
+  }
+
+  static std::wstring TrailerFmtDuration(int seconds)
+  {
+    if (seconds < 0) seconds = 0;
+    const int h = seconds / 3600;
+    const int m = (seconds % 3600) / 60;
+    const int sec = seconds % 60;
+    if (h > 0)
+      return std::to_wstring(h) + L" 小时 " + std::to_wstring(m) + L" 分 " +
+             std::to_wstring(sec) + L" 秒";
+    if (m > 0) return std::to_wstring(m) + L" 分 " + std::to_wstring(sec) + L" 秒";
+    // 官方 `TitleTrailerSettingDialog.k()` 的 else 分支也用 `_m_s`（「0 分 S 秒」）。
+    return std::to_wstring(m) + L" 分 " + std::to_wstring(sec) + L" 秒";
+  }
+
+  // 当前设置框是否可把「当前时间」一键写进草稿：片头看已播、片尾看剩余，均 <= 10 分钟
+  // （官方 `TitleTrailerSettingDialog.k()` 的 `z`）。
+  bool TrailerPlayedAvailable() const
+  {
+    const int dur = TrailerDurationSec();
+    const int pos = std::max(0, static_cast<int>(m_positionMs / 1000));
+    if (m_trailerIsOpening) return pos <= kTrailerMaxSeconds;
+    return dur - pos <= kTrailerMaxSeconds;
+  }
+
+  // 官方 `TitleTrailerSettingDialog.l(PlayConfig)` 的两条警告：单条超过片长 / 片头+片尾超过片长。
+  wchar_t const* TrailerWarnText() const
+  {
+    const int dur = TrailerDurationSec();
+    if (dur <= 0) return nullptr;
+    if (m_trailerIsOpening)
+    {
+      if (m_trailerDraftOpening > dur) return L"超过视频时长";
+    }
+    else if (m_trailerDraftEnding > dur)
+    {
+      return L"超过视频时长";
+    }
+    if (m_trailerDraftEnding + m_trailerDraftOpening > dur) return L"片头片尾相加超过视频时长";
+    return nullptr;
+  }
+
+  std::wstring TrailerPlayedTitle() const
+  {
+    const int dur = TrailerDurationSec();
+    const int pos = std::max(0, static_cast<int>(m_positionMs / 1000));
+    if (m_trailerIsOpening) return L"当前播放时间：" + TrailerFmtDuration(pos);
+    return L"当前播放剩余时间：" + TrailerFmtDuration(std::max(0, dur - pos));
+  }
+
+  // 官方 `CH.onShow` 的 `movie_title_effect_range`：`《 剧名 》`，Episode 再补「第 N 季」
+  // （<0 未知季 / ==0 特别篇 / >0 第 N 季）。
+  std::wstring TrailerEffectText() const
+  {
+    std::wstring tv = m_seriesTitle.empty() ? m_title : Wide(m_seriesTitle);
+    std::wstring out = L"生效范围: 《 " + tv + L" 》";
+    if (m_playType == "Episode")
+    {
+      out += L"\t";
+      if (m_seasonNumber < 0)
+        out += L"未知季";
+      else if (m_seasonNumber == 0)
+        out += L"特别篇";
+      else
+        out += L"第 " + std::to_wstring(m_seasonNumber) + L" 季";
+    }
+    return out;
+  }
+
+  void OpenTrailerSetting(bool isOpening)
+  {
+    if (m_trailerDialog != 0) return;
+    m_trailerDialog = 1;
+    m_trailerIsOpening = isOpening;
+    m_trailerDraftOpening = m_skipOpeningSec;
+    m_trailerDraftEnding = m_skipEndingSec;
+    m_trailerBusy = false;
+    Host().Focus().PushModal("player-trailer");
+    // 官方 onShow：当前时间可用 → 落「当前播放时间」行，否则落「自定义」。
+    Host().Focus().SetFocusById(TrailerPlayedAvailable() ? "player-trailer-played"
+                                                         : "player-trailer-custom");
+    FnTv::Log("UI 播放：打开片头片尾设置（%s）草稿 %d/%d", isOpening ? "片头" : "片尾",
+              m_trailerDraftOpening, m_trailerDraftEnding);
+  }
+
+  void CloseTrailerSetting()
+  {
+    if (m_trailerDialog != 1) return;
+    m_trailerDialog = 0;
+    Host().Focus().PopModal();
+  }
+
+  void ClickTrailerPlayed()
+  {
+    if (!TrailerPlayedAvailable())
+    {
+      Host().ShowToast(m_trailerIsOpening ? L"不支持超过 10 分钟的片头"
+                                          : L"不支持超过 10 分钟的片尾");
+      return;
+    }
+    const int dur = TrailerDurationSec();
+    const int pos = std::max(0, static_cast<int>(m_positionMs / 1000));
+    if (m_trailerIsOpening)
+      m_trailerDraftOpening = pos;
+    else
+      m_trailerDraftEnding = std::max(0, dur - pos);
+  }
+
+  // 点「自定义」：进分秒选择器。官方先算一个初始秒数：草稿为 0 时，片头取当前已播、片尾取
+  // 当前剩余（均须 < 10 分钟），否则从 0 开始（`TitleTrailerSettingDialog.onClick` 的 i）。
+  void OpenTrailerPicker()
+  {
+    if (m_trailerDialog != 1) return;
+    const int dur = TrailerDurationSec();
+    const int pos = std::max(0, static_cast<int>(m_positionMs / 1000));
+    const int cur = m_trailerIsOpening ? m_trailerDraftOpening : m_trailerDraftEnding;
+    int total = cur;
+    if (total <= 0)
+    {
+      if (m_trailerIsOpening)
+        total = pos < kTrailerMaxSeconds ? pos : 0;
+      else
+      {
+        const int remain = dur - pos;
+        total = (remain < kTrailerMaxSeconds) ? std::max(0, remain) : 0;
+      }
+    }
+    total = std::max(0, total);
+    // 官方滚轮分钟列只有 0..9（50 行重复），分钟值按 10 取模（CH.onShow 定位到 252+分）。
+    m_trailerPickerMinute = (total / 60) % 10;
+    m_trailerPickerSecond = total % 60;
+    m_trailerDialog = 2;
+    Host().Focus().SetFocusById("player-trailer-minute");
+    FnTv::Log("UI 播放：片头片尾选择器 %d:%02d", m_trailerPickerMinute, m_trailerPickerSecond);
+  }
+
+  void CloseTrailerPicker()
+  {
+    if (m_trailerDialog != 2) return;
+    // 选择器关闭 = 回到设置框（官方 dismiss → O20 → `titleTrailerSettingDialog.show()`，
+    // onShow 重新决定落点）。
+    m_trailerDialog = 1;
+    Host().Focus().SetFocusById(TrailerPlayedAvailable() ? "player-trailer-played"
+                                                         : "player-trailer-custom");
+  }
+
+  void ConfirmTrailerPicker()
+  {
+    if (m_trailerDialog != 2) return;
+    const int total = m_trailerPickerMinute * 60 + m_trailerPickerSecond;
+    if (m_trailerIsOpening)
+      m_trailerDraftOpening = total;
+    else
+      m_trailerDraftEnding = total;
+    CloseTrailerPicker();
+  }
+
+  void AdjustTrailerPicker(int col, int delta)
+  {
+    if (col == 0)
+      m_trailerPickerMinute = (m_trailerPickerMinute + delta + 10) % 10;
+    else
+      m_trailerPickerSecond = (m_trailerPickerSecond + delta + 60) % 60;
+  }
+
+  // 保存成功后就地更新本会话的 play_config（官方 `C2257s6`：写回全局 `PlayInfoModel`
+  // 的 playConfig，并通知设置页列表刷新；这里重算跳过毫秒，下次片尾/起播即生效）。
+  void ApplySkipConfig()
+  {
+    const int64_t durationMs = static_cast<int64_t>(m_playDurationSec) * 1000;
+    const bool skipValid =
+        durationMs <= 0 ||
+        static_cast<int64_t>(m_skipOpeningSec + m_skipEndingSec) * 1000 <= durationMs - 5000;
+    m_skipOpeningMs =
+        (skipValid && m_skipOpeningSec > 0) ? static_cast<int64_t>(m_skipOpeningSec) * 1000 : 0;
+    m_skipEndingMs =
+        (skipValid && m_skipEndingSec >= 3) ? static_cast<int64_t>(m_skipEndingSec) * 1000 : 0;
+  }
+
+  // 提交草稿（官方 `TitleTrailerSettingDialog.onClick` → `AbstractC2123qb0.c` → `VB.x`）：
+  // `keepDialog` = 重置分支（成功不关框、只刷新）；确定分支成功才关框。
+  // 失败 toast 服务端 msg（空则「设置失败」），草稿保留供用户重试。
+  void SubmitTrailerConfig(bool keepDialog)
+  {
+    if (m_trailerBusy || m_trailerDialog != 1) return;
+    PlayConfig config;
+    config.guid = m_seasonGuid;
+    config.skipOpeningSec = m_trailerDraftOpening;
+    config.skipEndingSec = m_trailerDraftEnding;
+    const bool isOpening = m_trailerIsOpening;
+    auto token = m_token;
+    const unsigned epoch = m_epoch;
+    const std::string guid = m_guid;
+    MessageQueue* queue = &Host().Messages();
+    m_trailerBusy = true;
+    Host().Context().vod.SetPlayConfigAsync(
+        config, [this, queue, token, epoch, guid, config, keepDialog, isOpening](
+                    ApiResult result) {
+          queue->Post(0, [this, token, epoch, guid, config, keepDialog, isOpening, result]() {
+            if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+            m_trailerBusy = false;
+            if (!result.transportOk || result.code != 0)
+            {
+              std::wstring msg = Wide(result.message);
+              if (msg.empty()) msg = L"设置失败";
+              Host().ShowToast(msg);
+              FnTv::Log("UI 播放：保存片头片尾失败（transport=%d code=%d）",
+                        result.transportOk ? 1 : 0, result.code);
+              return;
+            }
+            m_hasPlayConfig = true;
+            m_skipOpeningSec = config.skipOpeningSec;
+            m_skipEndingSec = config.skipEndingSec;
+            ApplySkipConfig();
+            const wchar_t* okText = isOpening ? L"跳过片头设置成功" : L"跳过片尾设置成功";
+            if (!keepDialog) CloseTrailerSetting();
+            Host().ShowToast(okText);
+            FnTv::Log("UI 播放：保存片头片尾 guid=%s opening=%d ending=%d（%s）",
+                      config.guid.c_str(), config.skipOpeningSec, config.skipEndingSec,
+                      keepDialog ? "重置" : "确定");
+          });
+        });
+  }
+
+  struct TrailerSettingLayout
+  {
+    Rect panel{};
+    Rect title{};
+    Rect effect{};
+    Rect warn{};
+    Rect duration{};
+    Rect played{};
+    Rect custom{};
+    Rect reset{};
+    Rect confirm{};
+    bool hasWarn = false;
+  };
+
+  TrailerSettingLayout TrailerLayout() const
+  {
+    TrailerSettingLayout out;
+    const float contentW = kTrailerDialogW - 2.0f * kTrailerDialogPadX;
+    // 高度先按内容链算：title(32sp≈44) → effect(24sp≈34) → border(1, mt24) → [warn(44, mt26)]
+    // → duration(40sp≈56, mt26) → played(98, mt26) → custom(98, mt26) → buttons(68, mt26) → pad32。
+    const wchar_t* warnText = TrailerWarnText();
+    out.hasWarn = warnText != nullptr && *warnText != 0;
+    float y = kTrailerDialogPadTop + 44.0f + 34.0f + 24.0f + 1.0f;
+    if (out.hasWarn) y += 26.0f + 44.0f;
+    y += 26.0f + 56.0f;
+    y += 26.0f + kTrailerRowH;
+    y += 26.0f + kTrailerRowH;
+    y += 26.0f + kTrailerBtnH;
+    const float panelH = y + kTrailerDialogPadBottom;
+    out.panel = Rect{(kDesignWidth - kTrailerDialogW) * 0.5f,
+                     (kDesignHeight - panelH) * 0.5f, kTrailerDialogW, panelH};
+    const float x = out.panel.x + kTrailerDialogPadX;
+    float cy = out.panel.y + kTrailerDialogPadTop;
+    out.title = Rect{x, cy, contentW, 44.0f};
+    cy += 44.0f;
+    out.effect = Rect{x, cy, contentW, 34.0f};
+    cy += 34.0f + 24.0f + 1.0f;
+    if (out.hasWarn)
+    {
+      cy += 26.0f;
+      out.warn = Rect{x, cy, contentW, 44.0f};
+      cy += 44.0f;
+    }
+    cy += 26.0f;
+    out.duration = Rect{x, cy, contentW, 56.0f};
+    cy += 56.0f + 26.0f;
+    out.played = Rect{x, cy, contentW, kTrailerRowH};
+    cy += kTrailerRowH + 26.0f;
+    out.custom = Rect{x, cy, contentW, kTrailerRowH};
+    cy += kTrailerRowH + 26.0f;
+    const float btnX = x + (contentW - (kTrailerBtnW * 2.0f + 12.0f)) * 0.5f;
+    out.reset = Rect{btnX, cy, kTrailerBtnW, kTrailerBtnH};
+    out.confirm = Rect{btnX + kTrailerBtnW + 12.0f, cy, kTrailerBtnW, kTrailerBtnH};
+    return out;
+  }
+
+  // 分秒选择器几何（`dialog_title_trailer_picker.xml`）：650×204 居中、两列 245 宽、列距 24、
+  // 选中带 245×68 垂直居中；行高 65。
+  void TrailerPickerRects(Rect& panel, Rect& minuteCol, Rect& secondCol, Rect& minuteBand,
+                          Rect& secondBand) const
+  {
+    panel = Rect{(kDesignWidth - kTrailerPickerW) * 0.5f,
+                 (kDesignHeight - kTrailerPickerH) * 0.5f, kTrailerPickerW, kTrailerPickerH};
+    const float totalW = kTrailerPickerColW * 2.0f + kTrailerPickerColGap;
+    const float x0 = panel.x + (kTrailerPickerW - totalW) * 0.5f;
+    minuteCol = Rect{x0, panel.y, kTrailerPickerColW, kTrailerPickerH};
+    secondCol = Rect{x0 + kTrailerPickerColW + kTrailerPickerColGap, panel.y, kTrailerPickerColW,
+                     kTrailerPickerH};
+    const float bandY = panel.y + (kTrailerPickerH - kTrailerPickerSelectH) * 0.5f;
+    minuteBand = Rect{minuteCol.x, bandY, kTrailerPickerColW, kTrailerPickerSelectH};
+    secondBand = Rect{secondCol.x, bandY, kTrailerPickerColW, kTrailerPickerSelectH};
+  }
+
+  void LayoutTrailerDialog()
+  {
+    if (m_trailerDialog == 1)
+    {
+      const TrailerSettingLayout L = TrailerLayout();
+      Host().Focus().AddModal("player-trailer-played", L.played, true,
+                              [this]() { ClickTrailerPlayed(); }, {}, -1.0f, {}, false,
+                              style::focusZoomXXSmall, ZoomTiming::Leanback);
+      Host().Focus().AddModal("player-trailer-custom", L.custom, true,
+                              [this]() { OpenTrailerPicker(); }, {}, -1.0f, {}, false,
+                              style::focusZoomXXSmall, ZoomTiming::Leanback);
+      Host().Focus().AddModal("player-trailer-reset", L.reset, true,
+                              [this]() {
+                                // 官方 Reset：只把当前对话框对应的字段写 0（另一项保持草稿值），
+                                // 立即提交、成功不关框。
+                                if (m_trailerIsOpening)
+                                  m_trailerDraftOpening = 0;
+                                else
+                                  m_trailerDraftEnding = 0;
+                                SubmitTrailerConfig(true);
+                              },
+                              {}, -1.0f, {}, false, style::focusZoomXXSmall,
+                              ZoomTiming::Leanback);
+      Host().Focus().AddModal("player-trailer-confirm", L.confirm, true,
+                              [this]() { SubmitTrailerConfig(false); }, {}, -1.0f, {}, false,
+                              style::focusZoomXXSmall, ZoomTiming::Leanback);
+      return;
+    }
+    // 选择器：两列各一个焦点块；上下改值（循环），左右切列（焦点几何），A 确认。
+    Rect panel, minuteCol, secondCol, minuteBand, secondBand;
+    TrailerPickerRects(panel, minuteCol, secondCol, minuteBand, secondBand);
+    auto dirHandler = [this](int col) {
+      return [this, col](Key key) {
+        if (key == Key::DPadUp || key == Key::LeftThumbUp || key == Key::Up)
+        {
+          AdjustTrailerPicker(col, -1);
+          return true;
+        }
+        if (key == Key::DPadDown || key == Key::LeftThumbDown || key == Key::Down)
+        {
+          AdjustTrailerPicker(col, 1);
+          return true;
+        }
+        return false;
+      };
+    };
+    Host().Focus().AddModal(
+        "player-trailer-minute", minuteCol, true, [this]() { ConfirmTrailerPicker(); }, {},
+        -1.0f, {}, false, 1.0f, ZoomTiming::Leanback, dirHandler(0));
+    Host().Focus().AddModal(
+        "player-trailer-second", secondCol, true, [this]() { ConfirmTrailerPicker(); }, {},
+        -1.0f, {}, false, 1.0f, ZoomTiming::Leanback, dirHandler(1));
+  }
+
+  void RenderTrailerDialog(IDrawContext& dc)
+  {
+    // Dialog 默认 dimAmount 0.5（官方 `BaseComponentDialog` 的 `window.setDimAmount`）→ 50% 黑。
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, color::scrim);
+    if (m_trailerDialog == 2)
+    {
+      Rect panel, minuteCol, secondCol, minuteBand, secondBand;
+      TrailerPickerRects(panel, minuteCol, secondCol, minuteBand, secondBand);
+      dc.FillRoundedRect(panel, 16.0f, kTrailerDialogBg);
+      dc.StrokeRoundedRect(panel, 16.0f, 1.0f, style::borderBorder0);
+      const Rect cols[2] = {minuteCol, secondCol};
+      const Rect bands[2] = {minuteBand, secondBand};
+      const wchar_t* units[2] = {L"分", L"秒"};
+      const int values[2] = {m_trailerPickerMinute, m_trailerPickerSecond};
+      const char* ids[2] = {"player-trailer-minute", "player-trailer-second"};
+      const int mods[2] = {10, 60};
+      for (int c = 0; c < 2; ++c)
+      {
+        const bool colFocused = Host().Focus().IsFocused(ids[c]);
+        const Rect& band = bands[c];
+        dc.FillRoundedRect(band, 34.0f,
+                           colFocused ? style::bgTabFocus : Color::FromBytes(0xFF, 0xFF, 0xFF, 0x1A));
+        dc.PushClip(cols[c]);
+        // 滚轮：选中项居中，上下各露出 2 行（行高 65，循环取值）。
+        for (int k = -2; k <= 2; ++k)
+        {
+          const int val = ((values[c] + k) % mods[c] + mods[c]) % mods[c];
+          const float rowCy = band.y + band.h * 0.5f + static_cast<float>(k) * kTrailerPickerItemH;
+          const Rect row{cols[c].x, rowCy - kTrailerPickerItemH * 0.5f, cols[c].w,
+                         kTrailerPickerItemH};
+          if (k == 0)
+          {
+            const Color ink = colFocused ? style::textTitleFix : style::textDesc;
+            TextStyle num = Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
+            TextStyle unit = Text(26.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
+            const std::wstring n = std::to_wstring(val);
+            const Size nSize = dc.MeasureText(n, num);
+            const Size uSize = dc.MeasureText(units[c], unit);
+            const float groupW = nSize.w + 4.0f + uSize.w;
+            const float gx = cols[c].x + (cols[c].w - groupW) * 0.5f;
+            dc.DrawText(n, Rect{gx, row.y, nSize.w + 2.0f, row.h}, num);
+            dc.DrawText(units[c], Rect{gx + nSize.w + 4.0f, row.y, uSize.w + 4.0f, row.h}, unit);
+          }
+          else
+          {
+            TextStyle dim = Text(28.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
+            dc.DrawText(std::to_wstring(val), row, dim);
+          }
+        }
+        dc.PopClip();
+      }
+      return;
+    }
+
+    const TrailerSettingLayout L = TrailerLayout();
+    dc.FillRoundedRect(L.panel, 16.0f, kTrailerDialogBg);
+    dc.StrokeRoundedRect(L.panel, 16.0f, 1.0f, style::borderBorder0);
+    // 标题 32sp text_title；副标题 24sp text_prose。
+    dc.DrawText(m_trailerIsOpening ? L"片头时长" : L"片尾时长", L.title,
+                Text(32.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle));
+    dc.DrawText(TrailerEffectText(), L.effect,
+                Text(24.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Middle));
+    // 分隔线：官方 `title_trailer_setting_border` 1dp `border_border_1`（放在 effect 下方 24）。
+    dc.FillRect(Rect{L.panel.x + kTrailerDialogPadX, L.effect.Bottom() + 24.0f,
+                     L.panel.w - 2.0f * kTrailerDialogPadX, 1.0f},
+                style::borderBorder1);
+    if (L.hasWarn)
+    {
+      dc.FillRoundedRect(L.warn, 8.0f, kTrailerWarnBg);
+      IconStyle warnIcon{32.0f, kTrailerWarnInk};
+      dc.DrawIcon(kIconAlertCircle, Rect{L.warn.x + 16.0f, L.warn.y + (L.warn.h - 32.0f) * 0.5f,
+                                         32.0f, 32.0f},
+                  warnIcon);
+      dc.DrawText(TrailerWarnText(),
+                  Rect{L.warn.x + 16.0f + 32.0f + 6.0f, L.warn.y,
+                       L.warn.w - 54.0f, L.warn.h},
+                  Text(26.0f, kTrailerWarnInk, 400.0f, HAlign::Left, VAlign::Middle));
+    }
+    // 当前设置值（40sp text_prose，居中）：min 分 sec 秒（官方 l() 只取分/秒）。
+    {
+      const int cur = m_trailerIsOpening ? m_trailerDraftOpening : m_trailerDraftEnding;
+      const int m = (cur % 3600) / 60;
+      const int s = cur % 60;
+      const std::wstring dur =
+          std::to_wstring(m) + L" 分 " + std::to_wstring(s) + L" 秒";
+      dc.DrawText(dur, L.duration,
+                  Text(40.0f, color::textProse, 400.0f, HAlign::Center, VAlign::Middle));
+    }
+    // 两行 TrimListTile：当前播放时间/剩余时间（不可用时整体置灰）、自定义。
+    const bool playedOn = Host().Focus().IsFocused("player-trailer-played");
+    const bool playedAvail = TrailerPlayedAvailable();
+    {
+      const Rect& r = L.played;
+      dc.FillRoundedRect(r, 16.0f, playedOn ? style::bgTabFocus : style::fillFill2);
+      const Color ink = playedOn ? (playedAvail ? style::textTitleFix : Color::FromBytes(0x10, 0x11, 0x14, 0x59))
+                                 : (playedAvail ? color::textProse : Color::FromBytes(0xFF, 0xFF, 0xFF, 0x59));
+      dc.DrawText(TrailerPlayedTitle(), Rect{r.x + 36.0f, r.y, r.w - 72.0f - 200.0f, r.h},
+                  Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle));
+      const wchar_t* trailing = m_trailerIsOpening ? L"设为片头" : L"设为片尾";
+      dc.DrawText(trailing, Rect{r.x + 36.0f, r.y, r.w - 72.0f - 32.0f, r.h},
+                  Text(24.0f, ink, 400.0f, HAlign::Right, VAlign::Middle));
+    }
+    {
+      const Rect& r = L.custom;
+      const bool focused = Host().Focus().IsFocused("player-trailer-custom");
+      dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      const Color ink = focused ? style::textTitleFix : color::textProse;
+      dc.DrawText(L"自定义", Rect{r.x + 36.0f, r.y, r.w - 72.0f - 80.0f, r.h},
+                  Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle));
+      IconStyle arrow;
+      arrow.size = 36.0f;
+      arrow.color = ink;
+      dc.DrawIcon(kIconArrowRight,
+                  Rect{r.Right() - 36.0f - 32.0f - 36.0f, r.y + (r.h - 36.0f) * 0.5f, 36.0f,
+                       36.0f},
+                  arrow);
+    }
+    // 底部两枚 250×68 圆角 40 胶囊：重置 / 确定（常态 bg_tab_default #CC2F3035 + text_desc，
+    // 聚焦 text_title #FFFFFF + text_title_fix）。
+    auto drawBtn = [&](Rect const& r, char const* id, wchar_t const* label) {
+      const bool focused = Host().Focus().IsFocused(id);
+      dc.FillRoundedRect(r, 40.0f,
+                         focused ? style::bgTabFocus : style::bgTabDefault);
+      dc.DrawText(label, r,
+                  Text(26.0f, focused ? style::textTitleFix : style::textDesc, 400.0f,
+                       HAlign::Center, VAlign::Middle));
+    };
+    drawBtn(L.reset, "player-trailer-reset", L"重置");
+    drawBtn(L.confirm, "player-trailer-confirm", L"确定");
   }
 
   // 字幕页（官方 `fragment_subtitle.xml` + `C2774y60.java:106-290`）。
@@ -4309,6 +4879,11 @@ public:
       RenderAddSubtitleAction(dc);
       return;
     }
+    if (m_trailerDialog != 0)
+    {
+      RenderTrailerDialog(dc);
+      return;
+    }
     if (m_nasBrowseOpen)
     {
       RenderNasBrowse(dc);
@@ -4406,6 +4981,24 @@ public:
         const float handleCx = track.x + track.w * clamped;
         dc.FillRoundedRect(Rect{handleCx - 14.0f, track.y + 8.0f - 14.0f, 28.0f, 28.0f}, 14.0f,
                            style::textTitle);
+      }
+
+      // 片头/片尾标记：官方 `CustomSeekBar.onDraw` 在进度条上叠两根 3dp 白竖线
+      // （`TrimPlayerView` 由 `C0839bi.g()/i()` 写入 `startMarkerPosition` /
+      // `endMarkerPosition`，0/1 端点不画）；位置 = 片头时长 / 片尾起点。
+      const int64_t barDurationMs =
+          m_durationMs > 0 ? m_durationMs : static_cast<int64_t>(m_playDurationSec) * 1000;
+      if (barDurationMs > 0)
+      {
+        constexpr float kMarkerW = 3.0f;
+        auto drawMarker = [&](int64_t ms) {
+          const float r = static_cast<float>(ms) / static_cast<float>(barDurationMs);
+          if (r <= 0.0f || r >= 1.0f) return;
+          dc.FillRect(Rect{track.x + track.w * r - kMarkerW * 0.5f, track.y, kMarkerW, track.h},
+                      style::textTitle);
+        };
+        if (m_skipOpeningMs > 0) drawMarker(m_skipOpeningMs);
+        if (m_skipEndingMs > 0) drawMarker(barDurationMs - m_skipEndingMs);
       }
 
       TextStyle time = Text(24.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
@@ -4750,6 +5343,7 @@ public:
   void RenderSettingsList(IDrawContext& dc)
   {
     const wchar_t* labels[] = {L"连播", L"画面比例", L"播放信息", L"解码方式", L"高级"};
+    const bool showTitleTrailer = ShowTitleTrailer();
     const bool showAuto = ShowAutoNextTile();
     // 按 Layout 时同样的顺序遍历（隐藏「连播」时第 0 个矩形对应逻辑项 1）；
     // 之后的矩形归右栏（画面比例选项），不在这里画。
@@ -4778,10 +5372,11 @@ public:
                              focused ? style::textTitleFix
                                      : (selected ? kBrandDefault : style::textTitle),
                              400.0f, HAlign::Left, VAlign::Middle);
-      dc.DrawText(labels[i], Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, style);
+      dc.DrawText(i == 0 && showTitleTrailer ? L"连播/片头片尾" : labels[i],
+                  Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, style);
     }
     if (m_settingsTile == 1) RenderAspectList(dc, rect);
-    else if (m_settingsTile == 0) RenderAutoNextList(dc, rect);
+    else if (m_settingsTile == 0) RenderAutoNextList(dc, rect, showTitleTrailer);
     else if (m_settingsTile == 2) RenderInfoSwitchList(dc, rect);
   }
 
@@ -4843,7 +5438,7 @@ public:
   // 连播页（官方 `scroll_view_auto_and_title` + `CS` 的 `PlayerAutoSwitchModel` 分支）：
   // 提示「自动连播」28sp `text_title`（`play_setting_auto_play_hint`，`），
   // 下面「开启 / 关闭」两行，选中 = 当前 `m_autoNext`，样式同其它勾选列表。
-  void RenderAutoNextList(IDrawContext& dc, int start)
+  void RenderAutoNextList(IDrawContext& dc, int start, bool showTitleTrailer = false)
   {
     TextStyle hintStyle = Text(28.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
     dc.DrawText(L"自动连播", Rect{520.0f, m_drawerRect.y + 40.0f, 1320.0f, 36.0f}, hintStyle);
@@ -4867,6 +5462,63 @@ public:
                focused ? style::textTitleFix : (selected ? kBrandDefault : style::textTitle),
                400.0f, HAlign::Left, VAlign::Middle);
       dc.DrawText(labels[i], Rect{r.x + 88.0f, r.y, r.w - 124.0f, r.h}, title);
+    }
+    // 跳过片头片尾区（官方 `list_view_title_trailer_hint` + `list_view_title_trailer`）：
+    // 提示 28sp text_title，下面两行 TrimListTile（行宽同右栏、右侧 trailing 时长/未设置 + 箭头）。
+    if (!showTitleTrailer) return;
+    const float hintTop = 96.0f + (kDrawerItemH + kDrawerItemGap) * 2.0f + 36.0f;
+    dc.DrawText(L"跳过片头片尾",
+                Rect{520.0f, m_drawerRect.y + hintTop - m_drawerScroll.offset, 1320.0f, 36.0f},
+                hintStyle);
+    struct RowSpec
+    {
+      char const* id;
+      wchar_t const* label;
+      int seconds;
+    };
+    const RowSpec specs[2] = {{"player-trailer-opening", L"片头时长", m_skipOpeningSec},
+                              {"player-trailer-ending", L"片尾时长", m_skipEndingSec}};
+    // 右栏条目在 m_drawerItemRects 里的顺序：自动连播两行在前，片头/片尾两行紧随其后。
+    for (size_t i = 0; i < 2; ++i)
+    {
+      if (start + 2 + static_cast<int>(i) >= static_cast<int>(m_drawerItemRects.size())) break;
+      const Rect& r = m_drawerItemRects[static_cast<size_t>(start + 2 + i)];
+      const bool focused = Host().Focus().IsFocused(specs[i].id);
+      dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      const Color ink = focused ? style::textTitleFix : style::textTitle;
+      dc.DrawText(specs[i].label, Rect{r.x + 36.0f, r.y, r.w - 72.0f - 260.0f, r.h},
+                  Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle));
+      // 官方 `CS` 的 trailing：>0 显示「H 小时 M 分 S 秒 / M 分 S 秒 / S 秒」，0 显示「未设置」；
+      // 右侧 36dp 箭头（`player_icon_arrow_right_focus`）。
+      const int sec = specs[i].seconds;
+      std::wstring trailing;
+      if (sec <= 0)
+      {
+        trailing = L"未设置";
+      }
+      else
+      {
+        const int h = sec / 3600;
+        const int m = (sec % 3600) / 60;
+        const int ss = sec % 60;
+        if (h > 0)
+          trailing = std::to_wstring(h) + L" 小时 " + std::to_wstring(m) + L" 分 " +
+                     std::to_wstring(ss) + L" 秒";
+        else if (m > 0)
+          trailing = std::to_wstring(m) + L" 分 " + std::to_wstring(ss) + L" 秒";
+        else
+          trailing = std::to_wstring(ss) + L" 秒";
+      }
+      dc.DrawText(trailing, Rect{r.x + 36.0f, r.y, r.w - 72.0f - 64.0f, r.h},
+                  Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
+                       HAlign::Right, VAlign::Middle));
+      IconStyle arrow;
+      arrow.size = 36.0f;
+      arrow.color = ink;
+      dc.DrawIcon(kIconArrowRight,
+                  Rect{r.Right() - 36.0f - 32.0f - 36.0f, r.y + (r.h - 36.0f) * 0.5f, 36.0f,
+                       36.0f},
+                  arrow);
     }
   }
 
@@ -5572,6 +6224,16 @@ public:
       m_subPress.Reset();  // 按住期间弹出了结束页/错误页：丢弃手势，恢复后不残留按下态
       return false;
     }
+    // 跳过片头片尾设置是模态层：方向键/A/B 归焦点系统与 OnBack（只在选择器里由条目自己消费
+    // 上下键）；这里把屏自己的左右 seek / HUD 唤出拦掉，否则方向键会当成 seek 累计。
+    if (m_trailerDialog != 0)
+    {
+      m_subPress.Reset();
+      if (ev.kind == InputKind::KeyUp || ev.kind == InputKind::KeyDown ||
+          ev.kind == InputKind::Repeat)
+        m_idleSeconds = 0.0;
+      return false;
+    }
     // ---- 长按列表行删除外挂字幕（官方 `AS.java` 的长按 → `SubtitleDeleteDialog`）----
     // 外挂字幕行（`player-subrow-N`，isExternal && !isPgs）上的 A/Enter 走框架统一长按组件
     // （issue #68，与账号页同一套）：KeyDown 先消费并锁定行，帧 dt 推进到 800ms 立即弹删除框，
@@ -5785,6 +6447,16 @@ public:
       CloseAddSubtitleAction();
       return true;
     }
+    // 跳过片头片尾时长设置（官方 `TitleTrailerSettingDialog` / `TitleTrailerPickerDialog`）：
+    // 模态层，B 只关本框（选择器里先回设置框）。
+    if (m_trailerDialog != 0)
+    {
+      if (m_trailerDialog == 2)
+        CloseTrailerPicker();
+      else
+        CloseTrailerSetting();
+      return true;
+    }
     if (m_nasBrowseOpen)
     {
       // B 在 NAS 浏览器里：先回上一级，到根目录才关闭（官方 `NasSubtitleFileRootView`
@@ -5887,6 +6559,20 @@ public:
            " aspect=" + std::to_string(m_aspectRatio) +
            " settile=" + std::to_string(m_settingsTile) +
            " autonextoff=" + (m_autoNext ? "0" : "1") +
+           " haspc=" + (m_hasPlayConfig ? "1" : "0") +
+           " skipop=" + std::to_string(m_skipOpeningSec) +
+           " skipend=" + std::to_string(m_skipEndingSec) +
+           " skipopms=" + std::to_string(m_skipOpeningMs) +
+           " skipendms=" + std::to_string(m_skipEndingMs) +
+           " trailerdlg=" + std::to_string(m_trailerDialog) +
+           " traileropen=" + (m_trailerIsOpening ? "1" : "0") +
+           " trailerdraft=" + std::to_string(m_trailerDraftOpening) + "/" +
+           std::to_string(m_trailerDraftEnding) +
+           " trailerpick=" + std::to_string(m_trailerPickerMinute) + ":" +
+           std::to_string(m_trailerPickerSecond) +
+           " trailerwarn=" + (TrailerWarnText() ? "1" : "0") +
+           " traileravailable=" + (TrailerPlayedAvailable() ? "1" : "0") +
+           " trailerbusy=" + (m_trailerBusy ? "1" : "0") +
            " subadj=" + (m_subtitleAdjustPage ? "1" : "0") +
            " suboff=" + (SubtitleOffsetAdjustable() ? "1" : "0") +
            " subbase=" + (m_subAdjustDialog == 1 ? "1" : "0") +
@@ -6607,6 +7293,20 @@ private:
   // 片头/片尾跳过（play/info 的 play_config）：毫秒，0 = 没设置或按官方判据无效。
   int64_t m_skipOpeningMs = 0;
   int64_t m_skipEndingMs = 0;
+  // issue #86：play_config 原始值与存在标记（设置页可见性、设置框回显/保存后更新）。
+  bool m_hasPlayConfig = false;
+  int m_skipOpeningSec = 0;
+  int m_skipEndingSec = 0;
+  int m_playDurationSec = 0;  // play/info 的 item.duration（秒）
+  int m_seasonNumber = -1;    // item.season_number（设置框「生效范围」用）
+  // 跳过片头片尾设置模态（0 关 / 1 设置框 / 2 分秒选择器）与草稿。
+  int m_trailerDialog = 0;
+  bool m_trailerIsOpening = true;
+  int m_trailerDraftOpening = 0;
+  int m_trailerDraftEnding = 0;
+  int m_trailerPickerMinute = 0;
+  int m_trailerPickerSecond = 0;
+  bool m_trailerBusy = false;
   // 片尾提示后的倒计时（>0 走时）；-1 = 未触发。m_endSkipToasted 保证只提示一次，
   // m_endSkipCompleted 保证「按播完处理」只执行一次（离开本屏前保持置位）。
   double m_endSkipRemain = -1.0;

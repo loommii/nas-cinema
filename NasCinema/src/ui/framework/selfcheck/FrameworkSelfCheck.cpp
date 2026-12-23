@@ -462,6 +462,13 @@ public:
     result.dataTrue = true;
     if (cb) cb(result);
   }
+  void SetPlayConfigAsync(PlayConfig const&, ResultCallback cb) override
+  {
+    ApiResult result;
+    result.transportOk = true;
+    result.code = 0;
+    if (cb) cb(result);
+  }
   void GetPlayListAsync(CardsCallback cb) override
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, {});
