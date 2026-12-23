@@ -341,6 +341,56 @@ struct StreamOption
   int bps = 0;             // `bps`（码帧；服务端是字符串，解析时转 int）
 };
 
+// 「查看全部」播放信息弹窗（官方 `MediaStreamDialog`）用的原始流条目：`stream/list` 三个数组
+// 按服务端顺序原样保留，**不按媒体文件过滤** —— 官方 `VideoInfoView.dispatchKeyEvent` 直接列
+// `MediaStreamInfoModel.getVideoStreams/getAudioStreams/getSubtitleStreams`。行文案由屏对照
+// 官方 `C2175r8.c()` 拼，这里只存原始字段（hasXxx 区分「服务端给了」与「缺失/null」）。
+struct MediaStreamVideo
+{
+  std::string resolutionType;     // resolution_type
+  std::string codecName;          // codec_name
+  std::string profile;            // profile
+  std::string level;              // level
+  std::string displayAspectRatio; // display_aspect_ratio
+  std::string rFrameRate;         // r_frame_rate
+  std::string colorRangeType;     // color_range_type
+  std::string colorPrimaries;     // color_primaries
+  std::string colorSpace;         // color_space
+  std::string colorTransfer;      // color_transfer
+  std::string pixFmt;             // pix_fmt
+  int width = 0;
+  int height = 0;
+  int progressive = 0;            // 1 = 逐行（弹窗「隔行扫描」显示「否」）
+  int64_t bps = 0;
+  bool hasBps = false;
+  int bitDepth = 0;
+  bool hasBitDepth = false;
+  int refs = 0;
+  bool hasRefs = false;
+};
+
+struct MediaStreamAudio
+{
+  std::string language;    // 原始语言码（弹窗按语言表转中文名）
+  std::string codecName;
+  std::string profile;
+  std::string channelLayout;
+  std::string sampleRate;  // 服务端可能给字符串或数字，统一成文本
+  std::string bps;         // 同上（弹窗显示 bps + " bit"）
+  int channels = 0;
+  bool hasChannels = false;
+  bool isDefault = false;
+};
+
+struct MediaStreamSubtitle
+{
+  std::string language;    // 原始语言码
+  std::string codecName;
+  bool isDefault = false;
+  bool isForced = false;
+  bool isExternal = false;
+};
+
 // 详情页下半部分的数据（官方 `stream/list` 一次给四个数组）：
 // 角标行、字幕/音频下拉、文件信息、播放信息卡都从这一份来。
 struct MediaStreams
@@ -389,6 +439,10 @@ struct MediaStreams
   std::string videoFrameRate;    // `avg_frame_rate`（字符串，官方原样大写显示）
   std::string videoPixFmt;       // `pix_fmt`（如 yuv420p10le，官方原样显示）
   std::string videoWrapper;      // `wrapper`（封装容器，官方转大写显示）
+  // 「查看全部」弹窗的完整三组流（服务端原始顺序、未按媒体文件过滤；见 MediaStreamVideo 注释）。
+  std::vector<MediaStreamVideo> videoStreams;
+  std::vector<MediaStreamAudio> audioStreams;
+  std::vector<MediaStreamSubtitle> subtitleStreams;
 };
 
 // `play/info` 的请求参数（官方 `PlayInfoRequest`，`com/trim/base/entity/media/PlayInfoRequest.java`）。

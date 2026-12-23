@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.5.10.0 {#v1-5-10-0}
+
+*2026-12-23* · [下载 NasCinema-1.5.10.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.10.0/NasCinema-1.5.10.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.10.0)
+
+详情页「播放信息」卡片里的「查看全部 →」现在能点开了。
+
+按 A 打开后会列出这个文件里全部的视频流、音频流和字幕流：视频的编码、分辨率、帧率、码率、色彩信息，音频的语言、声道、采样率、码率，字幕的语言、编码以及默认/强制/外挂标记，都能一次看全。上下键滚动，按 B 返回。
+
+升级：直接从 1.5.9.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.9.0 {#v1-5-9-0}
 
 *2026-12-23* · [下载 NasCinema-1.5.9.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.9.0/NasCinema-1.5.9.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.9.0)

@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.5.10.0 {#v1-5-10-0}
+
+*2026-12-23* · [Download NasCinema-1.5.10.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.10.0/NasCinema-1.5.10.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.10.0)
+
+The "View all" link on the "Playback info" card in the detail page now opens the full stream list.
+
+Press A to open it: every video, audio and subtitle stream in the file is listed — codec, resolution, frame rate, bitrate and color details for video; language, channels, sample rate and bitrate for audio; language, codec and default/forced/external flags for subtitles. Use Up/Down to scroll and B to go back.
+
+Upgrade: install directly from 1.5.9.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.9.0 {#v1-5-9-0}
 
 *2026-12-23* · [Download NasCinema-1.5.9.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.9.0/NasCinema-1.5.9.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.9.0)
