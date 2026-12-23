@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: NAS 影院
-  text: 把客厅，变成影院
+  text: 把 Xbox，变成影院
   tagline: 连上家里的 NAS，好片开场。
   image:
     src: /logo.png

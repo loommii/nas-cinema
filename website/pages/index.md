@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: NAS Cinema
-  text: Turn your living room into a cinema
+  text: Turn your Xbox into a cinema
   tagline: Connect your NAS. Press play.
   image:
     src: /logo.png
