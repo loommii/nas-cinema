@@ -189,7 +189,7 @@ public:
   }
 
   // 应用版本（四段式，如 "1.1.1.0"）。来源是包清单 Identity/@Version，不是编译期常量 ——
-  // 版本号只有一个来源（见 AGENTS.md「版本约定」）。默认空串：屏幕自己决定怎么显示缺失。
+  // 版本号只有一个来源（见 `.claude/rules/conventions.md`「版本约定」）。默认空串：屏幕自己决定怎么显示缺失。
   virtual std::string AppVersion() { return {}; }
 };
 

@@ -35,7 +35,7 @@ bool IsApifoxMockHost(std::string const& host)
 
 // 维护者联调：LocalState\dev-session.txt 三行（host / user / token）直接填进会话，
 // 主机走查就不必每次扫码 —— 与 C# 侧同名文件的约定一致。只在 DEVHOOKS 构建里编入，
-// 两个发行版都不含这段（AGENTS.md「调试钩子只存在于维护者构建」）。
+// 两个发行版都不含这段（`.claude/rules/toolchain.md`「调试钩子只存在于维护者构建」）。
 // 文件里的 host 可能带 scheme（C# SessionStore 的写法），会话里统一存不带 scheme 的主机。
 // 存在 dev-session.txt 时覆盖已有会话（联调 Mock / 换服务器时不必删 LocalSettings）。
 void ApplyDevSession(IStorage& storage, ISession& session)

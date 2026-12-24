@@ -18,6 +18,7 @@
 #include "ui/screens/SeekAccumulator.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/TextEllipsis.h"
 #include "ui/screens/ViewTypeSwitcher.h"
 #include "ui/services/SubtitleCoordinator.h"
 
@@ -109,6 +110,15 @@ constexpr float kDrawerListW = 1150.0f;
 constexpr float kDrawerListPadY = 40.0f;
 constexpr float kDrawerItemH = 80.0f;
 constexpr float kDrawerItemGap = 8.0f;
+// 行模板（官方 `view_list_tile.xml`，所有页共用）：左右 padding 36；标题 28sp 从 leading 后起排
+// （padding 36 + 勾 32 + paddingStart 20 = 88），`ellipsize="end"`；trailing 24sp 贴右内边距、
+// `ellipsize="middle"`、`maxWidth="500dp"`。官方不约束标题与 trailing 不相交（靠标题短），
+// 这里按 trailing 实际宽度让出标题区，长描述才不会压住左侧语言名。
+constexpr float kListTilePadX = 36.0f;
+constexpr float kListTileTrailingMaxW = 500.0f;
+constexpr float kListTileTitleX = 88.0f;
+constexpr float kListTileTitleMaxW = 1000.0f;
+constexpr float kListTileTitleGap = 20.0f;
 
 // ---- 字幕页（官方 `fragment_subtitle.xml`）----
 // 左列两个 400×80 入口「选择字幕」「调整字幕」；右侧列表从 lt_select 右边起、
@@ -5313,7 +5323,7 @@ public:
     {
       dc.FillRect(Rect{0.0f, kDrawerBottom - m_drawerH, kDesignWidth, m_drawerH}, kDrawerBg);
       dc.PushClip(Rect{0.0f, kDrawerBottom - m_drawerH, kDesignWidth, m_drawerH});
-      RenderDrawer(dc);
+      RenderDrawer(dc, rf);
       dc.PopClip();
     }
 
@@ -5509,18 +5519,56 @@ public:
   //   底 #14FFFFFF 圆角 16、高 80；聚焦时底变白、文字黑（`text_title_fix`）；
   //   已选中：左侧 32dp 勾（`player_icon_selected`），未选中时隐藏；
   //   选中文字色 `brand_default`（未聚焦时）。
-  void RenderDrawer(IDrawContext& dc)
+  void RenderDrawer(IDrawContext& dc, TextMetrics& tm)
   {
     switch (m_drawerTab)
     {
     case TabPage::Speed: RenderSpeedList(dc); break;
-    case TabPage::Resolution: RenderQualityPage(dc); break;
+    case TabPage::Resolution: RenderQualityPage(dc, tm); break;
     case TabPage::Episode: RenderEpisodeGrid(dc); break;
     case TabPage::Settings: RenderSettingsList(dc); break;
-    case TabPage::Subtitle: RenderSubtitlePage(dc); break;
-    case TabPage::Audio: RenderAudioPage(dc); break;
+    case TabPage::Subtitle: RenderSubtitlePage(dc, tm); break;
+    case TabPage::Audio: RenderAudioPage(dc, tm); break;
     default: RenderUnavailable(dc); break;
     }
+  }
+
+  // 列表行文字（官方 `view_list_tile.xml`）：标题 28sp 尾部省略，trailing 24sp 贴右内边距、
+  // 最大 500dp、超出时中间省略。DWrite 没有中间省略（trimming 只有尾部），用 TextMetrics 算好
+  // 成品串再按 Clip 画（TextEllipsis.h）。标题宽度按 trailing 实际占用让位：官方两段各自
+  // wrap_content、不互斥，长描述会压到标题上（#101）。
+  static void DrawListTileTexts(TextMetrics& tm, IDrawContext& dc, Rect const& r,
+                                std::wstring_view title, TextStyle const& titleStyle,
+                                std::wstring_view trailing, TextStyle const& trailingStyle)
+  {
+    const float trailingRight = r.Right() - kListTilePadX;
+    float trailingW = 0.0f;
+    if (!trailing.empty())
+    {
+      // 成品串已按真实宽度量好：绘制用 Clip，别让 Ellipsis 因浮点取整再多补一个省略号。
+      TextStyle clipped = trailingStyle;
+      clipped.overflow = Overflow::Clip;
+      const float natural = tm.MeasureText(trailing, clipped).w;
+      if (natural <= kListTileTrailingMaxW)
+      {
+        trailingW = natural;
+        dc.DrawText(trailing, Rect{trailingRight - trailingW, r.y, trailingW + 2.0f, r.h},
+                    clipped);
+      }
+      else
+      {
+        trailingW = kListTileTrailingMaxW;
+        std::wstring shortened;
+        EllipsizeMiddle(tm, trailing, clipped, trailingW, shortened);
+        dc.DrawText(shortened, Rect{trailingRight - trailingW, r.y, trailingW + 2.0f, r.h},
+                    clipped);
+      }
+    }
+    const float titleX = r.x + kListTileTitleX;
+    const float reserved = trailingW > 0.0f ? trailingW + kListTileTitleGap : 0.0f;
+    const float titleW =
+        std::min(kListTileTitleMaxW, std::max(0.0f, trailingRight - titleX - reserved));
+    dc.DrawText(title, Rect{titleX, r.y, titleW, r.h}, titleStyle);
   }
 
   // 分辨率页（官方 `fragment_resoluion.xml` + `AX.Y()` + `CS`）：
@@ -5531,7 +5579,7 @@ public:
   //   常规页：每分辨率一行，标题 = 档位名（原画行「原始画质」）；高级页：左列分辨率分组，
   //   右列该组码率（`CS` 的 isAdvanced 分支：标题是码率，原画行 trailing「原始画质」）。
   //   空/加载中 = 官方 EmptyView（`stream_analysis` = 视频信息解析中...）。
-  void RenderQualityPage(IDrawContext& dc)
+  void RenderQualityPage(IDrawContext& dc, TextMetrics& tm)
   {
     const wchar_t* tileLabels[2] = {L"常规", L"高级"};
     const wchar_t* tileIcons[2] = {kIconQualityRoutine, kIconQualityAdvanced};
@@ -5563,7 +5611,7 @@ public:
       for (size_t r = 0; r < m_qualityRows.size() && 2 + r < m_drawerItemRects.size(); ++r)
       {
         const int qualityIndex = m_qualityRows[r];
-        RenderQualityRow(dc, m_drawerItemRects[2 + r], QualityRowId(qualityIndex), qualityIndex,
+        RenderQualityRow(dc, tm, m_drawerItemRects[2 + r], QualityRowId(qualityIndex), qualityIndex,
                          qualityIndex == m_activeQuality, /*advanced=*/false);
       }
       return;
@@ -5599,7 +5647,7 @@ public:
     for (size_t r = 0; r < indices.size() && cursor < m_drawerItemRects.size(); ++r, ++cursor)
     {
       const int qualityIndex = indices[r];
-      RenderQualityRow(dc, m_drawerItemRects[cursor],
+      RenderQualityRow(dc, tm, m_drawerItemRects[cursor],
                        QualityChildId(m_qualityGroupIndex, qualityIndex), qualityIndex,
                        qualityIndex == m_activeQuality, /*advanced=*/true);
     }
@@ -5608,8 +5656,8 @@ public:
   // 档位行（`item_routine_resolution.xml` + `CS`）：勾只在选中行；标题固定从 +88 起。
   //   · 常规页（isAdvanced=false）：标题 = 档位名（原画行「原始画质」），无 trailing；
   //   · 高级页（isAdvanced=true）：标题 = 码率（`C2638wb0.a`），原画行 trailing「原始画质」。
-  void RenderQualityRow(IDrawContext& dc, Rect const& r, std::string const& id, int qualityIndex,
-                        bool selected, bool advanced)
+  void RenderQualityRow(IDrawContext& dc, TextMetrics& tm, Rect const& r, std::string const& id,
+                        int qualityIndex, bool selected, bool advanced)
   {
     const PlayQuality& quality = m_qualities[qualityIndex];
     const bool original = qualityIndex == 0;
@@ -5635,13 +5683,9 @@ public:
     {
       text = original ? L"原始画质" : QualityLabel(quality.resolution, quality.progressive);
     }
-    dc.DrawText(text, Rect{r.x + 88.0f, r.y, r.w - 124.0f - 260.0f, r.h}, title);
-    if (!trailing.empty())
-    {
-      TextStyle desc = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
-                           HAlign::Right, VAlign::Middle);
-      dc.DrawText(trailing, Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, desc);
-    }
+    TextStyle desc = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
+                          HAlign::Left, VAlign::Middle);
+    DrawListTileTexts(tm, dc, r, text, title, trailing, desc);
   }
 
   // 兜底页：当前全部 TabPage 都有内容（分辨率/字幕/音频/倍速/选集/设置），
@@ -5946,7 +5990,7 @@ public:
   // 1150 宽居中列表；行文本 = 语言名（默认轨加「(默认)」）+ 右侧 `codec 声道布局 title`。
   // 加载中/空列表画官方 EmptyView 文案（`stream_analysis` = 视频信息解析中...），
   // 不注册焦点（LayoutAudioPage 为空时一行都不加，焦点停在 tab 条）。
-  void RenderAudioPage(IDrawContext& dc)
+  void RenderAudioPage(IDrawContext& dc, TextMetrics& tm)
   {
     if (m_audioTracks.empty())
     {
@@ -5973,14 +6017,9 @@ public:
       }
       const StreamOption& t = m_audioTracks[i];
       TextStyle name = Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
-      dc.DrawText(AudioRowTitle(t), Rect{r.x + 88.0f, r.y, r.w - 88.0f - 260.0f, r.h}, name);
-      const std::wstring desc = AudioRowDesc(t);
-      if (!desc.empty())
-      {
-        TextStyle d = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
-                           HAlign::Right, VAlign::Middle);
-        dc.DrawText(desc, Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, d);
-      }
+      TextStyle d = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
+                         HAlign::Left, VAlign::Middle);
+      DrawListTileTexts(tm, dc, r, AudioRowTitle(t), name, AudioRowDesc(t), d);
     }
   }
 
@@ -6010,7 +6049,7 @@ public:
     return out;
   }
 
-  void RenderSubtitlePage(IDrawContext& dc)
+  void RenderSubtitlePage(IDrawContext& dc, TextMetrics& tm)
   {
     const float listX = kSubtitlePadX + kSubtitleTileW + kSubtitleListGapX;
     const float listW = kDesignWidth - listX - kSubtitlePadX;
@@ -6080,13 +6119,9 @@ public:
           desc = SubtitleRowDesc(t);
         }
         TextStyle name = Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
-        dc.DrawText(title, Rect{r.x + 88.0f, r.y, r.w - 88.0f - 260.0f, r.h}, name);
-        if (!desc.empty())
-        {
-          TextStyle d = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
-                             HAlign::Right, VAlign::Middle);
-          dc.DrawText(desc, Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, d);
-        }
+        TextStyle d = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
+                           HAlign::Left, VAlign::Middle);
+        DrawListTileTexts(tm, dc, r, title, name, desc, d);
       }
       if (empty)
       {

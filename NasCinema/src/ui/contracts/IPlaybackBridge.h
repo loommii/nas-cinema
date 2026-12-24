@@ -160,7 +160,7 @@ class IPlaybackCapability
 {
 public:
   virtual ~IPlaybackCapability() = default;
-  // 对齐 C# 版：只看解码器不够，还要看内存配额（AGENTS.md「4K 播放闸门」）。
+  // 对齐 C# 版：只看解码器不够，还要看内存配额（`.claude/rules/architecture.md`「4K 播放闸门」）。
   // 线程安全：可在任意线程调用（内部只读快照）。
   virtual bool CanPlayUhdNow() const = 0;
   virtual bool CanPlayHdrNow() const = 0;

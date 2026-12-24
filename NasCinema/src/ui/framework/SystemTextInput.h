@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // 系统虚拟键盘后端（`TextInputBackend::SystemOsk`），本应用唯一的文本输入实现。
 //
-// 不用 XAML 文本框是因为本工程是纯 CoreWindow（见 AGENTS.md「播放器」一节），没有 XAML 宿主；
+// 不用 XAML 文本框是因为本工程是纯 CoreWindow（见 `.claude/rules/architecture.md`「播放器」一节），没有 XAML 宿主；
 // 无 XAML 的等价官方通道是 `CoreTextEditContext` + `InputPane`。
 // 只发 `TryShow`（t72 路径 C）或只聚焦（路径 A）都不可靠，主机实测「编辑上下文已聚焦 ∧
 // 显式 TryShow」才稳定弹出（t97）。

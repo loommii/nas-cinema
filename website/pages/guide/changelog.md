@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.6.1.0 {#v1-6-1-0}
+
+*2026-12-24* · [Download NasCinema-1.6.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.1.0/NasCinema-1.6.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.1.0)
+
+Long text in the audio, subtitle and quality lists on the player no longer runs together.
+
+When picking an audio track or subtitle, the language name on the left is no longer covered by a long description on the right: the description now takes at most about half the row, and when it doesn't fit it is shortened in the middle while keeping the start and the end. The two sides stay in their own place and no longer overlap.
+
+Upgrade: install directly from 1.6.0.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.6.0.0 {#v1-6-0-0}
 
 *2026-12-24* · [Download NasCinema-1.6.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.0.0/NasCinema-1.6.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.0.0)

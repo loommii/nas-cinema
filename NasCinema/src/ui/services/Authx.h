@@ -4,7 +4,7 @@
 // 与播放层 `src/kodi/input/Authx.*` 是同一算法、两份实现：按依赖方向，
 // 服务层不认识 `src/kodi/**`，播放层也不认识 UI。两份实现都由自测固定向量锁住。
 //
-// 每请求单独签名，不允许缓存复用（AGENTS.md 请求链路①）：nonce 与 timestamp 每次都新取。
+// 每请求单独签名，不允许缓存复用（`.claude/rules/architecture.md` 请求链路①）：nonce 与 timestamp 每次都新取。
 #pragma once
 
 #include <string>
