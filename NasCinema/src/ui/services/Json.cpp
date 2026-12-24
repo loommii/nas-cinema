@@ -395,6 +395,14 @@ ui::IJsonValue const* JsonValue::Find(std::string_view key) const
   return nullptr;
 }
 
+std::string const& JsonValue::KeyAt(size_t i) const
+{
+  static const std::string kEmpty;
+  if (m_kind != Kind::Object || i >= m_keys.size())
+    return kEmpty;
+  return m_keys[i];
+}
+
 void JsonValue::Push(std::unique_ptr<JsonValue> value) { m_items.push_back(std::move(value)); }
 
 void JsonValue::Set(std::string key, std::unique_ptr<JsonValue> value)

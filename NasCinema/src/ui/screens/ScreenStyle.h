@@ -167,6 +167,10 @@ inline constexpr char const* kAssetSeekForward = "Assets/fn/player_icon_forward.
 // 图里已烘好「Ø180 的 50% 黑圆盘 + 白色圆角三角（外接 55×68，重心居中）」，按整图贴，
 // 不要自己再画圆盘；官方 `player_icon_pause_big` 是死资源（全 APK 零引用）。
 inline constexpr char const* kAssetPausePlay = "Assets/fn/player_icon_play_big.png";
+// 播放加载转圈（官方 mipmap `player_icon_loading`，xxxhdpi 400px = 100dp；
+// `view_trim_player.xml` 的 `iv_loading` / `iv_play_state`，`C1511jT.e()/d()` 显示隐藏、
+// 1000 ms 线性旋转 0→360°）。
+inline constexpr char const* kAssetPlayerLoading = "Assets/fn/player_icon_loading.png";
 // 播放器错误页的图标（官方 mipmap `ic_player_error2`，280dp）。
 inline constexpr char const* kAssetPlayerError = "Assets/fn/player_error.png";
 // 启动校验屏：网络不可用图标（官方 mipmap `ic_net_unavailable`，`dialog_net_unavailable.xml`
@@ -176,6 +180,21 @@ inline constexpr char const* kAssetLoading = "Assets/fn/loading.png";
 // 播放器抽屉列表的「已选中」勾（官方 mipmap `player_icon_selected`，148px = 37dp；
 // `item_routine_resolution.xml` 按 32dp 用，选中态由 `TrimListTile` 的 check 模式显示）。
 inline constexpr char const* kAssetSelectedCheck = "Assets/fn/player_icon_selected.png";
+// 播放页云盘 tab 的图标（issue #95/#98）：
+//   · cloud_strm.png / cloud_strm_black.png：官方 drawable/ic_cloud_strm（40dp 矢量）按 120px
+//     栅格化；官方 TT.g 对聚焦态把图标 tint 成 black、常态 tint 成 white，位图无 tint 能力，
+//     所以各烘一份。只看 alpha 形状，颜色在素材里定死；
+//   · cloud_{baidu,ali,115,123,quark}.png：官方 mipmap-xxhdpi/ic_cloud_*（145×144 ≈ 48dp，多色原样）；
+//   · cloud_vip.png / cloud_no_vip.png：官方 ic_cloud_vip / ic_cloud_no_vip（168×84，模式弹窗用）。
+inline constexpr char const* kAssetCloudStrm = "Assets/fn/cloud_strm.png";
+inline constexpr char const* kAssetCloudStrmBlack = "Assets/fn/cloud_strm_black.png";
+inline constexpr char const* kAssetCloudBaidu = "Assets/fn/cloud_baidu.png";
+inline constexpr char const* kAssetCloudAli = "Assets/fn/cloud_ali.png";
+inline constexpr char const* kAssetCloud115 = "Assets/fn/cloud_115.png";
+inline constexpr char const* kAssetCloud123 = "Assets/fn/cloud_123.png";
+inline constexpr char const* kAssetCloudQuark = "Assets/fn/cloud_quark.png";
+inline constexpr char const* kAssetCloudVip = "Assets/fn/cloud_vip.png";
+inline constexpr char const* kAssetCloudNoVip = "Assets/fn/cloud_no_vip.png";
 // 账号管理页手柄提示条的 ABXY / 方向徽标：Fluent UI System Icons（MIT，© Microsoft Corporation）
 // 20×20 filled 图标预渲染为 80px PNG（色已烘入；许可证与来源见 Assets/fn/FluentUI-Icons-LICENSE.txt）。
 inline constexpr char const* kAssetGamepadA = "Assets/fn/gamepad_a.png";

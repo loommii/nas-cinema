@@ -111,6 +111,7 @@ public:
   void SetSpeed(int iSpeed) override;
   void FillBuffer(bool mode) override { m_fillBuffer = mode; }
   std::string GetFileName() override;
+  std::string GetContainerFormat() const override;
 
   // 对应 DVDDemuxFFmpeg.h:95：seek 之后要保留「下一帧是关键帧」的标记，
   // Read() 会把它翻成 DemuxPacket::recoveryPoint（h264 的 IDR 判定靠它）

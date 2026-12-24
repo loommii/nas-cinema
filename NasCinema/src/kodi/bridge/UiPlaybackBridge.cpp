@@ -18,10 +18,13 @@
 
 #include <windows.h>
 #include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.System.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -36,6 +39,7 @@
 #include "kodi/demux/DVDDemuxFFmpeg.h"
 #include "kodi/input/FileInputStream.h"
 #include "kodi/input/Authx.h"
+#include "kodi/input/CachedInputStream.h"
 #include "kodi/input/HttpInputStream.h"
 #include "kodi/player/PlayerFactory.h"
 #include "kodi/player/VideoPlayer.h"
@@ -238,7 +242,8 @@ namespace FnTv::KodiBridge
                            uint64_t playbackSession,
                            ui::SubtitleStartMode subtitleMode,
                            int subtitleStream = -1,
-                           int audioStream = -1) override;
+                           int audioStream = -1,
+                           bool directLink = false) override;
             void CloseAsync() override;
 
             void Pause() override;
@@ -301,6 +306,8 @@ namespace FnTv::KodiBridge
             // 按值捕获进 lambda（换账号后 token 变化，捕获旧值会恒 401）。
             std::vector<std::pair<std::string, std::string>> CurrentHeaders() const;
             void SetSessionHeaders(std::vector<std::pair<std::string, std::string>> headers);
+            // 当前会话是否云盘直连外链（输入层据此不发本服务端凭据）。
+            bool CurrentDirectLink() const;
 
             // ---- 快照刷新（只在 worker / 渲染线程调，见文件头）----
             void RefreshInfoFromPlayer();
@@ -363,6 +370,7 @@ namespace FnTv::KodiBridge
             // ---- 会话头（P0-1）：每次建输入流时读，不随 handle 懒创建冻结 ----
             mutable std::mutex m_sessionMutex;
             std::vector<std::pair<std::string, std::string>> m_sessionHeaders;
+            bool m_sessionDirectLink{false};
 
             // ---- 画面比例（官方 0 默认 / 4 16:9 / 5 4:3 / 6 21:9）----
             // 只存官方取值：具体 zoom 依赖片源宽高比，必须在打开后按实际内容换算
@@ -714,6 +722,47 @@ namespace FnTv::KodiBridge
         }
 
         // ==================================================================
+        // 磁盘缓存目录（#99 方案 2）：LocalCacheFolder\player_cache
+        //
+        // 选 LocalCacheFolder 的依据：app data 目录官方明文（ApplicationData 文档）——
+        // LocalCacheFolder 持久、不进云备份、系统不自动清（TemporaryFolder 会被系统清）。
+        // 不声明任何 capability；卸载时系统清空。Xbox 本地盘实测约 3.8 GB 就 ERROR_DISK_FULL
+        // （无官方配额 API），所以磁盘块缓存自带 1 GB 上限（FileCacheConfig::diskCacheMaxBytes）。
+        // 拿不到目录时返回空串 → CCachedInputStream 用 0 改走内存环形缓冲（退化到 Kodi 默认）。
+        std::string ResolveDiskCacheDir()
+        {
+            try
+            {
+                auto folder = winrt::Windows::Storage::ApplicationData::Current().LocalCacheFolder();
+                auto sub = folder.CreateFolderAsync(
+                                   L"player_cache",
+                                   winrt::Windows::Storage::CreationCollisionOption::OpenIfExists)
+                               .get();
+                std::wstring w = sub.Path().c_str();
+                if (w.empty())
+                    return {};
+                const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr,
+                                                    nullptr);
+                if (n <= 1)
+                    return {};
+                std::string s(static_cast<size_t>(n - 1), '\0');
+                ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+                return s;
+            }
+            catch (winrt::hresult_error const& e)
+            {
+                Log("bridge: 拿不到 LocalCacheFolder（hresult 0x%08X），磁盘缓存不可用",
+                    static_cast<unsigned>(e.code()));
+                return {};
+            }
+            catch (...)
+            {
+                Log("bridge: 拿不到 LocalCacheFolder，磁盘缓存不可用");
+                return {};
+            }
+        }
+
+        // ==================================================================
         // 会话头（P0-1）
         // ==================================================================
         std::vector<std::pair<std::string, std::string>> UiPlaybackBridge::CurrentHeaders() const
@@ -729,6 +778,12 @@ namespace FnTv::KodiBridge
             m_sessionHeaders = std::move(headers);
         }
 
+        bool UiPlaybackBridge::CurrentDirectLink() const
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            return m_sessionDirectLink;
+        }
+
         // 工厂只捕获 `this`：每次创建输入流时读当前会话头。
         // 之前把 headers 按值捕获进 lambda，而 CVideoPlayer 只在第一次 Open 时构造，
         // 于是换账号/重登录后的 token 永远送不进去 —— 恒 401，必须重启进程（代码评审 P0-1）。
@@ -740,9 +795,25 @@ namespace FnTv::KodiBridge
             // 凭据在工厂构造时读一次：每个输入流都用同一份，避免每开一个流读一次文件。
             const KodiInput::AuthxCredentials authx = LoadAuthxCredentials();
 
+            // #99 方案 2：磁盘缓存目录（LocalCacheFolder\player_cache）；拿不到就退回内存环形缓冲。
+            const std::string diskCacheDir = ResolveDiskCacheDir();
+            XFILE::FileCacheConfig cacheConfig;
+            if (!diskCacheDir.empty())
+            {
+                cacheConfig.memorySizeMB = 0; // 0 → CBlockFileCache（磁盘块缓存，1 MB 块 + 2 下载器）
+                cacheConfig.diskCacheDir = diskCacheDir;
+                cacheConfig.diskCacheMaxBytes = 1024ull * 1024 * 1024; // 1 GB 上限（拍板值）
+                Log("bridge: 播放缓存=磁盘块缓存（%s，上限 1 GB，%u 下载器）", diskCacheDir.c_str(),
+                    cacheConfig.maxDownloaders);
+            }
+            else
+            {
+                Log("bridge: 播放缓存=内存环形缓冲（拿不到 LocalCacheFolder）");
+            }
+
             // 输入层：把会话 headers 塞进 HttpOptions（t82 的关键：头/凭据要能进输入流）。
             factories.createInputStream =
-                [this, authx](std::string const& url) -> std::shared_ptr<IInputStream> {
+                [this, authx, cacheConfig](std::string const& url) -> std::shared_ptr<IInputStream> {
                 try
                 {
                     const bool isLocalFile =
@@ -758,15 +829,40 @@ namespace FnTv::KodiBridge
                     }
 
                     KodiInput::HttpOptions opts;
+                    // 云盘直连外链（issue #95/#97）：不带本服务端凭据，只发会话头里的值。
+                    opts.directLink = CurrentDirectLink();
                     opts.credentials = authx;   // t86：包内/LocalState 凭据
                     for (auto const& kv : CurrentHeaders())
                     {
                         if (kv.first == "Authorization") opts.token = kv.second;
                         else opts.extraHeaders.push_back(kv);
                     }
-                    auto s = std::make_shared<KodiInput::CHttpInputStream>(url, opts);
-                    if (!s->Open()) { Log("bridge: 打开 HTTP 流失败"); return nullptr; }
-                    return s;
+                    auto raw = std::make_shared<KodiInput::CHttpInputStream>(url, opts);
+                    if (!raw->Open()) { Log("bridge: 打开 HTTP 流失败"); return nullptr; }
+
+                    // #99：Kodi CFileCache 式后台预取缓存（filecache.buffermode=NETWORK 的等价行为：
+                    // http/https 输入套缓存；HLS 主清单按 Kodi 先例——它的 HLS 走 FFmpegInputStream
+                    // 不缓存——这里同样跳过，避免实时/增长型播放列表被缓存层按固定长度处理）。
+                    // 判定与 HlsPlaylistStrip 的 LooksLikeHlsPlaylistUrl 同口径：只看 URL 路径后缀、
+                    // 忽略 query、大小写不敏感（query 里带 .m3u8 的直连外链不算清单）。
+                    const bool isHls = [&url] {
+                        const size_t q = url.find('?');
+                        const std::string path = q == std::string::npos ? url : url.substr(0, q);
+                        const size_t dot = path.find_last_of('.');
+                        if (dot == std::string::npos) return false;
+                        std::string ext = path.substr(dot);
+                        for (char& c : ext)
+                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        return ext == ".m3u8" || ext == ".m3u";
+                    }();
+                    if (!isHls)
+                    {
+                        auto cached = std::make_shared<KodiInput::CCachedInputStream>(raw, cacheConfig);
+                        if (cached->Open())
+                            return cached;
+                        Log("bridge: 缓存层打开失败，回退直连");
+                    }
+                    return raw;
                 }
                 catch (winrt::hresult_error const& e)
                 {
@@ -823,7 +919,8 @@ namespace FnTv::KodiBridge
                                          uint64_t playbackSession,
                                          ui::SubtitleStartMode subtitleMode,
                                          int subtitleStream,
-                                         int audioStream)
+                                         int audioStream,
+                                         bool directLink)
         {
             const unsigned long long t0 = NowMs();
 
@@ -842,6 +939,11 @@ namespace FnTv::KodiBridge
             // 会话头先落地：工厂里每次建流都读这份快照（P0-1）。
             // 必须在 player 懒创建之前 —— 第一次 Open 的流也要用这一次的 headers。
             SetSessionHeaders(headers);
+            {
+                // 直连标志与 headers 同一把锁：工厂在建流时读到的两者必须属于同一次 Open。
+                std::lock_guard<std::mutex> lock(m_sessionMutex);
+                m_sessionDirectLink = directLink;
+            }
 
             // 懒创建播放器：第一次 Open 时才 new（此时 kodi 层已由 App 初始化完毕）。
             // 工厂不捕获 headers，所以换账号后不需要重建 player（P0-1 的修复前提）。
@@ -875,9 +977,9 @@ namespace FnTv::KodiBridge
 
             const unsigned long long elapsed = NowMs() - t0;
             Log("bridge: open dispatch（UI 线程耗时 %llu ms，url 长度 %zu，头 %zu 条，start=%lld ms，"
-                "sub=%d aud=%d）",
+                "sub=%d aud=%d direct=%d）",
                 elapsed, url.size(), headers.size(), static_cast<long long>(startMs),
-                subtitleStream, audioStream);
+                subtitleStream, audioStream, directLink ? 1 : 0);
 
             // UI 线程只做了「入队」，必须远小于 5 ms。
             return true;
@@ -1449,6 +1551,9 @@ namespace FnTv::KodiBridge
                 info.bitrateBps = m_player->GetVideoBitrateBps();
                 m_player->GetAudioDecodeInfo(info.audioDecoder, info.audioChannels,
                                              info.audioSampleRate);
+                // issue #95/#98：STRM 元数据补全（容器格式名 / 视频编码名）。
+                info.containerFormat = m_player->GetContainerFormat();
+                info.videoCodec = m_player->GetVideoCodecName();
                 out = std::move(info);
                 return true;
             }

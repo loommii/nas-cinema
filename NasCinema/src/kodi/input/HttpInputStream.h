@@ -50,6 +50,10 @@ struct HttpOptions
   AuthxCredentials credentials; // 为空 = 不发 Authx（本机自测/无鉴权源）
   std::string token;            // Authorization 头的值；为空不发
   std::vector<std::pair<std::string, std::string>> extraHeaders;
+  // issue #95/#97：云盘直连外链（第三方网盘地址，不是本服务端）。置真时只发 extraHeaders：
+  // 不发 Cookie `mode=relay`、不签 Authx、不发 token —— 这些凭据不能泄给外链域名。
+  // HLS 子请求经 CreateNested 复制同一份 options，自动继承。
+  bool directLink{false};
 
   // 每个 Range 请求的字节数。太小则请求数（=签名次数）暴涨；太大则 seek 后浪费带宽。
   // 256 KB 约等于 4K 高码率下 1 秒的数据量。
@@ -63,6 +67,10 @@ struct HttpOptions
   // 生产路径用默认值。
   int retryBudgetMs{30000};
   bool retryEnabled{true};
+
+  // #99 方案 2 + 并发：额外的缓存下载器打开时只要建好 HttpClient，不要立刻发探测 Range
+  // （省掉一次从 0 开始的 256 KB 请求；第一次 Seek+Read 时才 Fill）。
+  bool deferFirstFill{false};
 
   HttpFaultInjection faultInjection;
 };
@@ -102,6 +110,8 @@ public:
   int GetRetryCount() const { return m_retryCount; }
   // 服务端是否支持 Range（206）
   bool IsRangeSupported() const { return m_rangeSupported; }
+  // #99 方案 2 + 并发：额外下载器要复用同一份选项（凭据/头/超时）
+  const HttpOptions& GetOptions() const { return m_options; }
   // 最近一次失败原因（自测用；正常路径为空）
   const std::string& GetLastError() const { return m_lastError; }
 
@@ -141,13 +151,14 @@ private:
 
   // 可被 Abort() 打断的异步等待。
   //
-  // op.get() 是不可打断的阻塞等待，只有 op.Cancel() 能让它以取消异常返回。
-  // 实测：主线程 CloseFile() → StopThread() 等播放线程，而播放线程正卡在
-  // ReadAsync 的 get() 上，只能等 requestTimeoutMs（20 s）到点由看门狗 Cancel，
-  // 主线程看门狗（5 s）就会报「疑似卡死」。Kodi 没这个问题，因为 libcurl 的读
-  // 在关闭时能被中断。
+  // op.get() 是不可打断的阻塞等待，而且 Cancel() 对不响应取消的传输层操作无效：
+  // 实测 body.ReadAsync 被 Cancel 后状态仍停在 Started，get() 里的
+  // wait_for_completed(INFINITE) 永不返回。此时主线程 CloseFile() → StopThread()
+  // 等播放线程会永久卡住，桥的 worker 线程随之堵死（2026-12-23 黑屏取证）。
   //
-  // 做法：把当前在途操作的取消器存进 Impl，Abort() 从另一个线程调用它。
+  // 做法：自己挂 Completed 回调，等待方用条件变量做有界等待（轮询 100 ms），
+  // 超时或 m_aborted 置位就放弃等待并按取消异常返回；Abort() 仍通过 Impl 里的
+  // 取消器调 op.Cancel()，让能响应该取消的操作尽早收尾。
   // 模板实现在 .cpp（只在那个编译单元实例化，不需要暴露 Impl）。
   template<typename TOp>
   auto AwaitCancelable(TOp const& op, int timeoutMs) -> decltype(op.get());

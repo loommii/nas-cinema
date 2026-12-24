@@ -15,6 +15,7 @@
 
 #include "DemuxPacket.h"
 #include "PlaybackTypes.h"
+#include "kodi/filesystem/IFileTypes.h"
 
 #include <cstdint>
 #include <memory>
@@ -73,6 +74,13 @@ public:
     return nullptr;
   }
   virtual bool SupportsNested() { return false; }
+
+  // 缓存状态 / 限速（#99，additive、带默认实现）：Kodi 的 CDVDInputStreamFile 经
+  // XFILE::SCacheStatus 把 FileCache 的已缓存字节与速率给 CVideoPlayer::GetCachingTimes，
+  // 并在 OpenDemuxStream 里调 SetReadRate(源码率) 让后台缓存线程按 1.1x 限速。
+  // 不套缓存的输入流（本地文件/内存/未启用缓存的 HTTP）沿用默认实现即可（旧实现无需改动）。
+  virtual bool GetCacheStatus(XFILE::SCacheStatus* /*status*/) { return false; }
+  virtual void SetReadRate(uint32_t /*rate*/) {}
 };
 
 // 对应 IDemux + CDVDDemux
@@ -102,6 +110,9 @@ public:
   virtual void SetSpeed(int iSpeed) = 0;
   virtual void FillBuffer(bool mode) = 0; // 缓冲水位提示（VideoPlayer.cpp:1426-1442）
   virtual std::string GetFileName() = 0;
+  // issue #95/#98（additive、带默认实现）：解封装器探测到的容器格式名（ffmpeg `iformat->name`，
+  // 可能逗号分隔多个别名，如 "hls,applehttp"）。播放信息面板的 STRM 元数据补全用它判断 HLS。
+  virtual std::string GetContainerFormat() const { return std::string(); }
 
   // HLS 字幕旁路（issue #48，additive、带默认实现）：
   // 主清单的字幕 rendition 被剥离后，demuxer 会合成一条 STREAM_SUBTITLE 占位流（无 demux 包）；

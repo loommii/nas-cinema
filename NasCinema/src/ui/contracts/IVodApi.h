@@ -516,6 +516,9 @@ struct PlayQuality
   int64_t bitrate = 0;
   bool progressive = false;   // `progressive`：false 时档位串不带后缀（官方 `C2638wb0.f()`）
   bool isM3u8 = false;        // `is_m3u8`：该档是 HLS 转码流（云盘 STRM 场景）
+  // issue #95/#97：云盘直连档位的外链地址（来自 `direct_link_qualities`）；`play/quality` 的
+  // 服务端转码档位为空。直连模式切档直接换这个 URL 重开，不走 play/play。
+  std::string url;
 };
 
 // t109 追加：`play/play` 的回包（官方 `PlayPlayModel` 中切清晰度要用的那几项）。
@@ -535,6 +538,38 @@ struct QualityResetResult
 {
   bool updateM3u8 = false;
   bool ok = false;  // 服务端 `result == "succ"`
+};
+
+// issue #95/#96：`POST /v/api/v1/stream`（官方 `VB.o`）回包里起播要用的三项。
+// 官方 `StreamInfoModel` 的其余字段（video/audio/subtitle 流、qualities）播放页用不上：
+// 轨道列表与转码档位另有来源（`stream/list`、`play/quality`）。
+struct CloudStorageInfo
+{
+  bool present = false;        // 回包有 `cloud_storage_info` 对象（null/缺失 = 普通 NAS 媒体）
+  int cloudStorageType = 0;    // `cloud_storage_type`：1 百度 / 2 阿里 / 3 115 / 4 夸克 / 5 123 / 9001 STRM
+  std::string cloudNickName;   // `cloud_nick_name`（云盘昵称；STRM 常是「strm文件」）
+  bool valid = false;
+  bool disabled = false;
+  bool isVip = false;
+  bool isStrm() const { return present && cloudStorageType == 9001; }  // 官方 `CloudStorageType.STRM`
+};
+
+// `direct_link_qualities` 的一行（官方 `PlayQualityModel` 子集）：云盘直连外链，不进服务端转码。
+struct DirectLinkQuality
+{
+  std::string resolution;
+  int64_t bitrate = 0;
+  bool progressive = false;
+  bool isM3u8 = false;
+  std::string url;  // 外链绝对地址（可能带签名查询串，禁止写日志）
+};
+
+struct PlayStreamInfo
+{
+  CloudStorageInfo cloud;  // `cloud_storage_info`
+  std::vector<DirectLinkQuality> directLinkQualities;  // `direct_link_qualities`（非空即可直连，官方 `Oh0.G`）
+  // 直连播放时要带给播放层的请求头（`header`：数组值按单个空格拼，官方 `Oh0.y`）。
+  std::vector<std::pair<std::string, std::string>> headers;
 };
 
 // ---- 字幕 ----
@@ -1165,6 +1200,15 @@ public:
   virtual void ResetPlayQualityAsync(std::string const& playLink, int64_t startTimestampMs,
                                      std::string const& resolution, int64_t bitrate,
                                      QualityResetCallback cb) = 0;
+
+  // issue #95/#96 追加：`POST /v/api/v1/stream`（官方 `VB.o` + `PlayerViewModel.q`）。
+  // 请求体 `StreamInfoParams`：`media_guid` + `ip`（本机 device_uuid）+ 固定
+  // `header: {"User-Agent":["trim_player"]}` + `level: 1`（实测 level=0 不回直连档位）。
+  // 播放页在 `play/info` 之后调用：`direct_link_qualities` 非空 = 云盘直连（STRM 恒直连，
+  // 其他云盘类型按偏好 `trim_cloud_play_<type>`）；否则维持 `media/range` 直连。
+  // 失败（旧服务端 501、业务码 -7015 等）由调用方决定回退或提示，这里只透传 `ApiResult`。
+  using PlayStreamInfoCallback = std::function<void(ApiResult, PlayStreamInfo)>;
+  virtual void GetPlayStreamInfoAsync(std::string const& mediaGuid, PlayStreamInfoCallback cb) = 0;
 
   // ---- 字幕（append-only）----
   // 在线搜索：`POST /v/api/v1/subtitle/search {lan, media_guid}`（官方 `VB.c`）。

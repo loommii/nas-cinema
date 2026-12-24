@@ -1481,6 +1481,91 @@ void VodApiImpl::GetPlayQualitiesAsync(std::string const& mediaGuid, QualitiesCa
            });
 }
 
+// issue #95/#96：`POST /v/api/v1/stream`（官方 `VB.o` + `PlayerViewModel.q`）。
+// 请求体 `StreamInfoParams` 的四项照官方组包：`media_guid`、`ip`（登录设备 uuid，官方用
+// `device_uuid_key` 那套的等价物）、固定 `header: {"User-Agent":["trim_player"]}`、`level: 1`
+// （实测 level=0 只回 file_stream、不回 direct_link_qualities）。
+// `header` 回包是 `Map<String, List<String>>`，官方 `Oh0.y` 把数组值按单个空格拼成一个值；
+// 多值头（如多条 User-Agent）拼成一行会改变语义，但官方就是这么发的，照抄。
+void VodApiImpl::GetPlayStreamInfoAsync(std::string const& mediaGuid, PlayStreamInfoCallback cb)
+{
+  const std::string deviceId = GetOrCreateDeviceId(m_services.Storage());
+  JsonWriter writer;
+  writer.BeginObject();
+  writer.Key("media_guid").String(mediaGuid);
+  writer.Key("ip").String(deviceId);
+  writer.Key("header").BeginObject();
+  writer.Key("User-Agent").BeginArray().String("trim_player").EndArray();
+  writer.EndObject();
+  writer.Key("level").Int(1);
+  writer.EndObject();
+
+  SendPost("/v/api/v1/stream", writer.Build(),
+           [cb  ](ApiResult response) mutable {
+             ui::PlayStreamInfo info;
+             if (response.Ok() && response.Data())
+             {
+               auto const* data = response.Data();
+               if (auto const* cloud = data->Find("cloud_storage_info");
+                   cloud && cloud->IsObject())
+               {
+                 info.cloud.present = true;
+                 info.cloud.cloudStorageType = json::Int(cloud, "cloud_storage_type");
+                 info.cloud.cloudNickName = json::Str(cloud, "cloud_nick_name");
+                 info.cloud.valid = json::Flag(cloud, "valid");
+                 info.cloud.disabled = json::Flag(cloud, "disabled");
+                 info.cloud.isVip = json::Flag(cloud, "is_vip");
+               }
+               if (auto const* list = data->Find("direct_link_qualities");
+                   list && list->IsArray())
+               {
+                 for (size_t i = 0; i < list->Size(); ++i)
+                 {
+                   auto const& entry = list->At(i);
+                   if (!entry.IsObject()) continue;
+                   ui::DirectLinkQuality quality;
+                   quality.url = json::Str(&entry, "url");
+                   if (quality.url.empty()) continue;
+                   quality.resolution = json::Str(&entry, "resolution");
+                   quality.bitrate = static_cast<int64_t>(json::Num(&entry, "bitrate"));
+                   quality.progressive = json::Flag(&entry, "progressive");
+                   quality.isM3u8 = json::Flag(&entry, "is_m3u8");
+                   info.directLinkQualities.push_back(std::move(quality));
+                 }
+               }
+               if (auto const* header = data->Find("header"); header && header->IsObject())
+               {
+                 auto const* obj = dynamic_cast<JsonValue const*>(header);
+                 for (size_t i = 0; obj && i < obj->Size(); ++i)
+                 {
+                   const std::string& key = obj->KeyAt(i);
+                   if (key.empty()) continue;
+                   auto const& value = obj->At(i);
+                   std::string text;
+                   if (value.IsArray())
+                   {
+                     for (const auto& part : json::StrArray(&value))
+                     {
+                       if (!text.empty()) text += ' ';
+                       text += part;
+                     }
+                   }
+                   else if (value.IsObject())
+                   {
+                     continue;
+                   }
+                   else
+                   {
+                     text = value.AsString();
+                   }
+                   if (!text.empty()) info.headers.emplace_back(key, text);
+                 }
+               }
+             }
+             cb(ToUiResult(response), std::move(info));
+           });
+}
+
 // 取/切清晰度流（t109）：`POST /v/api/v1/play/play`（官方 `VB.e` + `PlayPlayReqParams`）。
 // 字段映射照官方 `C1856nU` 的组包：media_guid / resolution / bitrate / start_timestamp /
 // video_guid / audio_guid / subtitle_guid。`start_timestamp` 是秒（官方 `PlayInfoModel` 的 ts）。

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -54,9 +55,18 @@ void EnsureApartment()
 // 给异步操作加超时与外部取消。
 //
 // 不用裸 get()：AVIOInterruptCB 只在 ffmpeg 自己的调用间隙被问到，卡在 socket 上的
-// 这一次读它管不到。watchdog 线程超时到点就 op.Cancel()；外部 Abort() 则通过
-// m_impl->cancelCurrent 立刻 Cancel。后者是「关闭播放不卡 20 秒」的唯一手段 ——
-// op.get() 不可打断，只有 Cancel() 能让它以取消异常返回。
+// 这一次读它管不到。但也不能只靠 Cancel()：op.get() 内部是 wait_for_completed(INFINITE)，
+// 等的是操作自己的 Completed 事件；Cancel() 只是向传输层发请求，传输层不响应取消
+// （实测 body.ReadAsync 被取消后状态停在 Started）时事件永不 Set，get() 永久挂起。
+// 一旦此时另一个线程在 CloseFile → StopThread → join() 等播放线程，桥的 worker 就被
+// 锁死，之后所有起播都在队列里排着不动（2026-12-23 黑屏取证：线程栈里播放线程停在
+// AwaitCancelable 的 wait_get，worker 停在 CThread::StopThread）。
+//
+// 做法：自己挂 Completed 回调并用条件变量做「有界等待」——
+//   · 完成/出错/被取消 → 回调唤醒，按结果返回或抛出与 get() 相同的异常；
+//   · 超时到点、或外部 Abort() 置位（轮询间隔 100 ms）→ 放弃等待，调 op.Cancel()
+//     并立刻返回取消异常。原操作即使永远不完成也不再阻塞调用方；它的回调只碰
+//     本函数栈上的 shared 状态（shared_ptr 持有），函数返回后不会悬空。
 // 函数体在 Impl 定义之后（要用到 m_impl->cancelMutex / cancelCurrent）。
 
 // 退避阶梯（毫秒）。0.5 s → 1 s → 2 s → 4 s → 8 s，之后封顶 8 s。
@@ -153,69 +163,80 @@ struct CHttpInputStream::Impl
 template<typename TOp>
 auto CHttpInputStream::AwaitCancelable(TOp const& op, int timeoutMs) -> decltype(op.get())
 {
+  struct Shared
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool completed{false};
+    AsyncStatus status{AsyncStatus::Started};
+  };
+  auto shared = std::make_shared<Shared>();
+
+  // 回调里只置状态，不调用 GetResults()：有结果时由等待方取（GetResults 可能在
+  // Error/Canceled 状态下抛异常；回调里不能抛，WinRT 回调抛异常会终结进程）。
+  op.Completed([shared](auto const&, AsyncStatus status) {
+    {
+      std::lock_guard<std::mutex> lock(shared->mutex);
+      shared->status = status;
+      shared->completed = true;
+    }
+    shared->cv.notify_all();
+  });
+
+  // Cancel 只对传输层「可取消」的操作有效；无效时等待方仍按超时/Abort 放弃等待。
+  auto cancelOp = [&op] {
+    try
+    {
+      op.Cancel();
+    }
+    catch (hresult_error const&)
+    {
+    }
+  };
+
   // 把取消器登记到 Impl，Abort()/Close() 从别的线程调它。
   {
     std::lock_guard<std::mutex> lock(m_impl->cancelMutex);
-    m_impl->cancelCurrent = [&op] {
-      try
-      {
-        op.Cancel();
-      }
-      catch (hresult_error const&)
-      {
-      }
-    };
+    m_impl->cancelCurrent = cancelOp;
     // 登记后再复查一次中止位：Abort() 若发生在走到这里之前，已经错过了这次阻塞，
-    // 这里补调 Cancel 让它以取消异常立刻返回；置位后不能阻塞等待。
+    // 这里补调 Cancel；等待循环下一轮也会看到 m_aborted。
     if (m_aborted.load(std::memory_order_relaxed))
-    {
-      try
-      {
-        op.Cancel();
-      }
-      catch (hresult_error const&)
-      {
-      }
-    }
+      cancelOp();
   }
 
-  std::atomic<bool> done{false};
-  std::thread watchdog([&op, &done, timeoutMs] {
-    const int slice = 20;
-    for (int waited = 0; waited < timeoutMs && !done.load(); waited += slice)
-      std::this_thread::sleep_for(std::chrono::milliseconds(slice));
-    if (!done.load())
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+  constexpr auto kPollInterval = std::chrono::milliseconds(100);
+  bool completed = false;
+  AsyncStatus status = AsyncStatus::Started;
+  {
+    std::unique_lock<std::mutex> lock(shared->mutex);
+    while (!shared->cv.wait_for(lock, kPollInterval, [&shared] { return shared->completed; }))
     {
-      try
-      {
-        op.Cancel();
-      }
-      catch (hresult_error const&)
-      {
-      }
+      if (m_aborted.load(std::memory_order_relaxed) ||
+          std::chrono::steady_clock::now() >= deadline)
+        break;
     }
-  });
+    completed = shared->completed;
+    status = shared->status;
+  }
 
-  auto clearCancel = [this] {
+  {
     std::lock_guard<std::mutex> lock(m_impl->cancelMutex);
     m_impl->cancelCurrent = nullptr;
-  };
+  }
 
-  try
+  if (!completed)
   {
-    auto result = op.get();
-    done.store(true);
-    watchdog.join();
-    clearCancel();
-    return result;
+    // 超时或外部中止：让传输层尽量收尾，但不再等它；按取消异常返回，
+    // 调用方（FillOnce/Read）照「被 Abort 取消」分支处理。
+    cancelOp();
+    throw hresult_canceled();
   }
-  catch (...)
-  {
-    done.store(true);
-    watchdog.join();
-    clearCancel();
-    throw;
-  }
+
+  if (status == AsyncStatus::Canceled)
+    throw hresult_canceled();
+  // Error 状态由 GetResults() 抛出原始 hresult_error，保留错误码与消息。
+  return op.GetResults();
 }
 
 CHttpInputStream::CHttpInputStream(std::string url, HttpOptions options)
@@ -278,10 +299,14 @@ bool CHttpInputStream::Open()
   {
     std::lock_guard<std::mutex> lock(m_impl->ioMutex);
     m_impl->client = HttpClient();
-    // 服务端要求的固定 Cookie；Authorization/Authx 每请求另发
-    if (m_impl->client)
+    // 服务端要求的固定 Cookie；Authorization/Authx 每请求另发。
+    // 云盘直连外链是第三方域名，不能带本服务端的 Cookie。
+    if (m_impl->client && !m_options.directLink)
       m_impl->client.DefaultRequestHeaders().TryAppendWithoutValidation(L"Cookie", L"mode=relay");
   }
+
+  if (m_options.deferFirstFill)
+    return true; // 额外的缓存下载器：首次 Seek+Read 时才 Fill
 
   if (!Fill())
   {
@@ -368,14 +393,15 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
 
   // 关键：每次请求各签一次，绝不缓存到成员上。
   // 重试路径也走这里 —— 签名带时间戳，复用旧签名在服务端一定过期。
-  const CAuthx authx(m_options.credentials);
+  // 云盘直连外链不带本服务端的 Authx / Authorization（见 HttpOptions::directLink）。
+  const CAuthx authx(m_options.directLink ? AuthxCredentials{} : m_options.credentials);
   if (authx.IsValid())
   {
     const std::string pathAndQuery =
         parsed.query.empty() ? parsed.path : parsed.path + "?" + parsed.query;
     request.Headers().TryAppendWithoutValidation(L"Authx", to_hstring(authx.Header(pathAndQuery)));
   }
-  if (!m_options.token.empty())
+  if (!m_options.directLink && !m_options.token.empty())
     request.Headers().TryAppendWithoutValidation(L"Authorization", to_hstring(m_options.token));
   for (const auto& header : m_options.extraHeaders)
     request.Headers().TryAppendWithoutValidation(to_hstring(header.first),

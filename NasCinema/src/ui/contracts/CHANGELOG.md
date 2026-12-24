@@ -3,6 +3,30 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-23（播放页 STRM / 云盘直连 UI，issue #95/#98）`PlaybackMediaInfo` 追加（additive）**
+  - `IPlaybackBridge.h` 的 `PlaybackMediaInfo` 追加 `containerFormat`（解封装器探测的容器名，ffmpeg
+    `iformat->name`，可能带逗号别名）与 `videoCodec`（视频流 avcodec 名），STRM 的 `stream/list`
+    没有媒体信息时播放信息面板用它们补全（官方 `isStrmM3u8` + `PlayerInfoView.v`）。
+    实现方：`CVideoPlayer::GetContainerFormat/GetVideoCodecName` + `UiPlaybackBridge::MediaInfo` 已填；
+    自测桩可默认空（`FakePlaybackBridge::SetMediaMeta` 用于 STRM HLS 断言）。
+
+- **2026-12-23（云盘直连外链播放，issue #95/#97）`IPlaybackBridge::OpenAsync` 追加 `directLink`（additive）**
+  - `IPlaybackBridge.h` 的 `OpenAsync` 末尾追加 `bool directLink = false`：true = URL 是云盘直连外链，
+    输入层只发传入的 headers，不发本服务端的 Cookie / Authx / Authorization。
+    实现方：`kodi/bridge/UiPlaybackBridge`（会话级传给 `HttpOptions::directLink`）、
+    自测桩 `ScreensSelfCheck::FakePlaybackBridge` / `NullPlaybackBridge` 已同步；旧调用方不改也能编译。
+
+- **2026-12-23（接入 `/v/api/v1/stream`，issue #95/#96）`IVodApi` 追加（additive）**
+  - `IVodApi.h` 新增 `CloudStorageInfo`（`present` / `cloudStorageType` / `cloudNickName` /
+    `valid` / `disabled` / `isVip`，`isStrm()` = 类型 9001）、`DirectLinkQuality`（`resolution` /
+    `bitrate` / `progressive` / `isM3u8` / `url`）、`PlayStreamInfo`（`cloud` /
+    `directLinkQualities` / `headers`）与纯虚
+    `GetPlayStreamInfoAsync(mediaGuid, PlayStreamInfoCallback)` → `POST /v/api/v1/stream`
+    （官方 `VB.o` + `PlayerViewModel.q`：body `media_guid` + `ip`(device uuid) +
+    `header:{User-Agent:[trim_player]}` + `level:1`；`header` 数组值按单个空格拼，官方 `Oh0.y`）。
+    实现方：`ui/services/VodApi`、自测桩 `ScreensSelfCheck::FakeVod` 与
+    `FrameworkSelfCheck::StubVodApi` 已补齐；`ServicesSelfCheck` 补夹具/断言。
+
 - **2026-12-23（详情页「查看全部」播放信息弹窗，issue #87）`MediaStreams` 追加（additive）**
   - `IVodApi.h` 新增 `MediaStreamVideo` / `MediaStreamAudio` / `MediaStreamSubtitle` 与
     `MediaStreams::{videoStreams, audioStreams, subtitleStreams}`：`stream/list` 三组全量流的原始字段，
@@ -202,6 +226,10 @@
   - `cachedSeconds` 语义：播放器队列里排队的播放时长（上限约 8 秒），**不是**网络已下载时长 ——
     输入流没有缓存状态接口（移植时砍掉了 `XFILE::SCacheStatus`），与官方
     `getFormattedDisplayCachedDuration()` 数值不同、含义一致。
+    **2026-12-24 更正（#99）**：非 HLS 的 HTTP 输入已接 `IInputStream::GetCacheStatus`
+    （`CCachedInputStream`），`cachedSeconds` 变为 `GetCachingTimes().time`（已缓存字节 /
+    实测速率 + 队列时长，可到预读窗口量级）；无缓存状态的输入（本地文件 / HLS）仍走上段
+    的队列时长兜底。见 `kodi/contracts/CHANGELOG.md` 同日 `GetCacheStatus/SetReadRate` 条。
   - 为什么与 `PlaybackInfo` 分开：面板只在可见时按 1 Hz 取，且要拷字符串，不进每帧热路径；
     分开也让实现者按需实现（默认实现 → 现有实现者零改动）。
   - 实现方影响：只有 `kodi/bridge/UiPlaybackBridge.cpp` 需要实现；

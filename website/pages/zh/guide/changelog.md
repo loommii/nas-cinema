@@ -4,6 +4,18 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.6.0.0 {#v1-6-0-0}
+
+*2026-12-24* · [下载 NasCinema-1.6.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.0.0/NasCinema-1.6.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.0.0)
+
+云盘和 STRM 文件现在可以直接播放了，播放也更稳一些。
+
+网盘里的文件（百度、阿里、115、夸克、123 等）播放时默认走网盘直连，速度较快、也更省流量；如果画面颜色或声音不对，可以在播放页底部的云盘按钮里切到「NAS 代理播放」，播放会从当前位置重新开始。STRM 文件固定走直连，点击云盘按钮会提示正在直连播放。
+
+播放页底部会多出云盘图标，播放信息面板里能看出当前是「网盘直连播放」还是「STRM 直连播放」。起播和缓冲时会显示一个旋转的加载图标；网络波动或云盘直连较慢时，播放器会在后台提前预取并缓存后续内容（最多占用 1 GB 临时空间，退出播放即清理）。
+
+升级：直接从 1.5.10.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.5.10.0 {#v1-5-10-0}
 
 *2026-12-23* · [下载 NasCinema-1.5.10.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.10.0/NasCinema-1.5.10.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.10.0)

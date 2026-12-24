@@ -560,6 +560,11 @@ public:
   {
     if (cb) cb(ApiResult{true, 0, {}, false}, QualityResetResult{});
   }
+  // issue #95/#96：`/v/api/v1/stream`；框架自测不模拟云盘，回空结果。
+  void GetPlayStreamInfoAsync(std::string const&, PlayStreamInfoCallback cb) override
+  {
+    if (cb) cb(ApiResult{true, 0, {}, false}, PlayStreamInfo{});
+  }
   // 字幕/音频一族（t115 之后的追加）：框架自测不模拟，回空结果即可。
   // 之前漏了这批，导致本自测编不过（StubVodApi 是抽象类）—— 契约再追加纯虚时这里要跟着补。
   void SearchSubtitlesAsync(std::string const&, std::string const&, SubtitleSearchCallback cb) override

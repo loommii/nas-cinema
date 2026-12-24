@@ -6,8 +6,9 @@
 //   2. 没有 GUI 线程持锁：Kodi 的 CloseFile 用 CSingleExit 放开 GraphicContext 锁，这里不需要。
 //   3. CSelectionStreams 换成「挑第一条能开的视频流/音频流」；语言/声道偏好属 GUI 设置，
 //      等 UI 阶段用消息机补齐。
-//   4. IInputStream 没有缓存状态接口（只有 Read/Seek/GetLength/IsEOF/GetBlockSize/IsRealtime），
-//      GetCachingTimes 改用「队列里排队的播放时长」（Kodi 用 XFILE::SCacheStatus）。
+//   4. IInputStream 的缓存状态接口（GetCacheStatus / SetReadRate）在 #99 已补（带默认实现，
+//      对应 Kodi XFILE::SCacheStatus）：带缓存的输入（CCachedInputStream）走 Kodi 的
+//      GetCachingTimes 水位/速率逻辑；不支持的输入回落「队列里排队的播放时长」（补丁 4 的兜底）。
 //   5. CDVDMsgPlayerSeek::CMode 只有 time/backward/accurate/sync：relative 由调用点换算成绝对时间，
 //      restore/trickplay 没有 EDL/拖动条，不参与。
 //   6. IInputStream 没有 GetIPosTime/NextStream/GetIChapter/GetDisplayTime/CanPause，
@@ -36,6 +37,7 @@
 
 // AV_DISPOSITION_* 在 libavformat 里，契约头只包含 libavcodec
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 
@@ -344,6 +346,12 @@ bool CVideoPlayer::OpenDemuxStream()
 
   m_demuxerSpeed = DVD_PLAYSPEED_NORMAL;
   m_processInfo->SetStateRealtime(false);
+
+  // 对应 Kodi VideoPlayer.cpp:855-858（#99）：源有长度时把源码率告诉输入流缓存（CFileCache 按 1.1x 限速）。
+  int64_t len = m_pInputStream ? m_pInputStream->GetLength() : 0;
+  int64_t tim = m_pDemuxer->GetStreamLength();
+  if (len > 0 && tim > 0)
+    m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
 
   m_offset_pts = 0;
 
@@ -1136,12 +1144,22 @@ void CVideoPlayer::HandlePlaySpeed()
 
   if (m_caching == CACHESTATE_FULL)
   {
-    // 输入流没有缓存状态接口（见文件头补丁 4），用「队列里排队的播放时长」近似缓存水位
-    const double queueTime = GetQueueTime();
-    if (queueTime > 8000.0)
-      SetCaching(CACHESTATE_INIT);
-    else if ((!audioAccepts && m_CurrentAudio.id >= 0) || (!videoAccepts && m_CurrentVideo.id >= 0))
-      SetCaching(CACHESTATE_INIT);
+    CacheInfo cache = GetCachingTimes();
+    if (cache.valid)
+    {
+      // Note: Previously used cache.level >= 1 would keep video stalled
+      // event after cache was full
+      // Talk link: https://github.com/xbmc/xbmc/pull/23760
+      if (cache.level < 0.0 || cache.time > 8.0)
+        SetCaching(CACHESTATE_INIT);
+      // 低速率（cache.level<0）时 Kodi 还弹一条 toast（CGUIDialogKaiToast::QueueNotification）；
+      // 我们 UI 层没有对应组件，这里只切状态（与 Kodi 的缓存决策一致）。
+    }
+    else
+    {
+      if ((!audioAccepts && m_CurrentAudio.id >= 0) || (!videoAccepts && m_CurrentVideo.id >= 0))
+        SetCaching(CACHESTATE_INIT);
+    }
 
     // 实时流：音频队列填到 10% 就进 INIT
     if (m_pInputStream && m_pInputStream->IsRealtime() &&
@@ -2239,8 +2257,13 @@ void CVideoPlayer::SetCaching(ECacheState state)
 {
   if (state == CACHESTATE_FLUSH)
   {
-    // 输入流没有缓存状态（补丁 4）：有队列数据就当满缓存，否则从头 init
-    state = GetQueueTime() > 0.0 ? CACHESTATE_FULL : CACHESTATE_INIT;
+    // 对应 Kodi VideoPlayer.cpp:2241-2246：带缓存状态的输入流走 FULL（按缓存水位/速率决策），
+    // 否则回落到「有队列数据就当满缓存，否则从头 init」的老逻辑（补丁 4）。
+    CacheInfo cache = GetCachingTimes();
+    if (cache.valid)
+      state = CACHESTATE_FULL;
+    else
+      state = GetQueueTime() > 0.0 ? CACHESTATE_FULL : CACHESTATE_INIT;
   }
 
   if (m_caching == state)
@@ -2375,6 +2398,64 @@ double CVideoPlayer::GetCacheTime() const
   return m_State.cache_time;
 }
 
+// 对应 Kodi VideoPlayer.cpp:1802-1854。输入流带缓存（#99：CCachedInputStream / CFileCache）时
+// 返回真实缓存状态；否则 valid=false，调用方回落到「队列时长」的老逻辑（补丁 4）。
+CacheInfo CVideoPlayer::GetCachingTimes()
+{
+  CacheInfo info{false, 0.0, 0.0, false};
+
+  if (!m_pInputStream || !m_pDemuxer)
+    return info;
+
+  XFILE::SCacheStatus status;
+  if (!m_pInputStream->GetCacheStatus(&status))
+    return info;
+
+  const uint64_t& maxforward = status.maxforward;
+  const uint64_t& cached = status.forward;
+  const uint32_t& currate = status.currate;
+  const uint32_t& maxrate = status.maxrate;
+  const uint32_t& lowrate = status.lowrate;
+  (void)maxrate;
+
+  int64_t length = m_pInputStream->GetLength();
+  int64_t remain = length - m_pInputStream->Seek(0, SEEK_CUR);
+
+  if (length <= 0 || remain < 0)
+    return info;
+
+  double queueTime = GetQueueTime();
+  double play_sbp = DVD_MSEC_TO_TIME(m_pDemuxer->GetStreamLength()) / length;
+  double queued = 1000.0 * queueTime / play_sbp;
+
+  info.level = 0.0;
+  info.offset = (cached + queued) / length;
+  info.time = 0.0;
+  info.valid = true;
+
+  if (currate == 0)
+    return info;
+
+  // estimated playback time of current cached bytes
+  const double cacheTime = (static_cast<double>(cached) / currate) + (queueTime / 1000.0);
+
+  // cache level as current forward bytes / max forward bytes [0.0 - 1.0]
+  const double cacheLevel = (maxforward > 0) ? static_cast<double>(cached) / maxforward : 0.0;
+
+  info.time = cacheTime;
+
+  if (lowrate > 0)
+  {
+    // buffer is full & our read rate is too low
+    CLog::LogF(LOGDEBUG, "Readrate {} was too low with {} required", lowrate, maxrate);
+    info.level = -1.0;
+  }
+  else
+    info.level = cacheLevel;
+
+  return info;
+}
+
 bool CVideoPlayer::GetVideoDecodeInfo(bool& hw, std::string& decoder, std::string& pixelFormat,
                                       int& width, int& height, float& fps) const
 {
@@ -2391,6 +2472,25 @@ int CVideoPlayer::GetVideoBitrateBps() const
 {
   // m_VideoPlayerVideo 在关流时销毁，调用方须持桥的 render 锁（见头文件限制）。
   return m_VideoPlayerVideo ? m_VideoPlayerVideo->GetVideoBitrate() : 0;
+}
+
+std::string CVideoPlayer::GetContainerFormat() const
+{
+  // m_pDemuxer 同样在关流时 reset（与上面同一条互斥限制）。
+  return m_pDemuxer ? m_pDemuxer->GetContainerFormat() : std::string();
+}
+
+std::string CVideoPlayer::GetVideoCodecName() const
+{
+  // 官方 ijk `IJKM_KEY_CODEC_NAME`：取视频流的编解码器名（avcodec_get_name，如 hevc / h264）。
+  if (!m_pDemuxer) return std::string();
+  for (CDemuxStream* stream : m_pDemuxer->GetStreams())
+  {
+    if (!stream || stream->type != STREAM_VIDEO || stream->disabled) continue;
+    const AVCodec* codec = avcodec_find_decoder(stream->codec);
+    if (codec) return avcodec_get_name(codec->id);
+  }
+  return std::string();
 }
 
 void CVideoPlayer::GetAudioDecodeInfo(std::string& decoder, std::string& channels,
@@ -2891,12 +2991,32 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   state.caching = m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY;
 
-  const double queueTime = GetQueueTime();
+  double queueTime = GetQueueTime();
+  CacheInfo cache = GetCachingTimes();
 
-  // 缓存水位：没有输入流缓存状态（补丁 4），用队列时长当水位（Kodi 的兜底分支也是 8000ms 满）
-  state.cache_level = std::min(1.0, queueTime / 8000.0);
-  state.cache_offset = state.timeMax > 0.0 ? queueTime / state.timeMax : 0.0;
-  state.cache_time = queueTime / 1000.0;
+  if (cache.valid)
+  {
+    state.cache_level = std::max(0.0, std::min(1.0, cache.level));
+    state.cache_offset = cache.offset;
+    state.cache_time = cache.time;
+  }
+  else
+  {
+    // 缓存水位：输入流没有缓存状态（补丁 4），用队列时长当水位（Kodi 的兜底分支也是 8000ms 满）
+    state.cache_level = std::min(1.0, queueTime / 8000.0);
+    state.cache_offset = state.timeMax > 0.0 ? queueTime / state.timeMax : 0.0;
+    state.cache_time = queueTime / 1000.0;
+  }
+
+  XFILE::SCacheStatus status;
+  if (m_pInputStream && m_pInputStream->GetCacheStatus(&status))
+  {
+    state.cache_bytes = status.forward;
+    if (state.timeMax)
+      state.cache_bytes += m_pInputStream->GetLength() * (int64_t)(queueTime / state.timeMax);
+  }
+  else
+    state.cache_bytes = 0;
 
   state.timestamp = m_clock.GetAbsoluteClock();
 

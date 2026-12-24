@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.6.0.0 {#v1-6-0-0}
+
+*2026-12-24* · [Download NasCinema-1.6.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.0.0/NasCinema-1.6.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.0.0)
+
+Cloud storage and STRM files can now be played directly, and playback is steadier too.
+
+Files on cloud drives (Baidu, Alibaba, 115, Quark, 123 and others) play over a direct cloud link by default — faster and lighter on traffic. If colors or audio look off, switch to "NAS proxy playback" from the cloud button at the bottom of the player; playback restarts from the current position. STRM files always use the direct link, and pressing the cloud button shows a notice that it is playing directly.
+
+A cloud icon now appears at the bottom of the player, and the playback info panel shows whether you are on "Cloud direct playback" or "STRM direct playback". A spinning loader shows while starting and buffering. When the network fluctuates or the cloud link is slow, the player prefetches and caches upcoming content in the background (up to 1 GB of temporary space, cleared when playback ends).
+
+Upgrade: install directly from 1.5.10.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.5.10.0 {#v1-5-10-0}
 
 *2026-12-23* · [Download NasCinema-1.5.10.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.5.10.0/NasCinema-1.5.10.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.5.10.0)

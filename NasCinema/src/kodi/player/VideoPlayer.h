@@ -46,6 +46,15 @@ class CDemuxStream;
 class CVideoPlayerSubtitle;
 struct PreparedSubtitleFile;
 
+// 对应 Kodi VideoPlayer.h:239-245（#99：输入流缓存状态，GetCachingTimes 用）
+struct CacheInfo
+{
+  double level;  // current cache level
+  double offset; // percentage of file ahead of current position
+  double time;   // estimated playback time of current cached bytes
+  bool valid;
+};
+
 // 播放线程字幕命令。外挂解析器已在桥 worker 上准备好，播放线程只做提交。
 enum class PlayerSubtitleCommandKind
 {
@@ -85,6 +94,7 @@ struct SPlayerState
     cache_level = 0.0;
     cache_offset = 0.0;
     cache_time = 0.0;
+    cache_bytes = 0;
     lastSeek = 0;
     streamsReady = false;
   }
@@ -109,6 +119,7 @@ struct SPlayerState
   double cache_level;
   double cache_offset;
   double cache_time;
+  int64_t cache_bytes; // number of bytes current's cached
 };
 
 // 对应 Kodi VideoPlayer.h:106-172
@@ -272,10 +283,15 @@ public:
   // 限制：调用方必须与 OpenFile/CloseFile 互斥（桥用 m_renderMutex 保证），
   // 因为 m_VideoPlayerVideo 在关流时会被销毁。
   double GetCacheTime() const;
+  CacheInfo GetCachingTimes(); // #99：对应 Kodi VideoPlayer.cpp:1802-1854
   bool GetVideoDecodeInfo(bool& hw, std::string& decoder, std::string& pixelFormat, int& width,
                           int& height, float& fps) const;
   int GetVideoBitrateBps() const;
   void GetAudioDecodeInfo(std::string& decoder, std::string& channels, int& sampleRate) const;
+  // issue #95/#98（additive）：播放信息面板的 STRM 元数据补全（官方 ijk `format` / 视频流 `codec_name`）。
+  // 容器名取 demuxer 的 `iformat->name`（可能逗号分隔）；视频编码名取 avcodec 名（如 hevc）。
+  std::string GetContainerFormat() const;
+  std::string GetVideoCodecName() const;
 
   // --- 时钟/显示
   IClock& GetClock() { return m_clock; }

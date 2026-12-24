@@ -1382,5 +1382,14 @@ std::string CDVDDemuxFFmpeg::GetFileName()
   return "";
 }
 
+std::string CDVDDemuxFFmpeg::GetContainerFormat() const
+{
+  // issue #95/#98：`iformat->name` 是 ffmpeg 探测到的容器名（可能带逗号别名，如 "hls,applehttp"）。
+  // 用 SafeFormatName（同一文件里已有的判空版本），空格式返回空串而不是 "<unnamed>" 给上层判断。
+  if (!m_pFormatContext || !m_pFormatContext->iformat || !m_pFormatContext->iformat->name)
+    return "";
+  return m_pFormatContext->iformat->name;
+}
+
 
 
