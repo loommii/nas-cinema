@@ -73,9 +73,10 @@ struct PlaybackInfo
 // 播放层实际解码参数的只读快照（播放信息面板的本地部分）。
 // 与 PlaybackInfo 分开：面板只在可见时按 1 Hz 取，且要拷字符串，不该进每帧热路径。
 //
-// `cachedSeconds` 是「播放器队列里排队的播放时长」，不是网络已下载时长：输入流没有
-// 缓存状态接口（播放层移植时砍掉了 XFILE::SCacheStatus），所以它比官方
-// `getFormattedDisplayCachedDuration()` 偏小（上限约 8 秒）。含义一致，数值不同。
+// `cachedSeconds`：#99 起非 HLS 的 HTTP 输入套了 `CCachedInputStream`（CFileCache），
+// 值是 `GetCachingTimes().time`（已缓存字节 / 实测速率 + 队列时长，可到几十秒 = 预读窗口）；
+// 无缓存状态的输入（本地文件 / HLS / 未接缓存）仍回落「播放器队列里排队的播放时长」
+// （上限约 8 秒）。与官方 `getFormattedDisplayCachedDuration()` 同义。
 struct PlaybackMediaInfo
 {
   double cachedSeconds = 0.0;
@@ -89,6 +90,11 @@ struct PlaybackMediaInfo
   std::string audioDecoder;
   std::string audioChannels;  // 声道布局串（stereo / 5.1(side)…）
   int audioSampleRate = 0;
+  // issue #95/#98：播放层实际解封装/解码到的容器与视频编码（官方 ijk 的 `format` / `codec_name`）。
+  // STRM 直连时 `stream/list` 没有媒体信息（宽高/编码全是 0），面板改用这里的实测值补全；
+  // 容器名是 ffmpeg `iformat->name`（如 "hls,applehttp" / "matroska,webm"），可能带逗号别名。
+  std::string containerFormat;
+  std::string videoCodec;
 };
 
 // 播放事件（工作线程回调；屏只置标志）
@@ -187,13 +193,16 @@ public:
   // subtitleMode 决定是否允许内置字幕参与起播；Embedded 时 subtitleStream 是唯一目标。
   // 旧接口用轨号加 subtitleVisible 无法表达外挂必须禁用内置流（强制轨还会绕过显隐），
   // 所以不再保留那条无类型入口。
+  // directLink（issue #95/#97）：URL 是云盘直连外链，输入层只发 headers 里的头，
+  // 不发本服务端的 Cookie / Authx / Authorization（凭据不能泄给外链域名）。
   virtual bool OpenAsync(std::string const& url,
                          std::vector<std::pair<std::string, std::string>> const& headers,
                          int64_t startMs,
                          uint64_t playbackSession,
                          SubtitleStartMode subtitleMode = SubtitleStartMode::Default,
                          int subtitleStream = -1,
-                         int audioStream = -1) = 0;
+                         int audioStream = -1,
+                         bool directLink = false) = 0;
   // 关闭（异步；正常 < 100 ms，UI 不得同步等待）
   virtual void CloseAsync() = 0;
 

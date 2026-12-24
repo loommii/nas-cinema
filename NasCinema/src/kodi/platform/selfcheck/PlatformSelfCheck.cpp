@@ -112,6 +112,29 @@ bool PlatformSelfCheck()
     ok = ok && !thread.IsRunning();
   }
 
+  // 4b) issue #95：线程自己退出（Process 返回）且没人 join，再 Create 不得触发 std::terminate。
+  {
+    class COneShotThread : public CThread
+    {
+    public:
+      COneShotThread() : CThread("OneShot") {}
+      std::atomic<int> runs{0};
+
+    protected:
+      void Process() override { runs++; }
+    };
+    COneShotThread thread;
+    thread.Create();
+    for (int i = 0; i < 200 && thread.IsRunning(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ok = ok && !thread.IsRunning() && thread.runs.load() == 1;
+    thread.Create();  // 旧句柄仍 joinable：先 join 再起新线程
+    for (int i = 0; i < 200 && thread.IsRunning(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ok = ok && thread.runs.load() == 2;
+    thread.StopThread(true);
+  }
+
   // 5) 消息队列：Put/Get 顺序、水位、Abort 打断等待
   {
     CDVDMessageQueue queue("SelfCheck");

@@ -74,6 +74,11 @@ constexpr double kResumeBarSeconds = 5.0;
 constexpr float kPauseIconSize = 180.0f;
 constexpr double kPauseIconPopSeconds = 0.5;
 constexpr float kPauseIconPeak = 1.3f;
+// 加载转圈：官方 `iv_loading` 是 `wrap_content` 的 `player_icon_loading`（xxxhdpi 400px =
+// 100dp，150×150 视觉直径），四边约束居中；`C1511jT.e()` 启动 1000ms 线性旋转 0→360° 循环，
+// `d()` 取消并把 rotation 归零。
+constexpr float kLoadingIconSize = 100.0f;
+constexpr double kLoadingPeriodSec = 1.0;
 // 暂停请求发出后等桥回写 Paused 的窗口。桥由 worker 异步回写，窗口内 Info() 仍可能报
 // Playing；这段里既不能把图标清掉（会整段丢图标），也不能无限等（暂停没生效就要撤）。
 constexpr double kPauseIconArmSeconds = 0.5;
@@ -173,7 +178,8 @@ constexpr float kQualityChildW = 580.0f;
 inline constexpr wchar_t const* kIconQualityRoutine = L"";   // dashboard（四宫格）
 inline constexpr wchar_t const* kIconQualityAdvanced = L"";  // settings 齿轮 outline
 
-// tab 页标识（顺序照官方 `TT.java:24-51`，剧集时「选集」插在 0 位）。
+// tab 页标识（顺序照官方 `TT.java:24-51`，剧集时「选集」插在 0 位；云盘 tab 按官方
+// `setCloudInfo`：有云盘且已有云盘项时插到末项前，否则追加到末尾）。
 enum class TabPage
 {
   Episode = 0,
@@ -182,6 +188,7 @@ enum class TabPage
   Audio,
   Speed,
   Settings,
+  Cloud,  // 云盘 tab（issue #95/#98）：图标 + 遮罩名；点开 = STRM 提示 / 网盘直连·NAS 代理弹窗
 };
 
 // 倍速不跨会话保持：退出播放页再进、切下一集、重新播放、从头开始 —— 一律回到 1.0x。
@@ -299,6 +306,9 @@ public:
     m_headers.clear();
     m_state = PlaybackState::Opening;
     m_error.clear();
+    m_mediaReady = false;
+    m_caching = false;
+    m_loadingAngle = 0.0f;
     m_hudVisible = true;
     m_idleSeconds = 0.0;
     // 退出确认与左右键累计也随会话复位（同上：原地切集不重建实例）。
@@ -406,6 +416,14 @@ public:
     m_qualityBusy = false;
     m_originalResolution.clear();
     m_originalBitrate = 0;
+    // issue #95/#97：云盘直连/服务器流信息随会话复位（/stream 回包后重新填）。
+    m_cloudInfo = CloudStorageInfo{};
+    m_serverHeaders.clear();
+    m_directLinkQualities.clear();
+    m_directLinkMode = false;
+    m_proxyUrl.clear();
+    m_proxyHeaders.clear();
+    m_playModeOpen = false;
     // 字幕轨随会话复位：拉取在 play/info 回包之后（见 OnEnter 末尾），原地切集时旧集的轨
     // 会一直留在面板里直到新回包到达，所以先清空。
     // 空态提示只在「确实加载过且一条都没有」时显示（`m_subtitlesLoaded`），
@@ -514,14 +532,28 @@ public:
   // 入口参数不参与（官方 `Yh0.A` 只传 guid）。
   bool HasEpisodeTab() const { return !m_seasonGuid.empty(); }
 
-  // 当前 tab 顺序（官方 `TT` 的 items 数组）：剧集时前置「选集」。
+  // 官方 `TrimPlayerView.setCloudInfo` 的条件：云盘信息存在且有直连档位（`Oh0.G`）才出云盘 tab。
+  bool HasCloudTab() const
+  {
+    return m_cloudInfo.present && !m_directLinkQualities.empty();
+  }
+
+  // 当前 tab 顺序（官方 `TT` 的 items 数组）：剧集时前置「选集」；STRM 时移除「分辨率」
+  // （官方 `TrimPlayerView.J()` 对 `isStrmType` 删 `id_resolution`）；有云盘 tab 时追加到末尾
+  // （官方 `setCloudInfo` 的 `f(ut)`）。
   std::vector<TabPage> TabOrder() const
   {
-    if (HasEpisodeTab())
-      return {TabPage::Episode, TabPage::Resolution, TabPage::Subtitle, TabPage::Audio,
-              TabPage::Speed, TabPage::Settings};
-    return {TabPage::Resolution, TabPage::Subtitle, TabPage::Audio, TabPage::Speed,
-            TabPage::Settings};
+    std::vector<TabPage> order;
+    if (HasEpisodeTab()) order.push_back(TabPage::Episode);
+    if (!m_cloudInfo.isStrm()) order.push_back(TabPage::Resolution);
+    order.push_back(TabPage::Subtitle);
+    order.push_back(TabPage::Audio);
+    order.push_back(TabPage::Speed);
+    order.push_back(TabPage::Settings);
+    // 官方 `setCloudInfo`：首次无云盘项时 `f(ut)` 追加到末尾（已有云盘项才是 `j(size-1, ut)` 替换，
+    // 本实现每次会话只设一次，等价追加）。
+    if (HasCloudTab()) order.push_back(TabPage::Cloud);
+    return order;
   }
 
   std::wstring TabLabel(TabPage page) const
@@ -534,8 +566,31 @@ public:
     case TabPage::Audio: return L"音频";
     case TabPage::Speed: return SpeedLabel(m_speed);
     case TabPage::Settings: return L"设置";
+    case TabPage::Cloud: return CloudTabLabel();
     }
     return {};
+  }
+
+  // 官方 `CloudStorageInfoModel.getMaskName()`：STRM 返回空串（纯图标 tab）；
+  // 1 字 → `*`；2 字 → `首*`；≥3 字 → `首 + *×min(len-2,3) + 尾`；空 → `*`。
+  std::wstring CloudTabLabel() const
+  {
+    if (!m_cloudInfo.present || m_cloudInfo.isStrm()) return std::wstring();
+    const std::wstring raw = Wide(m_cloudInfo.cloudNickName);
+    if (raw.empty()) return L"*";
+    if (raw.size() == 1) return L"*";
+    if (raw.size() == 2) return raw.substr(0, 1) + L"*";
+    const size_t stars = std::min<size_t>(raw.size() - 2, 3);
+    return raw.substr(0, 1) + std::wstring(stars, L'*') + raw.substr(raw.size() - 1);
+  }
+
+  // 云盘 tab 宽度：STRM（遮罩名为空）64；其它 = 12 + 图标 40 + 10 + 文字宽 + 16（下限 64）。
+  float CloudTabWidth(TextMetrics& tm) const
+  {
+    const std::wstring mask = CloudTabLabel();
+    if (mask.empty()) return 64.0f;
+    const TextStyle style = Text(32.0f, style::textTitle, style::weightBold);
+    return std::max(64.0f, 12.0f + 40.0f + 10.0f + tm.MeasureText(mask, style).w + 16.0f);
   }
 
   // 取播放地址并起播。错误页的「重试」也走这里（官方 `PlayerErrorView` 的
@@ -566,7 +621,7 @@ public:
     const ui::PlayInfoRequest requested = request;
     ctx.vod.GetPlayUrlAsync(request, [this, queue, token, epoch, guid,
                                       requested](ApiResult result, PlayUrl url) {
-      queue->Post(0, [this, token, epoch, guid, requested, result,
+      queue->Post(0, [this, queue, token, epoch, guid, requested, result,
                       url = std::move(url)]() {
         if (!token->alive || epoch != m_epoch || guid != m_guid) return;
         if (!result.transportOk)
@@ -623,70 +678,185 @@ public:
         }
         // play/info 给的是直连地址：本会话不是转码会话（切档时 selectQuality 据此选路径）。
         m_transcodeSession = false;
-        // 标题两行按官方 `PlayerMediaInfoView.setMediaInfo`（PlayerMediaInfoView.java:55-110）：
-        //   剧集：大标题 = item.tv_title（剧名）；上一行 = [第N季 · ]第N集 · 集名；
-        //   非剧集：大标题 = item.title，没有上一行；
-        //   直播：没有上一行（官方把 tv_episode 设为 gone）。
-        BuildTitleLines(url);
-        // 「选集」的唯一判据（官方 `C0839bi.s()`）：`parent_guid` 非空 → 季里的一集，
-        // 补 tab、拉同季、默认抽屉页切「选集」。入口参数不参与，空值就是不显示。
-        m_seasonGuid = url.parentGuid;
-        if (!m_seasonGuid.empty())
-        {
-          if (!m_epPrefRequested)
-          {
-            m_epPrefRequested = true;
-            LoadEpisodeViewPreference(Host().Context());
-          }
-          LoadSiblings(Host().Context());
-          // 抽屉还没开过才改默认页：用户已经开始操作了就别把他手里的 tab 抽走。
-          if (!m_drawerOpen) m_drawerTab = TabPage::Episode;
-        }
-        // 片头/片尾跳过（官方 `C0839bi.f()` / `h()`）：三个条件缺一不可 ——
-        // 设置值 >0（片尾另需 >=3）、片头+片尾不超过「时长−5」、时长未知时按有效处理。
-        const int64_t durationMs = static_cast<int64_t>(url.durationSec) * 1000;
-        const bool skipValid =
-            durationMs <= 0 ||
-            static_cast<int64_t>(url.skipOpeningSec + url.skipEndingSec) * 1000 <=
-                durationMs - 5000;
-        m_skipOpeningMs =
-            (skipValid && url.skipOpeningSec > 0) ? static_cast<int64_t>(url.skipOpeningSec) * 1000 : 0;
-        m_skipEndingMs =
-            (skipValid && url.skipEndingSec >= 3) ? static_cast<int64_t>(url.skipEndingSec) * 1000 : 0;
-        m_endSkipRemain = -1.0;
-        m_endSkipToasted = false;
-        // 起播位置 = max(续播点, 有效片头)（官方 `C0839bi.y(true)`）；`startTimestamp` 本身
-        // 已在 services 里做过「看完重播从 0 起」的夹逼。
-        const int64_t effectiveStartMs = std::max(url.startMs, m_skipOpeningMs);
-        m_startMs = effectiveStartMs;
-        // 官方 `TrimPlayerView.java:843-858`：片头生效且就是实际起点时只给一条「已自动跳过片头」，
-        // 否则若真有续播点才弹续播提示条（纯跳过片头不弹）。
-        if (m_skipOpeningMs > 0 && effectiveStartMs == m_skipOpeningMs)
-        {
-          Host().ShowToast(L"已自动跳过片头");
-          FnTv::Log("UI 播放：自动跳过片头 %d 秒", url.skipOpeningSec);
-        }
-        else if (url.startMs > 0)
-        {
-          m_resumeBarVisible = true;
-          m_resumeBarRemain = kResumeBarSeconds;
-          // 恢复会话（冷启动回播放页）不把焦点交给提示条：用户回来第一下按 A
-          // 应当继续播放，而不是「关闭提示条」（提示条 5 s 后自己关）。
-          m_resumeFocusPending = !m_pauseOnStartPending;
-        }
-        ScreenContext& context = Host().Context();
-        m_subtitleGuidFromServer =
-            !requested.subtitleGuid.empty() ? requested.subtitleGuid : url.subtitleGuid;
-        m_audioGuidFromServer = !requested.audioGuid.empty() ? requested.audioGuid : url.audioGuid;
-        const int startAudioIndex = ResolveEmbeddedIndexByGuid(m_audioGuidFromServer, /*audio*/ true);
-        m_playInfoArrived = true;
-        FnTv::Log("UI 播放：起播选音轨 请求=%s 回包=%s（用 %s）→ 起播音轨号 %d", requested.audioGuid.c_str(),
-                  url.audioGuid.c_str(), m_audioGuidFromServer.c_str(), startAudioIndex);
-        // 播放地址、记住的字幕 guid 已到齐；还缺轨类型时这里只登记等待，不打开播放器。
-        TryOpenPlannedPlayback(context, startAudioIndex);
-        ApplyServerAudioSelection();
+        // issue #95/#97：官方 `PlayerViewModel.q()` 在 play/info 之后按 media_guid 调
+        // `/v/api/v1/stream` 决定能不能走云盘直连外链；这里链式发一次，回包后再真正打开。
+        // 官方 `q(z=false)` 在 `play/info` 之后发（不是并发），保证 media_guid 是 play/info 选的那个文件。
+        const std::string mediaGuidForStream = m_record.mediaGuid;
+        // url 原先在 queue->Post 的外层回调里按值传入，这里要再往外传一层：
+        // 拷一份给 GetPlayStreamInfoAsync 的回调（不必 move，字符串很短）。
+        const PlayUrl playUrl = url;
+        MessageQueue* const postQueue = queue;
+        Host().Context().vod.GetPlayStreamInfoAsync(
+            mediaGuidForStream,
+            [this, postQueue, token, epoch, guid, playUrl, requested, mediaGuidForStream](
+                ApiResult streamResult, PlayStreamInfo info) {
+              postQueue->Post(0, [this, token, epoch, guid, playUrl, requested, mediaGuidForStream,
+                                  streamResult, info = std::move(info)]() {
+                if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+                ApplyStreamInfoAndOpen(Host().Context(), playUrl, streamResult, info,
+                                       mediaGuidForStream, requested);
+              });
+            });
       });
     });
+  }
+
+  // 偏好键：`trim_cloud_play_<cloud_storage_type>`（官方 `C2299se.b`，缺省 true）。
+  static std::string CloudDirectPrefKey(int cloudStorageType)
+  {
+    return "trim_cloud_play_" + std::to_string(cloudStorageType);
+  }
+
+  // 按 `/v/api/v1/stream` 回包决定起播方式并打开（issue #95/#97）。
+  // 直连条件（官方 `Oh0.G` + `C2299se.b`）：`direct_link_qualities` 非空，且 STRM 恒直连、
+  // 其他云盘类型看偏好（缺省 true）。`/stream` 失败/旧服务端不支持时静默回退 `media/range`；
+  // `-7015`（STRM 无转码权限）按官方 `TrimPlayerView.N` 给专有文案并进错误页（官方 `JL` 的
+  // `errorCode == -7015` 分支同样不给 data、直接回错误页文案）。
+  void ApplyStreamInfoAndOpen(ScreenContext& ctx, ui::PlayUrl const& url,
+                              ApiResult const& streamResult, ui::PlayStreamInfo const& info,
+                              std::string const& mediaGuidForStream,
+                              ui::PlayInfoRequest const& requested)
+  {
+    m_cloudInfo = info.cloud;
+    m_serverHeaders = info.headers;
+    m_directLinkQualities = info.directLinkQualities;
+    m_proxyUrl = url.url;
+    m_proxyHeaders = url.headers;
+    m_directLinkMode = false;
+    if (streamResult.transportOk && streamResult.code == -7015)
+    {
+      m_error = "暂无权限播放此 STRM 文件中的链接。请联系管理员开通权限。";
+      m_state = PlaybackState::Error;
+      m_openIssued = false;
+      return;
+    }
+    if (streamResult.transportOk && streamResult.code == 0 &&
+        !info.directLinkQualities.empty())
+    {
+      bool direct = info.cloud.isStrm();
+      if (!direct && info.cloud.present)
+      {
+        std::string pref;
+        const bool stored = ctx.services.Storage().GetString(
+            CloudDirectPrefKey(info.cloud.cloudStorageType), pref);
+        direct = !stored || pref != "0";
+      }
+      if (direct)
+      {
+        m_directLinkMode = true;
+        m_url = info.directLinkQualities.front().url;
+        m_headers = info.headers;  // 服务端给的 header；不带本服务端 token/Authx/Cookie
+      }
+    }
+    if (!m_directLinkMode)
+    {
+      // 现状路径：`media/range` + play/info 的会话头（Authorization + Cookie: mode=relay）。
+      // 直连档位保留在 m_directLinkQualities：云盘 tab 要一直在（可随时切回网盘直连）。
+      m_url = url.url;
+      m_headers = url.headers;
+    }
+    FnTv::Log("UI 播放：流信息 media=%s cloud=%d(strm=%d) direct=%d 外链档位=%zu 头=%zu",
+              mediaGuidForStream.c_str(), info.cloud.cloudStorageType,
+              info.cloud.isStrm() ? 1 : 0, m_directLinkMode ? 1 : 0,
+              info.directLinkQualities.size(), m_headers.size());
+    if (m_directLinkMode) FillQualitiesFromDirectLink();
+    // STRM 移除「分辨率」tab：抽屉若已停在分辨率（/stream 回包前默认页），切到第一个可用 tab。
+    if (m_cloudInfo.isStrm() && m_drawerTab == TabPage::Resolution)
+    {
+      const std::vector<TabPage> order = TabOrder();
+      if (!order.empty()) m_drawerTab = order.front();
+    }
+    // 之后沿用原回调里的剩余流程：标题 / 选集 / 片头片尾 / 起播。
+    FinishStartWithPlayUrl(ctx, url, requested);
+  }
+
+  // 直连模式下把 `direct_link_qualities` 填进分辨率页的档位表（首项 = 原画，官方
+  // `setOriginalQuality(true)`）。`play/quality` 是服务端转码档位，直连时不用。
+  void FillQualitiesFromDirectLink()
+  {
+    m_qualities.clear();
+    for (const auto& d : m_directLinkQualities)
+    {
+      PlayQuality q;
+      q.resolution = d.resolution;
+      q.bitrate = d.bitrate;
+      q.progressive = d.progressive;
+      q.isM3u8 = d.isM3u8;
+      q.url = d.url;
+      m_qualities.push_back(std::move(q));
+    }
+    m_qualityLoaded = true;
+    m_qualityLoading = false;
+    m_qualityFailed = false;
+    RebuildQualityRows();
+  }
+
+  // play/info 回包到达后的剩余流程（标题 / 选集 / 片头片尾 / 起播）。从 StartPlayback
+  // 原回调里抽出来，`/stream` 回包后由 ApplyStreamInfoAndOpen 调用。
+  void FinishStartWithPlayUrl(ScreenContext& ctx, PlayUrl const& url,
+                              PlayInfoRequest const& requested)
+  {
+    // 标题两行按官方 `PlayerMediaInfoView.setMediaInfo`（PlayerMediaInfoView.java:55-110）：
+    //   剧集：大标题 = item.tv_title（剧名）；上一行 = [第N季 · ]第N集 · 集名；
+    //   非剧集：大标题 = item.title，没有上一行；
+    //   直播：没有上一行（官方把 tv_episode 设为 gone）。
+    BuildTitleLines(url);
+    // 「选集」的唯一判据（官方 `C0839bi.s()`）：`parent_guid` 非空 → 季里的一集，
+    // 补 tab、拉同季、默认抽屉页切「选集」。入口参数不参与，空值就是不显示。
+    m_seasonGuid = url.parentGuid;
+    if (!m_seasonGuid.empty())
+    {
+      if (!m_epPrefRequested)
+      {
+        m_epPrefRequested = true;
+        LoadEpisodeViewPreference(Host().Context());
+      }
+      LoadSiblings(Host().Context());
+      // 抽屉还没开过才改默认页：用户已经开始操作了就别把他手里的 tab 抽走。
+      if (!m_drawerOpen) m_drawerTab = TabPage::Episode;
+    }
+    // 片头/片尾跳过（官方 `C0839bi.f()` / `h()`）：三个条件缺一不可 ——
+    // 设置值 >0（片尾另需 >=3）、片头+片尾不超过「时长−5」、时长未知时按有效处理。
+    const int64_t durationMs = static_cast<int64_t>(url.durationSec) * 1000;
+    const bool skipValid =
+        durationMs <= 0 ||
+        static_cast<int64_t>(url.skipOpeningSec + url.skipEndingSec) * 1000 <=
+            durationMs - 5000;
+    m_skipOpeningMs =
+        (skipValid && url.skipOpeningSec > 0) ? static_cast<int64_t>(url.skipOpeningSec) * 1000 : 0;
+    m_skipEndingMs =
+        (skipValid && url.skipEndingSec >= 3) ? static_cast<int64_t>(url.skipEndingSec) * 1000 : 0;
+    m_endSkipRemain = -1.0;
+    m_endSkipToasted = false;
+    // 起播位置 = max(续播点, 有效片头)（官方 `C0839bi.y(true)`）；`startTimestamp` 本身
+    // 已在 services 里做过「看完重播从 0 起」的夹逼。
+    const int64_t effectiveStartMs = std::max(url.startMs, m_skipOpeningMs);
+    m_startMs = effectiveStartMs;
+    // 官方 `TrimPlayerView.java:843-858`：片头生效且就是实际起点时只给一条「已自动跳过片头」，
+    // 否则若真有续播点才弹续播提示条（纯跳过片头不弹）。
+    if (m_skipOpeningMs > 0 && effectiveStartMs == m_skipOpeningMs)
+    {
+      Host().ShowToast(L"已自动跳过片头");
+      FnTv::Log("UI 播放：自动跳过片头 %d 秒", url.skipOpeningSec);
+    }
+    else if (url.startMs > 0)
+    {
+      m_resumeBarVisible = true;
+      m_resumeBarRemain = kResumeBarSeconds;
+      // 恢复会话（冷启动回播放页）不把焦点交给提示条：用户回来第一下按 A
+      // 应当继续播放，而不是「关闭提示条」（提示条 5 s 后自己关）。
+      m_resumeFocusPending = !m_pauseOnStartPending;
+    }
+    m_subtitleGuidFromServer =
+        !requested.subtitleGuid.empty() ? requested.subtitleGuid : url.subtitleGuid;
+    m_audioGuidFromServer = !requested.audioGuid.empty() ? requested.audioGuid : url.audioGuid;
+    const int startAudioIndex = ResolveEmbeddedIndexByGuid(m_audioGuidFromServer, /*audio*/ true);
+    m_playInfoArrived = true;
+    FnTv::Log("UI 播放：起播选音轨 请求=%s 回包=%s（用 %s）→ 起播音轨号 %d", requested.audioGuid.c_str(),
+              url.audioGuid.c_str(), m_audioGuidFromServer.c_str(), startAudioIndex);
+    // 播放地址、记住的字幕 guid 已到齐；还缺轨类型时这里只登记等待，不打开播放器。
+    TryOpenPlannedPlayback(ctx, startAudioIndex);
+    ApplyServerAudioSelection();
   }
 
   // 播放页标题两行（官方 `PlayerMediaInfoView.setMediaInfo`，PlayerMediaInfoView.java:55-110）。
@@ -1062,7 +1232,7 @@ public:
               // `setVideoPath` 同 URL 分支一致：整体重置 + 同 URL 重开 + seek 回原位。
               PrepareReopen(keepMs);
               Host().Context().playback.CloseAsync();
-              OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
+              ReopenManagedPlayback(keepMs);
             });
           });
       return;
@@ -1239,6 +1409,11 @@ public:
     auto& playback = Host().Context().playback;
     const uint64_t session = playback.BeginPlaybackSession();
     if (session == 0) return false;
+    // 新会话 = 流还没就绪：加载转圈的条件里 `!m_mediaReady` 这一半从这里起算，
+    // 直到播放层 OnPlaybackReady 回执（AVStarted：解封装 + 首组流同步）才清。
+    m_mediaReady = false;
+    m_caching = false;
+    m_loadingAngle = 0.0f;
     m_subtitle.BeginPlayback(session);
     m_subtitleOps.clear();
     const ui::SubtitleSnapshot beginSnap = m_subtitle.Snapshot();
@@ -1255,7 +1430,7 @@ public:
     FnTv::Log("UI 播放：托管打开 sid=%llu（%s）", static_cast<unsigned long long>(session),
               m_subtitle.DebugString().c_str());
     if (!playback.OpenAsync(m_url, m_headers, startMs, session, ui::SubtitleStartMode::Disabled, -1,
-                            audioIndex))
+                            audioIndex, m_directLinkMode))
     {
       m_openIssued = false;
       m_subtitle.EndPlayback();
@@ -1686,6 +1861,11 @@ public:
       m_trailerBusy = false;
       Host().Focus().PopModal();
     }
+    if (m_playModeOpen)
+    {
+      m_playModeOpen = false;
+      Host().Focus().PopModal();
+    }
     if (m_token) m_token->alive = false;
     ++m_epoch;
     ++m_epPrefSeq;
@@ -1798,7 +1978,12 @@ public:
       {
         const int index = std::atoi(focused.c_str() + 11);
         const std::vector<TabPage> order = TabOrder();
-        if (index >= 0 && index < static_cast<int>(order.size()) && order[index] != m_drawerTab)
+        // 官方云盘 tab 只进 tab adapter，不进 `FragmentTabView` 的 fragment 列表：
+        // 焦点落到云盘 tab 时 `FragmentTabView.a(..., i)` 下标越界直接返回，抽屉保持上一页。
+        // 若把它当普通页切过去，会落到没有内容的兜底页（显示「当前版本不支持在此切换」）。
+        if (index >= 0 && index < static_cast<int>(order.size()) &&
+            order[static_cast<size_t>(index)] != TabPage::Cloud &&
+            order[static_cast<size_t>(index)] != m_drawerTab)
         {
           m_drawerTab = order[static_cast<size_t>(index)];
           m_drawerFocusPending = false;
@@ -1938,6 +2123,18 @@ public:
     const PlaybackInfo info = ctx.playback.Info();
     m_state = info.state;
     m_durationMs = info.durationMs;
+    // 缓冲态：Kodi 的 `CACHESTATE_FULL/INIT`（等数据 / 等流线程出包）经桥的
+    // `PlaybackInfo::caching` 报上来。起播就绪前由 `!m_mediaReady` 覆盖（那段时间
+    // Kodi 还没进 CACHESTATE），就绪后播放中卡住/seek 等由这里覆盖。
+    m_caching = info.caching;
+    // 加载转圈：仅在「会话未就绪 或 播放层在缓冲」时转；隐藏时角度归零（官方
+    // `C1511jT.d()` 的 setRotation(0)），下次显示从 0 起转。
+    if (LoadingVisible())
+      m_loadingAngle = static_cast<float>(
+          std::fmod(m_loadingAngle + 6.283185307179586 * dtSeconds / kLoadingPeriodSec,
+                    6.283185307179586));
+    else
+      m_loadingAngle = 0.0f;
 
     // 未完成记录随会话同步（回包补全标题/轨道、用户切轨都走这里），变了才落盘。
     RefreshPendingPlay(ctx);
@@ -1954,9 +2151,12 @@ public:
         m_pauseOnStartPending = false;
         FnTv::Log("UI 播放：恢复后已暂停（按 A 继续）");
       }
-      else if (m_state == PlaybackState::Stopped || m_state == PlaybackState::Error)
+      else if (m_openIssued && (m_state == PlaybackState::Stopped ||
+                                m_state == PlaybackState::Error))
       {
         // 恢复失败（条目被删/取流失败）：清掉意图，别让脏 flag 影响后续会话。
+        // 必须等本会话真正发过 Open 再判：play/info → /stream 两条异步链还没回来时，
+        // 桥里留着上一会话的 Stopped/Error，提前清会把「恢复后先暂停」的意图抹掉。
         m_pauseOnStartPending = false;
       }
       else if (m_state == PlaybackState::Playing && m_nowSeconds >= m_pauseOnStartRetryAt)
@@ -2055,6 +2255,9 @@ public:
       }
     }
     if (m_error.empty() && info.state == PlaybackState::Error) m_error = "播放错误";
+    // 出错/结束页会盖住全屏：模式弹窗若还开着要一并关掉（否则焦点还在模态作用域里，
+    // 重试后 Layout 又会把它画回来）。
+    if (!m_error.empty() && m_playModeOpen) ClosePlayModeDialog();
 
     // 暂停图标的 500ms 弹入：只在真的处于暂停时推进。
     // 桥的状态由 worker 异步回写，暂停请求发出后的头一两帧 `Info()` 仍可能是 Playing。
@@ -2096,7 +2299,7 @@ public:
     m_lastState = m_state;
   }
 
-  void Layout(ScreenContext&, TextMetrics&, Size) override
+  void Layout(ScreenContext&, TextMetrics& tm, Size) override
   {
     // ---- 错误页 / 播完页：整页覆盖，只注册自己的按钮 ----
     if (m_endPanel)
@@ -2145,6 +2348,12 @@ public:
       LayoutAddSubtitleAction();
       return;
     }
+    // 网盘文件播放方式弹窗（issue #95/#98，模态层，每帧注册）。
+    if (m_playModeOpen)
+    {
+      LayoutPlayModeDialog();
+      return;
+    }
     if (m_trailerDialog != 0)
     {
       LayoutTrailerDialog();
@@ -2185,7 +2394,10 @@ public:
       float x = 36.0f;
       for (TabPage page : order)
       {
-        const float w = page == TabPage::Resolution ? 184.0f : 180.0f;
+        // 云盘 tab 宽度按图标 + 遮罩名算（官方 `TT.g` 的云盘分支；STRM 纯图标 64×64）。
+        const float w = page == TabPage::Cloud
+                            ? CloudTabWidth(tm)
+                            : (page == TabPage::Resolution ? 184.0f : 180.0f);
         m_tabRects.push_back(Rect{x, y, w, 64.0f});
         x += w + 32.0f;
       }
@@ -2517,6 +2729,39 @@ public:
     MessageQueue* queue = &Host().Messages();
     const std::string guid = m_guid;
 
+    // issue #95/#97：云盘直连档位——直接换该档外链重开，不走 play/play / resetQuality
+    // （官方 `getDirectLinkPlayUrl` 用 `direct_link_qualities` 的 url；CLOUD115 非原画追加
+    // `audio_track`，主路径下 audio_track 跟随 `direct_link_audio_index`）。
+    if (m_directLinkMode && !quality.url.empty())
+    {
+      std::string directUrl = quality.url;
+      if (m_cloudInfo.cloudStorageType == 3 && qualityIndex != 0)
+      {
+        int audioTrack = m_record.directLinkAudioIndex;
+        if (m_audioSelected >= 0 && m_audioSelected < static_cast<int>(m_audioTracks.size()) &&
+            m_audioTracks[static_cast<size_t>(m_audioSelected)].index >= 0)
+          audioTrack = m_audioTracks[static_cast<size_t>(m_audioSelected)].index;
+        if (audioTrack >= 0)
+        {
+          directUrl += (directUrl.find('?') == std::string::npos ? "?" : "&");
+          directUrl += "audio_track=" + std::to_string(audioTrack);
+        }
+      }
+      m_qualityBusy = false;
+      m_activeQuality = qualityIndex;
+      m_qualityGroupIndex = QualityGroupOf(qualityIndex);
+      m_url = directUrl;
+      m_record.resolution = quality.resolution;
+      m_record.bitrate = static_cast<int>(quality.bitrate);
+      // 进度上报的 play_link 仍是 media/range（官方 `getRecordPlayLink` 的 original 分支）。
+      PrepareReopen(keepMs);
+      FnTv::Log("UI 播放：直连切档 %s / %lld → 外链档位", quality.resolution.c_str(),
+                static_cast<long long>(quality.bitrate));
+      Host().Context().playback.CloseAsync();
+      ReopenManagedPlayback(keepMs);
+      return;
+    }
+
     // 从已有转码会话切到另一个转码档：原地 resetQuality，再用同一个 url 重开。
     // 用显式状态，不用 URL 前缀当状态机（代码评审 P1-2）：`play_link` 说不定哪天
     // 变成绝对地址（VodApi 的 original 分支就明确处理过 `front() != '/'`），
@@ -2564,7 +2809,7 @@ public:
                         quality.resolution.c_str(), static_cast<long long>(quality.bitrate),
                         reset.updateM3u8 ? 1 : 0, m_record.playLink.c_str());
               Host().Context().playback.CloseAsync();
-              OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
+              ReopenManagedPlayback(keepMs);
             });
           });
       return;
@@ -2617,7 +2862,7 @@ public:
             FnTv::Log("UI 播放：切清晰度 %s / %lld → %s", quality.resolution.c_str(),
                       static_cast<long long>(quality.bitrate), stream.url.c_str());
             Host().Context().playback.CloseAsync();
-            OpenManagedPlayback(keepMs, CurrentAudioStreamIndex());
+            ReopenManagedPlayback(keepMs);
           });
         });
   }
@@ -3833,6 +4078,132 @@ public:
     Host().Focus().PopModal();
   }
 
+  // 「网盘文件播放方式」弹窗（官方 `dialog_select_play_mode.xml`）：656 宽、圆角 48、
+  // bg_pop_3 #eb2b2d33、1dp border_border_1、padding 40；标题 40sp 居中；
+  // 分隔线 1dp（上下各 40）；云盘行（图标 70 + 昵称 32sp + VIP 标 56）；提示 26sp（上下 24/40）；
+  // 两项卡片：padding 24/12、圆角 16、fill_fill_2 常态 / btn_focus(白) 聚焦、间距 24；
+  // 卡内 27sp 粗标题 + 24sp 说明 + 右侧 34sp 勾。
+  void LayoutPlayModeDialog()
+  {
+    const float kPanelW = 656.0f;
+    const float kPad = 40.0f;
+    const float kTitleH = 56.0f;
+    const float kLineGap = 40.0f;
+    const float kCloudRowH = 70.0f;
+    const float kTipH = 78.0f;  // 26sp 说明最长 2 行（官方 wrap_content 自然换行）
+    const float kItemH = 96.0f;  // 27sp 粗 + 24sp 说明（两行）+ 上下 12
+    const float kGap = 24.0f;
+    const float totalH =
+        kPad + kTitleH + kLineGap + 1.0f + kLineGap + kCloudRowH + 24.0f + kTipH + 40.0f +
+        kItemH + kGap + kItemH + kPad;
+    m_playModePanel = Rect{(kDesignWidth - kPanelW) * 0.5f, (kDesignHeight - totalH) * 0.5f,
+                           kPanelW, totalH};
+    float y = m_playModePanel.y + kPad + kTitleH + kLineGap + 1.0f + kLineGap + kCloudRowH +
+              24.0f + kTipH + 40.0f;
+    const float itemX = m_playModePanel.x + kPad;
+    const float itemW = kPanelW - kPad * 2.0f;
+    m_playModeDirectRect = Rect{itemX, y, itemW, kItemH};
+    m_playModeProxyRect = Rect{itemX, y + kItemH + kGap, itemW, kItemH};
+    Host().Focus().AddModal("player-playmode-direct", m_playModeDirectRect, true,
+                            [this]() { ChoosePlayMode(true); }, {}, -1.0f);
+    Host().Focus().AddModal("player-playmode-proxy", m_playModeProxyRect, true,
+                            [this]() { ChoosePlayMode(false); }, {}, -1.0f);
+  }
+
+  void RenderPlayModeDialog(IDrawContext& dc)
+  {
+    dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::dialogScrim);
+    const Rect& p = m_playModePanel;
+    dc.FillRoundedRect(p, 48.0f, Color::FromBytes(0x2B, 0x2D, 0x33, 0xEB));
+    dc.StrokeRoundedRect(p, 48.0f, 1.0f, style::borderBorder1);
+    const float pad = 40.0f;
+    const float x = p.x + pad;
+    const float w = p.w - pad * 2.0f;
+    float y = p.y + pad;
+    TextStyle title = Text(40.0f, style::textTitle, 400.0f, HAlign::Center, VAlign::Middle);
+    dc.DrawText(L"网盘文件播放方式", Rect{x, y, w, 56.0f}, title);
+    y += 56.0f + 40.0f;
+    dc.FillRect(Rect{x, y, w, 1.0f}, Color::FromBytes(0xFF, 0xFF, 0xFF, 0x26));
+    y += 1.0f + 40.0f;
+
+    // 云盘行：图标 70 + 昵称 32sp + VIP 标 56 宽。
+    float cx = x;
+    char const* iconAsset = CloudIconAsset(m_cloudInfo);
+    std::shared_ptr<IBitmap> icon = iconAsset ? Asset(Host().Context(), iconAsset) : nullptr;
+    if (icon)
+    {
+      dc.DrawBitmap(icon, Rect{cx, y, 70.0f, 70.0f}, Rect{});
+      cx += 70.0f;
+    }
+    TextStyle name = Text(32.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
+    const std::wstring nick = Wide(m_cloudInfo.cloudNickName);
+    if (!nick.empty())
+    {
+      const float nw = dc.MeasureText(nick, name).w;
+      dc.DrawText(nick, Rect{cx + 16.0f, y, nw + 8.0f, 70.0f}, name);
+      cx += 16.0f + nw + 16.0f;
+    }
+    std::shared_ptr<IBitmap> vip =
+        Asset(Host().Context(), m_cloudInfo.isVip ? kAssetCloudVip : kAssetCloudNoVip);
+    if (vip) dc.DrawBitmap(vip, Rect{cx, y + (70.0f - 42.0f) * 0.5f, 84.0f, 42.0f}, Rect{});
+    y += 70.0f + 24.0f;
+    TextStyle tip = Text(26.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Top, Overflow::Wrap);
+    dc.DrawText(L"播放速度、画质等功能取决于网盘方规则。如遇播放异常，可尝试切换播放方式。",
+                Rect{x, y, w, 78.0f}, tip);
+
+    // 两项卡片：常态 fill_fill_2 #14ffffff；聚焦白底深字（官方 selector）。
+    struct Item
+    {
+      char const* id;
+      wchar_t const* label;
+      wchar_t const* desc;
+      bool direct;
+      Rect rect;
+      bool recommended;
+    };
+    const Item items[] = {
+        {"player-playmode-direct", L"网盘直连播放", L"速度较快、省流", true, m_playModeDirectRect,
+         true},
+        {"player-playmode-proxy", L"NAS 代理播放", L"色调或音频异常时可尝试切换", false,
+         m_playModeProxyRect, false},
+    };
+    const bool currentDirect = CloudDirectPrefEnabled();
+    for (auto const& it : items)
+    {
+      const bool focused = Host().Focus().IsFocused(it.id);
+      dc.FillRoundedRect(it.rect, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      const Color titleCol = focused ? style::textTitleFix : style::textTitle;
+      const Color descCol = focused ? style::textDescFix : style::textDesc;
+      const float tx = it.rect.x + 24.0f;
+      TextStyle label = Text(27.0f, titleCol, style::weightBold, HAlign::Left, VAlign::Middle);
+      dc.DrawText(it.label, Rect{tx, it.rect.y + 12.0f, it.rect.w - 48.0f, 36.0f}, label);
+      if (it.recommended)
+      {
+        // 「推荐」小标（bg_select_play_mode_tag：brand #ff3374db 圆角 8、20sp 粗）。
+        const std::wstring tag = L"推荐";
+        TextStyle tagStyle = Text(20.0f, style::textTitle, style::weightBold);
+        const float tagW = dc.MeasureText(tag, tagStyle).w + 16.0f;
+        const float labelW = dc.MeasureText(it.label, label).w;
+        const Rect tagRect{tx + labelW + 14.0f, it.rect.y + 20.0f, tagW, 28.0f};
+        dc.FillRoundedRect(tagRect, 8.0f, Color::FromBytes(0x33, 0x74, 0xDB));
+        dc.DrawText(tag, tagRect, Text(20.0f, style::textTitle, style::weightBold, HAlign::Center,
+                                       VAlign::Middle));
+      }
+      TextStyle desc = Text(24.0f, descCol, 400.0f, HAlign::Left, VAlign::Middle);
+      dc.DrawText(it.desc, Rect{tx, it.rect.y + 48.0f, it.rect.w - 48.0f, 36.0f}, desc);
+      // 右侧勾（当前生效的模式）；官方 `iv_nas_direct_select` / `iv_nas_proxy_select`。
+      // 勾用图标字体（深色位图在未聚焦的深色卡片上看不见）；颜色随聚焦切换：
+      // 聚焦白底用 text_title_fix，未聚焦深底用 text_title。
+      if (it.direct == currentDirect)
+      {
+        IconStyle is{34.0f, focused ? style::textTitleFix : style::textTitle};
+        dc.DrawIcon(kIconCheck, Rect{it.rect.Right() - 24.0f - 34.0f,
+                                     it.rect.y + (it.rect.h - 34.0f) * 0.5f, 34.0f, 34.0f},
+                    is);
+      }
+    }
+  }
+
   // 每帧注册三按钮（官方 `dialog_add_subtitle_action.xml`：504 宽、标题 32sp、
   // 按钮 440 宽 66 高，搜索/添加间距 16、取消间距 32）。
   void LayoutAddSubtitleAction()
@@ -4879,6 +5250,11 @@ public:
       RenderAddSubtitleAction(dc);
       return;
     }
+    if (m_playModeOpen)
+    {
+      RenderPlayModeDialog(dc);
+      return;
+    }
     if (m_trailerDialog != 0)
     {
       RenderTrailerDialog(dc);
@@ -4888,12 +5264,6 @@ public:
     {
       RenderNasBrowse(dc);
       return;
-    }
-
-    if (m_state == PlaybackState::Opening && m_durationMs == 0)
-    {
-      TextStyle loading = Text(30.0f, style::textDesc, 400.0f, HAlign::Center, VAlign::Middle);
-      dc.DrawText(L"正在加载…", Rect{0, 500, kDesignWidth, 60}, loading);
     }
 
     if (!m_hudVisible)
@@ -4909,6 +5279,7 @@ public:
       // HUD 收起时：官方左右键仍然可以快进（`dispatchKeyEvent` 在 HUD 隐藏时也走
       // `x(keyCode, false/true)`），只是不显示控制条、只画中央气泡。
       DrawPauseIcon(dc);
+      DrawLoadingIcon(dc);
       if (m_resumeBarVisible) RenderResumeBar(dc);
       DrawSeekBubble(dc);
       // 退出提示：官方那条是系统 toast，不随 OSD 显隐。
@@ -4932,6 +5303,9 @@ public:
     // 暂停图标压在底部渐变之上、被控制条内容盖住 —— 官方 `view_mask` 在前、
     // `iv_play_state` 居中、`player_info_view`/`tab_view` 在后。
     DrawPauseIcon(dc);
+    // 加载转圈：官方 `view_trim_player.xml` 里 `iv_loading`(:8) 声明在 `view_mask`(:6) 之后、
+    // `tab_content`(:17) 之前 —— 压住底部渐变，居中于全屏。
+    DrawLoadingIcon(dc);
 
     // 抽屉底板：官方 `tab_page_view` 背景 `#80000000`，底贴 1080−44、高度 = 动画值；
     // 内容由裁剪切掉顶部（与官方 ViewGroup 高度动画同效）。
@@ -5019,12 +5393,56 @@ public:
         dc.FillRoundedRect(m_tabRects[i], 32.0f, style::bgTabFocus);
       else if (selected)
         dc.FillRoundedRect(m_tabRects[i], 32.0f, kTabSelectedBg);
+      if (order[i] == TabPage::Cloud)
+      {
+        DrawCloudTab(dc, m_tabRects[i], focused);
+        continue;
+      }
       TextStyle tab = Text(32.0f, focused ? style::textTitleFix : style::textTitle,
                            style::weightBold, HAlign::Center, VAlign::Middle);
       dc.DrawText(TabLabel(order[i]), m_tabRects[i], tab);
     }
     if (m_resumeBarVisible) RenderResumeBar(dc);
     DrawExitHint(dc);
+  }
+
+  // 云盘 tab 图标（官方 `AbstractC0402Pe.b(CloudStorageInfoModel)`）：
+  // 1 百度 / 2 阿里 / 3 115 / 4 夸克 / 5 123 / 9001 STRM（`drawable/ic_cloud_strm`）。
+  static char const* CloudIconAsset(CloudStorageInfo const& info)
+  {
+    switch (info.cloudStorageType)
+    {
+    case 1: return kAssetCloudBaidu;
+    case 2: return kAssetCloudAli;
+    case 3: return kAssetCloud115;
+    case 4: return kAssetCloudQuark;
+    case 5: return kAssetCloud123;
+    case 9001: return kAssetCloudStrm;
+    default: return nullptr;
+    }
+  }
+
+  // 云盘 tab：官方 `TT.g` 的云盘分支 = 图标（40dp）+ 遮罩名（非 STRM 才有；STRM 是 64×64 纯图标）。
+  // 官方 STRM 聚焦时图标 tint 成黑色（`TT.g` 的 `setTint(black)`），常态白色。
+  void DrawCloudTab(IDrawContext& dc, Rect const& r, bool focused)
+  {
+    constexpr float kIcon = 40.0f;
+    const bool strm = m_cloudInfo.isStrm();
+    char const* asset = strm && focused ? kAssetCloudStrmBlack : CloudIconAsset(m_cloudInfo);
+    std::shared_ptr<IBitmap> bmp = asset ? Asset(Host().Context(), asset) : nullptr;
+    const std::wstring mask = CloudTabLabel();
+    if (mask.empty())
+    {
+      const Rect iconBox{r.x + (r.w - kIcon) * 0.5f, r.y + (r.h - kIcon) * 0.5f, kIcon, kIcon};
+      if (bmp) dc.DrawBitmap(bmp, iconBox, Rect{});
+      return;
+    }
+    const Rect iconBox{r.x + 12.0f, r.y + (r.h - kIcon) * 0.5f, kIcon, kIcon};
+    if (bmp) dc.DrawBitmap(bmp, iconBox, Rect{});
+    TextStyle tab = Text(32.0f, focused ? style::textTitleFix : style::textTitle, style::weightBold,
+                         HAlign::Left, VAlign::Middle);
+    dc.DrawText(mask, Rect{iconBox.Right() + 10.0f, r.y, r.w - 12.0f - kIcon - 10.0f, r.h},
+                tab);
   }
 
   // 官方 `dialog_player_error.xml`：`bg_content_1` 整页 + 280 图标 + 32sp 文案 + 「重试/退出」。
@@ -5902,6 +6320,31 @@ public:
                 kInfoPillW, kInfoPillH};
   }
 
+  // STRM 的 HLS 判定（官方 `TrimPlayerView` 播放开始后 `getMetaData(true).getString("format")`
+  // 首段 == "hls" 时置 `isStrmM3u8`）。容器名可能带逗号别名（"hls,applehttp"），只看首段。
+  bool StrmIsHls() const
+  {
+    if (!m_cloudInfo.isStrm() || !m_mediaInfoValid) return false;
+    const std::string& fmt = m_mediaInfo.containerFormat;
+    const size_t comma = fmt.find(',');
+    const std::string first = comma == std::string::npos ? fmt : fmt.substr(0, comma);
+    return first == "hls";
+  }
+
+  // 帧率显示（官方 ijk `getFpsInline` 是整数截断 `fps_num / fps_den`——但那要 demux 的 num/den；
+  // 这里播放层只给 float，按 2 位小数去尾零显示，如 23.98）。
+  static std::wstring FmtFps(float fps)
+  {
+    wchar_t buf[32] = {};
+    swprintf_s(buf, L"%.2f", static_cast<double>(fps));
+    std::wstring out = buf;
+    // 先去掉尾零再去掉剩下的小数点：24.00 → "24"，23.98 原样（只按 size > 3 去尾零
+    // 会把整数帧率渲染成 "24."）。
+    while (!out.empty() && out.back() == L'0') out.pop_back();
+    if (!out.empty() && out.back() == L'.') out.pop_back();
+    return out;
+  }
+
   // 关闭按钮：官方 `tv_close` 可聚焦（`PlayerInfoView.setFocusable(true)`），A = 关面板。
   void LayoutInfoPanel() { Host().Focus().Add("player-info-close", InfoCloseRect(), true,
                                               [this]() { CloseInfoPanel(); }, {}, -1.0f); }
@@ -5921,13 +6364,22 @@ public:
     auto dash = [](std::wstring const& v) { return v.empty() ? std::wstring(L"-") : v; };
 
     // 播放类型（官方 `y()`）：基础值 + 客户端解码后缀；服务端回包到了再覆盖基础值。
+    // issue #95/#98：云盘直连时 —— STRM →「STRM 直连播放」（官方 `play_type_strm`），
+    // 非 STRM 云盘直连 →「网盘直连播放」（官方 `play_cloud_direct`）。转码会话优先仍显示转码。
     std::wstring playType;
     if (!m_transcode.result.empty())
       playType = m_transcode.transcoded ? L"转码播放" : L"直接播放";
+    else if (m_transcodeSession)
+      playType = L"转码播放";
+    else if (m_directLinkMode && m_cloudInfo.isStrm())
+      playType = L"STRM 直连播放";
+    else if (m_directLinkMode && m_cloudInfo.present)
+      playType = L"网盘直连播放";
     else
-      playType = m_transcodeSession ? L"转码播放" : L"直接播放";
+      playType = L"直接播放";
     if (m_mediaInfoValid)
       playType += m_mediaInfo.hwDecode ? L"（客户端硬解码）" : L"（客户端软解码）";
+    m_infoPlayTypeDrawn = playType;
 
     // 转码原因（1..6，多原因用「；」连）；空则整行不画（官方默认 gone）。
     std::wstring reason;
@@ -5947,6 +6399,25 @@ public:
       }
     }
 
+    // issue #95/#98：STRM 的 `stream/list` 没有媒体信息（宽高/编码/码率全是 0），官方在播放开始后
+    // 若元数据 format 首段为 "hls"（`isStrmM3u8`）就用播放器元数据补全视频信息（`PlayerInfoView.v`）。
+    // 这里统一：播放层已有实测值（宽高/编码/码率）时优先于空的 stream/list 值。
+    const bool strm = m_cloudInfo.isStrm();
+    const bool strmM3u8 = strm && StrmIsHls();
+    const std::string effectiveVideoCodec =
+        strmM3u8 && !m_mediaInfo.videoCodec.empty()
+            ? m_mediaInfo.videoCodec
+            : (!m_streams.videoCodec.empty() ? m_streams.videoCodec : std::string());
+    const int effectiveVideoBps =
+        m_streams.videoBps > 0 ? m_streams.videoBps
+                               : (strmM3u8 ? m_mediaInfo.bitrateBps : 0);
+    const std::wstring effectiveFrameRate =
+        !m_streams.videoFrameRate.empty()
+            ? UpperAscii(m_streams.videoFrameRate)
+            : (strmM3u8 && m_mediaInfoValid && m_mediaInfo.fps > 0.0f
+                   ? FmtFps(m_mediaInfo.fps)
+                   : std::wstring());
+
     // 分辨率：服务端回包优先（转码后的实际分辨率），否则用源流/解码器的实际宽高。
     // 官方 `setVideoInfo` 在直连/原画下会把左列改写成不带空格的 `WxH`，这里取同一形态。
     std::wstring resolution;
@@ -5954,8 +6425,10 @@ public:
       resolution = Wide(m_transcode.resolution);
     else
     {
-      int w = m_streams.videoWidth > 0 ? m_streams.videoWidth : m_mediaInfo.width;
-      int h = m_streams.videoHeight > 0 ? m_streams.videoHeight : m_mediaInfo.height;
+      const int w = m_streams.videoWidth > 0 ? m_streams.videoWidth
+                    : ((strmM3u8 || m_streams.videoWidth == 0) ? m_mediaInfo.width : 0);
+      const int h = m_streams.videoHeight > 0 ? m_streams.videoHeight
+                    : ((strmM3u8 || m_streams.videoHeight == 0) ? m_mediaInfo.height : 0);
       if (w > 0 && h > 0) resolution = std::to_wstring(w) + L"x" + std::to_wstring(h);
     }
 
@@ -5966,13 +6439,13 @@ public:
     colA.push_back({L"分辨率", dash(resolution)});
     colA.push_back({L"码率",
                     dash(BitrateLabel(m_transcode.bitrate > 0 ? m_transcode.bitrate
-                                                              : (m_streams.videoBps > 0
-                                                                     ? m_streams.videoBps
+                                                              : (effectiveVideoBps > 0
+                                                                     ? effectiveVideoBps
                                                                      : m_mediaInfo.bitrateBps)))});
     colA.push_back({L"视频编码",
                     dash(!m_transcode.video.encoder.empty()
                              ? UpperAscii(m_transcode.video.encoder)
-                             : UpperAscii(m_streams.videoCodec))});
+                             : UpperAscii(effectiveVideoCodec))});
     colA.push_back({L"视频动态范围",
                     dash(!m_transcode.video.dynamicRange.empty()
                              ? UpperAscii(m_transcode.video.dynamicRange)
@@ -6007,12 +6480,14 @@ public:
     colC.push_back({L"封装容器", dash(UpperAscii(m_streams.videoWrapper))});
     colC.push_back({L"文件大小", FmtSizeAuto(m_streams.fileSize)});
 
-    // 列 D：视频
-    colD.push_back({L"编解码器", dash(UpperAscii(m_streams.videoCodec))});
+    // 列 D：视频（STRM HLS 时用播放层实测值补全 —— 官方 `PlayerInfoView.v`）
+    colD.push_back({L"编解码器", dash(UpperAscii(effectiveVideoCodec))});
     colD.push_back({L"动态范围", dash(UpperAscii(m_streams.colorRangeType))});
     colD.push_back({L"分辨率", dash(resolution)});
-    colD.push_back({L"码率", dash(BitrateLabel(m_streams.videoBps))});
-    colD.push_back({L"帧率", dash(UpperAscii(m_streams.videoFrameRate))});
+    colD.push_back({L"码率", dash(BitrateLabel(effectiveVideoBps))});
+    colD.push_back({L"帧率", dash(effectiveFrameRate)});
+    m_infoVideoCodecDrawn = UpperAscii(effectiveVideoCodec);
+    m_infoFrameRateDrawn = effectiveFrameRate;
     if (m_streams.videoBitDepth > 0)
       colD.push_back({L"位深", std::to_wstring(m_streams.videoBitDepth)});
     if (!m_streams.videoPixFmt.empty()) colD.push_back({L"像素格式", Wide(m_streams.videoPixFmt)});
@@ -6179,6 +6654,47 @@ public:
     dc.DrawBitmap(bmp, box, Rect{}, static_cast<float>(t));
   }
 
+  // 加载转圈是否可见：播放层报告「会话未就绪」或「正在缓冲」时为真。
+  //   · `!m_mediaReady`：从 OpenManagedPlayback 起，到 OnPlaybackReady（AVStarted）为止。
+  //     这段时间 Kodi 还在打开输入流 / 解封装探测，`PlaybackInfo::caching` 恒 false，
+  //     但画面就是一个定格（夸克直连实测 7 s 以上）。
+  //   · `m_caching`：Kodi 的 `CACHESTATE_FULL/INIT/PLAY`（等数据、等首包、等流线程不
+  //     stalled），经桥每 200 ms 刷新到 `PlaybackInfo::caching`；播放中卡住 / seek /
+  //     换档都由它覆盖。
+  // 暂停/错误/停播/结束页一律不画（官方 `C1511jT.d()` 也在暂停、出错、播完时收起）。
+  bool LoadingVisible() const
+  {
+    if (m_endPanel || !m_error.empty()) return false;
+    switch (m_state)
+    {
+      case PlaybackState::Opening:
+        return true;
+      case PlaybackState::Playing:
+        return !m_mediaReady || m_caching;
+      default:
+        return false; // Paused / Stopped / Idle / Error
+    }
+  }
+
+  // 加载转圈。官方 `iv_loading`（`view_trim_player.xml:8`）：`wrap_content` 的
+  // `player_icon_loading`（100dp，四边约束居中）、默认 gone；`C1511jT.e()` 显示并起一段
+  // 1000 ms 线性旋转 0→360° 无限循环，`d()` 隐藏并 cancel（rotation 归 0）。显示时机由
+  // 官方 `TrimPlayerView` case 4（`mIsBuffering`）与 PREPARING 状态驱动，对应我们上面的
+  // `LoadingVisible()`。不画遮罩、不加文字 —— 官方就是纯图标叠在视频上。
+  // 资源缺失就不画（与暂停图标同口径，不拿图标字体兜底）。
+  void DrawLoadingIcon(IDrawContext& dc)
+  {
+    if (!LoadingVisible()) return;
+    const std::shared_ptr<IBitmap> bmp = Asset(Host().Context(), kAssetPlayerLoading);
+    if (!bmp || bmp->Width() <= 0 || bmp->Height() <= 0) return;
+    const Rect box{(kDesignWidth - kLoadingIconSize) * 0.5f,
+                   (kDesignHeight - kLoadingIconSize) * 0.5f, kLoadingIconSize,
+                   kLoadingIconSize};
+    dc.PushRotate(m_loadingAngle, box.Center());
+    dc.DrawBitmap(bmp, box, Rect{});
+    dc.PopRotate();
+  }
+
   // 快进/快退气泡。官方 `tv_progress`（`view_trim_player.xml:20`）+ `C1511jT.f(isForward, anim)`：
   //   36sp `text_title`、高 68、圆角 34、左右内边距 24、图标 60（`player_icon_back/forward`）；
   //   只画一个箭头 —— 快退挂左（drawableLeft）、快进挂右（drawableRight）；
@@ -6226,7 +6742,7 @@ public:
     }
     // 跳过片头片尾设置是模态层：方向键/A/B 归焦点系统与 OnBack（只在选择器里由条目自己消费
     // 上下键）；这里把屏自己的左右 seek / HUD 唤出拦掉，否则方向键会当成 seek 累计。
-    if (m_trailerDialog != 0)
+    if (m_trailerDialog != 0 || m_playModeOpen)
     {
       m_subPress.Reset();
       if (ev.kind == InputKind::KeyUp || ev.kind == InputKind::KeyDown ||
@@ -6457,6 +6973,11 @@ public:
         CloseTrailerSetting();
       return true;
     }
+    if (m_playModeOpen)
+    {
+      ClosePlayModeDialog();
+      return true;
+    }
     if (m_nasBrowseOpen)
     {
       // B 在 NAS 浏览器里：先回上一级，到根目录才关闭（官方 `NasSubtitleFileRootView`
@@ -6519,6 +7040,28 @@ public:
     FnTv::Log("UI 播放：退出确认（2 秒内再按一次）");
   }
 
+  // tab 条速写：每项首字母（E/R/S/A/P/G/C = 选集/分辨率/字幕/音频/倍速/设置/云盘）。
+  std::string TabsDebugText() const
+  {
+    std::string out;
+    for (TabPage p : TabOrder())
+    {
+      char c = '?';
+      switch (p)
+      {
+      case TabPage::Episode: c = 'E'; break;
+      case TabPage::Resolution: c = 'R'; break;
+      case TabPage::Subtitle: c = 'S'; break;
+      case TabPage::Audio: c = 'A'; break;
+      case TabPage::Speed: c = 'P'; break;
+      case TabPage::Settings: c = 'G'; break;
+      case TabPage::Cloud: c = 'C'; break;
+      }
+      out += c;
+    }
+    return out;
+  }
+
   std::string DebugState() const override
   {
     return "guid=" + m_guid + " state=" + std::to_string(static_cast<int>(m_state)) +
@@ -6541,6 +7084,10 @@ public:
            " seeking=" + (m_seek.Active() ? "1" : "0") +
            " seekTarget=" + std::to_string(m_seek.Active() ? m_seek.TargetMs() : 0) +
            " pauseicon=" + (m_pauseIcon ? "1" : "0") +
+           " loading=" + (LoadingVisible() ? "1" : "0") +
+           " loadingangle=" + std::to_string(m_loadingAngle) +
+           " mediaready=" + (m_mediaReady ? "1" : "0") +
+           " caching=" + (m_caching ? "1" : "0") +
            " pauseanim=" + std::to_string(m_pauseIconAnim) +
            " end=" + (m_endPanel ? "1" : "0") +
            " next=" + (m_endHasNext ? "1" : "0") +
@@ -6592,7 +7139,17 @@ public:
            " infomedia=" + (m_mediaInfoValid ? "1" : "0") +
            " infotrans=" + (m_transcodeRequested ? "1" : "0") +
            " infores=" + (m_transcode.result.empty() ? "0" : "1") +
-           " err=" + (m_error.empty() ? "0" : "1");
+           // issue #95/#98：云盘 tab / 直连模式 / 播放方式弹窗状态。
+           " cloud=" + (HasCloudTab() ? "1" : "0") +
+           " cloudtype=" + std::to_string(m_cloudInfo.cloudStorageType) +
+           " direct=" + (m_directLinkMode ? "1" : "0") +
+           " infopt=" + Narrow(m_infoPlayTypeDrawn) +
+           " infocodec=" + Narrow(m_infoVideoCodecDrawn) +
+           " infofps=" + Narrow(m_infoFrameRateDrawn) +
+           " playmode=" + (m_playModeOpen ? "1" : "0") +
+           " tabs=" + TabsDebugText() +
+           " err=" + (m_error.empty() ? "0" : "1") +
+           " errstr=" + m_error;
   }
 
   // ---- IPlaybackObserver（工作线程） ----
@@ -6613,6 +7170,8 @@ public:
                   static_cast<unsigned long long>(m_subtitle.SessionId()));
         return;
       }
+      // 播放层报告首组流已同步：起播加载转圈的条件去掉 `!m_mediaReady` 这一半。
+      m_mediaReady = true;
       FnTv::Log("UI 播放：播放会话已可安全开字幕 sid=%llu（%s）",
                 static_cast<unsigned long long>(sessionId), m_subtitle.DebugString().c_str());
       PumpSubtitleActions();
@@ -6735,9 +7294,114 @@ private:
   // tab 条：官方 A 在 tab 上没有动作（`Ma0.f` 的 clicked 分支只处理云盘 tab），
   // 抽屉是由 seekbar 按 DOWN 展开的（`w()`：`K.a(true)` + tabView.requestFocus）。
   // 这里注册 tab 只为可聚焦与焦点跟随（`C0866c2` case 3：焦点换 tab → 换内容页）。
-  void AddTabFocus(std::string const& id, int /*index*/, Rect const& rect)
+  void AddTabFocus(std::string const& id, int index, Rect const& rect)
   {
+    const std::vector<TabPage> order = TabOrder();
+    if (index >= 0 && index < static_cast<int>(order.size()) &&
+        order[static_cast<size_t>(index)] == TabPage::Cloud)
+    {
+      // 官方 `Ma0.f`：A 在 tab 上只处理云盘 tab —— STRM 只 toast；否则弹「网盘文件播放方式」。
+      Host().Focus().Add(id, rect, true, [this]() { ActivateCloudTab(); }, {}, -1.0f);
+      return;
+    }
     Host().Focus().Add(id, rect, true, []() {}, {}, -1.0f);
+  }
+
+  // 云盘 tab 的 A：STRM → toast「正在直连播放 STRM 文件」（官方 `Ma0.f` 的 `item.f` 分支）；
+  // 其他云盘 → 打开 `SelectPlayModeDialog`（官方 `dialog_select_play_mode.xml`）。
+  void ActivateCloudTab()
+  {
+    if (!HasCloudTab()) return;
+    if (m_cloudInfo.isStrm())
+    {
+      Host().ShowToast(L"正在直连播放 STRM 文件");
+      FnTv::Log("UI 播放：云盘 tab（STRM）→ 正在直连播放 STRM 文件");
+      return;
+    }
+    OpenPlayModeDialog();
+  }
+
+  // 当前云盘是否处于直连播放（偏好 trim_cloud_play_<type>，缺省 true；STRM 恒直连）。
+  bool CloudDirectPrefEnabled()
+  {
+    if (m_cloudInfo.isStrm()) return true;
+    if (!m_cloudInfo.present) return false;
+    std::string pref;
+    const bool stored = Host().Context().services.Storage().GetString(
+        CloudDirectPrefKey(m_cloudInfo.cloudStorageType), pref);
+    return !stored || pref != "0";
+  }
+
+  void SetCloudDirectPref(bool direct)
+  {
+    Host().Context().services.Storage().SetString(
+        CloudDirectPrefKey(m_cloudInfo.cloudStorageType), direct ? "1" : "0");
+  }
+
+  // 打开「网盘文件播放方式」弹窗（官方 `SelectPlayModeDialog`：656 宽、圆角 48、bg_pop_3、
+  // 1dp border_border_1 描边、padding 40；标题 40sp；两项 27sp 粗 + 24sp 说明 + 右侧勾）。
+  void OpenPlayModeDialog()
+  {
+    if (m_playModeOpen) return;
+    m_playModeOpen = true;
+    Host().Focus().PushModal("player-playmode");
+    Host().Focus().SetFocusById(CloudDirectPrefEnabled() ? "player-playmode-direct"
+                                                         : "player-playmode-proxy");
+    FnTv::Log("UI 播放：打开网盘播放方式弹窗（cloud=%d direct=%d）",
+              m_cloudInfo.cloudStorageType, CloudDirectPrefEnabled() ? 1 : 0);
+  }
+
+  void ClosePlayModeDialog()
+  {
+    if (!m_playModeOpen) return;
+    m_playModeOpen = false;
+    Host().Focus().PopModal();
+  }
+
+  // 选中一种播放方式：存偏好、toast、按当前位置重开（官方 `PlayerActivity` case `C2627wS`）。
+  void ChoosePlayMode(bool direct)
+  {
+    if (!m_cloudInfo.present) return;
+    const bool wasDirect = m_directLinkMode;
+    ClosePlayModeDialog();
+    SetCloudDirectPref(direct);
+    Host().ShowToast(direct ? L"播放方式切换至 网盘直连播放" : L"播放方式切换至 NAS 代理播放");
+    FnTv::Log("UI 播放：播放方式切换 → %s（cloud=%d）", direct ? "网盘直连" : "NAS 代理",
+              m_cloudInfo.cloudStorageType);
+    if (direct == wasDirect) return;  // 已经是该模式：只落偏好，不重开
+    ReopenForCloudMode(direct);
+  }
+
+  // 切播放方式后重开：直连取 directLinkQualities[0] 的 url + 服务端 header；代理回到
+  // play/info 给的 media/range 地址 + 会话头（Authorization / Cookie），并重拉转码档位。
+  void ReopenForCloudMode(bool direct)
+  {
+    const int64_t keepMs = std::max<int64_t>(0, m_positionMs);
+    m_directLinkMode = direct;
+    m_transcodeSession = false;
+    if (direct && !m_directLinkQualities.empty())
+    {
+      m_url = m_directLinkQualities.front().url;
+      m_headers = m_serverHeaders;
+      FillQualitiesFromDirectLink();
+    }
+    else
+    {
+      m_url = m_proxyUrl;
+      m_headers = m_proxyHeaders;
+      m_qualityLoaded = false;
+      m_qualityLoading = false;
+      m_qualityFailed = false;
+      m_qualities.clear();
+      m_qualityRows.clear();
+      m_qualityGroups.clear();
+      m_activeQuality = 0;
+      m_qualityGroupIndex = 0;
+      if (!m_record.mediaGuid.empty()) StartLoadQualities();
+    }
+    PrepareReopen(keepMs);
+    Host().Context().playback.CloseAsync();
+    ReopenManagedPlayback(keepMs);
   }
 
   // 官方 `C1511jT.a(true)`：高度 0→444（300ms），信息区淡出；切到别的 tab 只换内容
@@ -6992,6 +7656,28 @@ private:
     m_endSkipRemain = -1.0;
     m_endSkipToasted = false;
     m_endSkipCompleted = false;
+    // 重开 = 新会话：旧会话的播放层快照 / 转码统计不能带过来（否则信息面板首帧显示上一会话的
+    // 编解码/码率/帧率与「转码播放」，切到直连/代理后转码轮询停了永不自愈）。
+    m_mediaInfo = ui::PlaybackMediaInfo{};
+    m_mediaInfoValid = false;
+    m_infoTickAt = 0.0; // 打开后立刻取一次播放层快照
+    m_transcode = ui::TranscodeStatis{};
+    m_transcodeRequested = false;
+    m_transcodePending = m_infoPanel && m_transcodeSession;
+    m_transcodeAt = m_nowSeconds;
+    // 离开转码会话后进度上报的 play_link 回到 media/range（原画/直连/代理会话的形态）。
+    if (!m_transcodeSession && !m_record.mediaGuid.empty())
+      m_record.playLink = "/v/api/v1/media/range/" + m_record.mediaGuid;
+  }
+
+  // 重开后打开播放器失败：不能留在 Opening（加载转圈会一直转），给错误页。
+  void ReopenManagedPlayback(int64_t keepMs)
+  {
+    if (!OpenManagedPlayback(keepMs, CurrentAudioStreamIndex()))
+    {
+      m_error = "播放器未能开始打开视频";
+      m_state = PlaybackState::Error;
+    }
   }
 
   void StartNextEpisode()
@@ -7049,7 +7735,7 @@ private:
     // 先把旧流关掉再开：桥的 OpenAsync 不保证会替你关（官方 rePlay 也是先 stop 再 play）。
     Host().Context().playback.CloseAsync();
     if (!m_url.empty())
-      OpenManagedPlayback(0, CurrentAudioStreamIndex());
+      ReopenManagedPlayback(0);
     FnTv::Log("UI 播放：重新播放 %s", m_guid.c_str());
   }
 
@@ -7063,7 +7749,7 @@ private:
     PrepareReopen(0);
     Host().Context().playback.CloseAsync();
     if (!m_url.empty())
-      OpenManagedPlayback(0, CurrentAudioStreamIndex());
+      ReopenManagedPlayback(0);
     FnTv::Log("UI 播放：从头开始");
   }
 
@@ -7080,6 +7766,10 @@ private:
     if (m_error.empty()) return;
     FnTv::Log("UI 播放：重试（%s）", m_error.c_str());
     m_closed = false;
+    // 重试前先把上一条流关掉：第一次 Open 失败时播放线程已自己 OnExit，但线程句柄没人 join；
+    // 直接再 OpenFile 会覆盖可 join 的 std::thread 触发 std::terminate（issue #95 评论）。
+    // 桥的 CloseFile 走 StopThread/join，把旧线程收干净；CThread::Create 也补了 join 兜底。
+    Host().Context().playback.CloseAsync();
     // 重试 = 新的一次 OpenFile，桥会把实际速度复位成 1.0x，UI 的倍速必须同步复位，
     // 否则 tab 还显示 2.0x、声音却是 1.0x（代码评审 P1-1：这是第五条重开路径，
     // 前四条都调了 ResetSpeedForReopen，只有它漏了）。
@@ -7354,6 +8044,11 @@ private:
   // 播放层自行进入暂停（窗口失活的系统暂停、错误页暂停）不显示 —— 官方也是按动作驱动，
   // 不是按 `STATE_PAUSED` 回调驱动的。
   bool m_pauseIcon = false;
+  // 加载转圈状态（见 LoadingVisible / DrawLoadingIcon）：会话未就绪（OnPlaybackReady 前）
+  // 或播放层在缓冲（PlaybackInfo::caching）；旋转角按本地 dt 累加，隐藏时归零。
+  bool m_mediaReady = false;
+  bool m_caching = false;
+  float m_loadingAngle = 0.0f;
   bool m_pauseIconConfirmed = false;  // 播放层已回写过 Paused（确认后才允许「自己恢复」清图标）
   double m_pauseIconGrace = 0.0;      // 发出暂停后等桥回写的剩余窗口（秒），见 Frame
   double m_pauseIconAnim = kPauseIconPopSeconds;  // 0..0.5，越大越接近动画结束
@@ -7417,6 +8112,9 @@ private:
   double m_transcodeAt = 0.0;         // 上次请求时刻（30 秒轮询）
   double m_infoTickAt = 0.0;          // 面板 1 Hz 刷新（缓冲时长每秒变）
   bool m_infoDrawn = false;           // 本帧是否画了面板（Render 开头复位、RenderInfoPanel 置位）
+  std::wstring m_infoPlayTypeDrawn;   // 面板最近一次画的播放类型（自检用）
+  std::wstring m_infoVideoCodecDrawn; // 面板最近一次画的视频编码（自检用）
+  std::wstring m_infoFrameRateDrawn;  // 面板最近一次画的帧率（自检用）
 
   // ---- 分辨率页（t109，官方 `fragment_resoluion.xml` + `AX.java`）----
   // 档位列表按会话缓存：进页拉一次（`play/quality`），切档不重拉（官方 `KL.b()` 同口径）。
@@ -7442,6 +8140,21 @@ private:
   // 用显式状态，不用 `playLink` 的 URL 前缀判断（代码评审 P1-2）：服务端回绝对地址时
   // 前缀判据会失效、每次切档退回冷启动新会话。
   bool m_transcodeSession = false;
+
+  // issue #95/#97：`/v/api/v1/stream` 回包（云盘信息 / 直连档位 / 播放 header）。
+  // `m_directLinkMode` = 本会话起播走的是云盘直连外链（输入层不发本服务端凭据）。
+  CloudStorageInfo m_cloudInfo;
+  std::vector<std::pair<std::string, std::string>> m_serverHeaders;
+  std::vector<DirectLinkQuality> m_directLinkQualities;
+  bool m_directLinkMode = false;
+  // play/info 给的代理地址与会话头：切回「NAS 代理播放」时用它重开（不重新 play/info）。
+  std::string m_proxyUrl;
+  std::vector<std::pair<std::string, std::string>> m_proxyHeaders;
+  // 「网盘文件播放方式」弹窗是否打开（issue #95/#98，模态层）。
+  bool m_playModeOpen = false;
+  Rect m_playModePanel{};
+  Rect m_playModeDirectRect{};
+  Rect m_playModeProxyRect{};
 
   std::mutex m_observerMutex;
   std::shared_ptr<AsyncToken> m_observerToken;

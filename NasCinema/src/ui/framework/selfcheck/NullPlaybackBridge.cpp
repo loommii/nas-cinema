@@ -51,7 +51,7 @@ public:
   uint64_t BeginPlaybackSession() override { return 0; }
   bool OpenAsync(std::string const&, std::vector<std::pair<std::string, std::string>> const&,
                  int64_t, uint64_t, SubtitleStartMode = SubtitleStartMode::Default, int = -1,
-                 int = -1) override
+                 int = -1, bool = false) override
   {
     WarnOnce(s_warnOpen, "OpenAsync");
     return false;

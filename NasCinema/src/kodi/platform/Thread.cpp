@@ -70,6 +70,12 @@ void CThread::Create(bool bAutoDelete)
 
   m_impl->stopEvent.Reset();
 
+  // 上一次 Process/OnExit 已结束但没人 join 的线程句柄仍 joinable：直接赋新值会触发
+  // std::terminate（issue #95：打开失败后重试崩在 ucrtbase abort 0xc0000409）。
+  // 先 join 把它收掉，再起新线程。
+  if (m_impl->thread.joinable())
+    m_impl->thread.join();
+
   CThread* self = this;
   m_impl->thread = std::thread([self] {
     t_current = self;

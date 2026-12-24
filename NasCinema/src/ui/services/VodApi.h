@@ -100,6 +100,8 @@ public:
   void ResetPlayQualityAsync(std::string const& playLink, int64_t startTimestampMs,
                              std::string const& resolution, int64_t bitrate,
                              QualityResetCallback cb) override;
+  // issue #95/#96：`/v/api/v1/stream`（云盘信息 / 直连档位 / 播放 header）。
+  void GetPlayStreamInfoAsync(std::string const& mediaGuid, PlayStreamInfoCallback cb) override;
 
   // 字幕
   void SearchSubtitlesAsync(std::string const& mediaGuid, std::string const& lan,

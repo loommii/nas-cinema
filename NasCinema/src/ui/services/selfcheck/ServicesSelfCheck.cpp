@@ -1713,6 +1713,107 @@ void TestVodApi()
     Check(deniedDone && denied.noStrmPermission, "play/play：-7015 → noStrmPermission");
     services.http.handler = defaultHandler;
   }
+
+  // ---- issue #95/#96：/v/api/v1/stream（云盘信息 / 直连档位 / 播放 header）----
+  {
+    const auto defaultHandler = services.http.handler;
+    const std::string strmReply =
+        "{\"file_stream\":{\"guid\":\"m-strm\"},"
+        "\"video_stream\":{\"width\":0,\"height\":0,\"codec_name\":\"\"},"
+        "\"cloud_storage_info\":{\"dav_username\":\"\",\"valid\":true,\"disabled\":false,"
+        "\"cloud_storage_type\":9001,\"cloud_nick_name\":\"strm文件\",\"is_vip\":false},"
+        "\"header\":{\"User-Agent\":[\"trim_player\"]},"
+        "\"direct_link_qualities\":[{\"bitrate\":0,\"resolution\":\"原画\","
+        "\"progressive\":false,\"url\":\"https://example.invalid/direct/strm.mkv?sign=abc\","
+        "\"is_m3u8\":false}]}";
+    const std::string normalReply =
+        "{\"file_stream\":{\"guid\":\"m-normal\"},"
+        "\"video_stream\":{\"width\":1920,\"height\":1080,\"codec_name\":\"hevc\"},"
+        "\"audio_streams\":[],\"subtitle_streams\":[],\"qualities\":[],"
+        "\"cloud_storage_info\":null}";
+    services.http.handler = [strmReply, normalReply](ui::HttpRequest const& request) -> ui::HttpResponse {
+      if (request.url.find("/v/api/v1/stream") != std::string::npos &&
+          request.url.find("/v/api/v1/stream/list") == std::string::npos)
+      {
+        if (request.body.find("m-strm") != std::string::npos) return JsonResponse(0, strmReply);
+        if (request.body.find("m-401") != std::string::npos) return JsonResponse(-7015, "null", "no permission");
+        if (request.body.find("m-multi") != std::string::npos)
+          return JsonResponse(0,
+                              "{\"cloud_storage_info\":{\"cloud_storage_type\":4,"
+                              "\"cloud_nick_name\":\"夸克网盘\",\"is_vip\":true},"
+                              "\"header\":{\"User-Agent\":[\"A\",\"B\"],\"Referer\":\"https://example.invalid/r\"},"
+                              "\"direct_link_qualities\":[{\"resolution\":\"原画\",\"bitrate\":0,"
+                              "\"url\":\"https://example.invalid/q1.mkv\"},"
+                              "{\"resolution\":\"1080\",\"bitrate\":4000000,\"progressive\":true,"
+                              "\"is_m3u8\":true,\"url\":\"https://example.invalid/q2.m3u8\"}]}");
+        return JsonResponse(0, normalReply);
+      }
+      return JsonResponse(0, "null");
+    };
+
+    bool done = false;
+    ui::PlayStreamInfo strm;
+    api->GetPlayStreamInfoAsync("m-strm", [&](ui::ApiResult result, ui::PlayStreamInfo value) {
+      done = result.code == 0;
+      strm = std::move(value);
+    });
+    Check(done && strm.cloud.present && strm.cloud.isStrm() && strm.cloud.cloudStorageType == 9001 &&
+              strm.cloud.cloudNickName == "strm文件" && strm.cloud.valid && !strm.cloud.disabled &&
+              !strm.cloud.isVip,
+          "stream：STRM 回包 → cloud_storage_info（类型 9001 / 昵称 / valid）");
+    Check(strm.directLinkQualities.size() == 1 &&
+              strm.directLinkQualities[0].resolution == "原画" &&
+              strm.directLinkQualities[0].url == "https://example.invalid/direct/strm.mkv?sign=abc" &&
+              !strm.directLinkQualities[0].isM3u8,
+          "stream：direct_link_qualities 原画档（外链 + 字段）");
+    Check(strm.headers.size() == 1 && strm.headers[0].first == "User-Agent" &&
+              strm.headers[0].second == "trim_player",
+          "stream：header 数组值拼成 User-Agent: trim_player");
+    auto const* call = services.http.Find("/v/api/v1/stream");
+    const std::string streamBody = call ? call->request.body : std::string();
+    const size_t ipPos = streamBody.find("\"ip\":\"");
+    Check(call && call->request.method == "POST" &&
+              streamBody.find("\"media_guid\":\"m-strm\"") != std::string::npos &&
+              streamBody.find("\"level\":1") != std::string::npos &&
+              streamBody.find("\"User-Agent\":[\"trim_player\"]") != std::string::npos &&
+              ipPos != std::string::npos && ipPos + 6 < streamBody.size() &&
+              streamBody[ipPos + 6] != '"',
+          "stream：body 带 media_guid / ip(device id) / 固定 UA / level=1", streamBody);
+
+    bool normalDone = false;
+    ui::PlayStreamInfo normal;
+    api->GetPlayStreamInfoAsync("m-normal", [&](ui::ApiResult result, ui::PlayStreamInfo value) {
+      normalDone = result.code == 0;
+      normal = std::move(value);
+    });
+    Check(normalDone && !normal.cloud.present && !normal.cloud.isStrm() &&
+              normal.directLinkQualities.empty() && normal.headers.empty(),
+          "stream：普通媒体 cloud=null → 无云盘、无直连档位");
+
+    bool multiDone = false;
+    ui::PlayStreamInfo multi;
+    api->GetPlayStreamInfoAsync("m-multi", [&](ui::ApiResult result, ui::PlayStreamInfo value) {
+      multiDone = result.code == 0;
+      multi = std::move(value);
+    });
+    Check(multiDone && multi.cloud.present && multi.cloud.cloudStorageType == 4 &&
+              !multi.cloud.isStrm() && multi.cloud.isVip &&
+              multi.directLinkQualities.size() == 2 &&
+              multi.directLinkQualities[1].isM3u8 && multi.directLinkQualities[1].progressive &&
+              multi.headers.size() == 2 && multi.headers[0].second == "A B" &&
+              multi.headers[1].first == "Referer",
+          "stream：多值 header 用空格拼、非 STRM 云盘档位原样返回");
+
+    bool failedDone = false;
+    ui::ApiResult failedResult;
+    api->GetPlayStreamInfoAsync("m-401", [&](ui::ApiResult result, ui::PlayStreamInfo value) {
+      failedDone = result.code == -7015;
+      failedResult = result;
+      (void)value;
+    });
+    Check(failedDone && failedResult.code == -7015, "stream：-7015 错误码透传给调用方");
+    services.http.handler = defaultHandler;
+  }
   {
     // 切音轨：`/v/api/v1/media/p` + `media.resetAudio`。
     // 官方 `ResetAudioReqParams`：audioEncoder 恒空串（字段必须在）、audioIndex、

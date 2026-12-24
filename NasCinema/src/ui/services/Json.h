@@ -56,6 +56,8 @@ public:
   size_t Size() const override;
   ui::IJsonValue const& At(size_t i) const override;
   ui::IJsonValue const* Find(std::string_view key) const override;
+  // 对象第 i 个键（与 At(i) 平行、按插入顺序）；非对象或越界返回空串。
+  std::string const& KeyAt(size_t i) const;
 
   std::string const& AsString() const override { return m_string; }
   double AsNumber() const override { return m_kind == Kind::Number ? m_number : 0.0; }

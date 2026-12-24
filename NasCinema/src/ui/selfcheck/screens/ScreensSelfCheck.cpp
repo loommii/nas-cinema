@@ -184,6 +184,12 @@ struct PlayStreamCall
   int64_t startMs = 0;
 };
 std::vector<PlayStreamCall> g_playStreams;
+// issue #95/#97：`/v/api/v1/stream` 调用次数、最近一次的 media_guid 与按 media_guid 的夹具。
+int g_streamInfoCalls = 0;
+std::string g_lastStreamInfoMediaGuid;
+std::map<std::string, PlayStreamInfo> g_streamInfoFixtures;
+// issue #99 review：模拟 `/stream` 失败的整包错误码（0 = 正常回夹具；-7015 = STRM 无权限）。
+int g_streamInfoErrorCode = 0;
 // t110：原地切档（media.resetQuality）记录。
 bool g_failQualityReset = false;
 struct QualityResetCall
@@ -283,6 +289,8 @@ void ResetVodCalls()
   g_removedRecords.clear();
   g_qualityCalls = 0;
   g_playStreams.clear();
+  g_streamInfoCalls = 0;
+  g_lastStreamInfoMediaGuid.clear();
   g_qualityResets.clear();
   g_subtitleSearches.clear();
   g_subtitleDownloads.clear();
@@ -955,14 +963,17 @@ public:
     return id;
   }
   bool OpenAsync(std::string const& url,
-                 std::vector<std::pair<std::string, std::string>> const&,
+                 std::vector<std::pair<std::string, std::string>> const& headers,
                  int64_t startMs, uint64_t playbackSession,
                  SubtitleStartMode subtitleMode = SubtitleStartMode::Default,
-                 int subtitleStream = -1, int audioStream = -1) override
+                 int subtitleStream = -1, int audioStream = -1,
+                 bool directLink = false) override
   {
     if (playbackSession == 0 || playbackSession != m_activeSession) return false;
     m_log.push_back("open");
     m_lastUrl = url;
+    m_lastHeaders = headers;
+    m_lastDirectLink = directLink;
     m_lastStart = startMs;
     m_lastOpenSubtitle = subtitleStream;
     m_lastOpenAudio = audioStream;
@@ -973,10 +984,22 @@ public:
     m_info.durationMs = m_openDurationMs;
     m_info.hasVideo = true;
     m_info.hasAudio = true;
+    // 夹具：默认 open 当下就报 AVStarted（旧行为）；`SetDeferAVStarted(true)` 时不报，
+    // 模拟真桥「OpenFile 返回 → 解封装探测/起播同步 → 才 AVStarted」的窗口（加载转圈用例）。
+    m_avStartedPending = m_deferAVStarted;
     if (m_observer) m_observer->OnStateChanged(m_info.state);
-    if (m_observer) m_observer->OnAVStarted();
+    if (!m_deferAVStarted && m_observer) m_observer->OnAVStarted();
     return true;
   }
+  // 夹具：延迟 AVStarted + 控制 Info().caching（加载转圈用例：起播未就绪 / 播放中缓冲）。
+  void SetDeferAVStarted(bool defer) { m_deferAVStarted = defer; }
+  void FireAVStarted()
+  {
+    m_avStartedPending = false;
+    if (m_observer) m_observer->OnAVStarted();
+  }
+  bool AVStartedPending() const { return m_avStartedPending; }
+  void SetCaching(bool caching) { m_info.caching = caching; }
   void CloseAsync() override
   {
     m_log.push_back("close");
@@ -1207,6 +1230,14 @@ public:
     out = m_media;
     return true;
   }
+  // issue #98：STRM HLS 场景的容器/编码夹具（测试临时改，用例结束调 SetMediaMeta("", "") 复位）。
+  void SetMediaMeta(std::string const& container, std::string const& codec)
+  {
+    m_media.containerFormat = container;
+    m_media.videoCodec = codec;
+  }
+  // issue #99 review：整数帧率夹具（FmtFps 去尾零后不能留下 "25."）。
+  void SetMediaFps(float fps) { m_media.fps = fps; }
   void RenderVideo() override
   {
     if (m_info.state == PlaybackState::Playing || m_info.state == PlaybackState::Paused) ++m_renders;
@@ -1237,6 +1268,8 @@ public:
   SubtitleStartMode LastOpenSubtitleMode() const { return m_lastOpenSubtitleMode; }
   int LastOpenAudio() const { return m_lastOpenAudio; }
   std::string const& LastUrl() const { return m_lastUrl; }
+  std::vector<std::pair<std::string, std::string>> const& LastHeaders() const { return m_lastHeaders; }
+  bool LastDirectLink() const { return m_lastDirectLink; }
   std::string const& LastSubtitleFile() const { return m_lastSubtitleFile; }
   int LastAudioIndex() const { return m_lastAudioIndex; }
   int LastAspectRatio() const { return m_lastAspectRatio; }
@@ -1277,6 +1310,8 @@ private:
   SubtitleStartMode m_lastOpenSubtitleMode = SubtitleStartMode::Default;
   int m_lastOpenAudio = -1;
   std::string m_lastUrl;
+  std::vector<std::pair<std::string, std::string>> m_lastHeaders;
+  bool m_lastDirectLink = false;
   int64_t m_openDurationMs = 2'700'000;
   // 字幕夹具状态（SelectSubtitle / SetSubtitleVisible / SetSubtitleStyle 的记录位）
   int m_lastSubtitleIndex = -2;
@@ -1289,6 +1324,9 @@ private:
   int m_lastAudioIndex = -2;
   // 画面比例夹具状态（SetAspectRatio 的记录位；-1 = 还没收到过）
   int m_lastAspectRatio = -1;
+  // 加载转圈夹具：延迟 AVStarted（见 SetDeferAVStarted）与是否已报过。
+  bool m_deferAVStarted = false;
+  bool m_avStartedPending = false;
 };
 
 // ---------------- 领域 API 替身 ----------------
@@ -2188,6 +2226,22 @@ public:
     reset.updateM3u8 = true;
     if (cb) cb(ApiResult{true, 0, {}, false}, reset);
   }
+  // issue #95/#97：`/v/api/v1/stream`。默认回普通媒体（无云盘、无直连档位）；
+  // `g_streamInfoFixture` 非空时按 key 回预置夹具（空串 = 普通媒体，取默认）。
+  void GetPlayStreamInfoAsync(std::string const& mediaGuid, PlayStreamInfoCallback cb) override
+  {
+    ++g_streamInfoCalls;
+    g_lastStreamInfoMediaGuid = mediaGuid;
+    PlayStreamInfo info;
+    auto it = g_streamInfoFixtures.find(mediaGuid);
+    if (it != g_streamInfoFixtures.end()) info = it->second;
+    if (g_streamInfoErrorCode != 0)
+    {
+      if (cb) cb(ApiResult{true, g_streamInfoErrorCode, {}, false}, PlayStreamInfo{});
+      return;
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(info));
+  }
 
   // ---- 字幕：夹具只记调用，不模拟网络 ----
   void SearchSubtitlesAsync(std::string const& mediaGuid, std::string const& lan,
@@ -2418,8 +2472,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.5.10.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.5.10.0"; }
+  // 值与清单当前版本一致（1.6.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.6.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -4219,6 +4273,104 @@ int main()
     Check(bridge.ResumeCalls() == resumeBefore + 1 &&
               playerProbe->DebugState().find("pauseicon=0") != std::string::npos,
           "继续播放：图标立即消失（官方 g(true) 直接 gone）");
+  }
+
+  // ---- 加载转圈（官方 `iv_loading` + `C1511jT.e()/d()`）----
+  // 官方：PREPARING 或缓冲（701/702）时显示 `player_icon_loading`，1000ms 线性旋转 0→360°，
+  // 暂停/出错/播完收起且 rotation 归零。我们的可见条件 = 会话未就绪（OnPlaybackReady 前）
+  // 或 `PlaybackInfo::caching`（Kodi CACHESTATE_FULL/INIT/PLAY 经桥报上来）。
+  // 从详情页重新进入播放页最容易拿到「新会话未就绪」的窗口：假桥延迟 AVStarted 即可。
+  {
+    // 先正常退出回详情：HUD 现在可见，第一次 B 收 HUD（刚恢复过 HUD，空闲计时未到），
+    // 第二次 B 退页（HUD 不可见时 B 直接走退出确认，一次 B 即可）。再「详情 → 点播放」
+    // 正常重进，不在导航栈里换实例 —— 后面「返回首页焦点记忆」等用例依赖原栈。
+    for (int guard = 0; guard < 4 && std::strcmp(host.CurrentScreenName(), "player") == 0; ++guard)
+    {
+      TapKey(host, input, Key::B);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+    }
+    Check(std::strcmp(host.CurrentScreenName(), "detail") == 0,
+          "加载转圈前置：退出播放回到详情页");
+    // 1) 新会话未就绪（延迟 AVStarted）：画面定格，转圈必须出现，并且真的在转。
+    bridge.SetDeferAVStarted(true);
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 8; ++i) Step(host, input);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "加载转圈前置：详情页重新进入播放页");
+    auto* loadingProbe = Probe(host);
+    std::printf("  loading (not ready): %s\n",
+                loadingProbe ? loadingProbe->DebugState().c_str() : "(null)");
+    const std::string notReady = loadingProbe ? loadingProbe->DebugState() : std::string();
+    Check(notReady.find("loading=1") != std::string::npos &&
+              notReady.find("mediaready=0") != std::string::npos,
+          "加载转圈：会话未就绪（AVStarted 前）→ loading=1");
+    // 角度：前 8 帧已转 8×0.016 s ≈ 0.80 rad，所以断言「增量」而不是绝对角度：
+    // 0.25 s（15 帧×16 ms）≈ π/2，0.5 s（31 帧）≈ π —— 与官方 1000 ms 线性 0→360° 一致。
+    const float a0 = std::stof(fieldOf(notReady, "loadingangle"));
+    for (int i = 0; i < 15; ++i) Step(host, input, 0.016);
+    const float a1 = std::stof(fieldOf(loadingProbe->DebugState(), "loadingangle"));
+    for (int i = 0; i < 16; ++i) Step(host, input, 0.016);
+    const float a2 = std::stof(fieldOf(loadingProbe->DebugState(), "loadingangle"));
+    Check(a0 >= 0.0f && a0 < 1.0f && a1 > a0 && a2 > a1,
+          "加载转圈：按本地时钟持续旋转（角度单调递增）");
+    const float d1 = a1 - a0;
+    const float d2 = a2 - a1;
+    Check(d1 > 1.2f && d1 < 1.9f && d2 > 1.3f && d2 < 1.95f && (a2 - a0) > 2.7f && (a2 - a0) < 3.6f,
+          "加载转圈：1 s 一圈，0.25 s ≈ π/2、0.5 s ≈ π（与官方 1000ms 线性一致）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"36-player-loading.png");
+    // 2) OnPlaybackReady（AVStarted）到达且不缓冲 → 转圈消失、角度归零。
+    bridge.FireAVStarted();
+    Settle(host, input, drawContext, context.Get(), target);
+    const std::string ready = loadingProbe->DebugState();
+    Check(ready.find("loading=0") != std::string::npos &&
+              ready.find("mediaready=1") != std::string::npos &&
+              ready.find("loadingangle=0.000000") != std::string::npos,
+          "加载转圈：AVStarted 后且不缓冲 → loading=0、角度归零（官方 d()）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"36b-player-ready.png");
+    // 3) 播放中缓冲（caching=true）→ 重新出现；caching=false → 消失。
+    bridge.SetCaching(true);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(loadingProbe->DebugState().find("loading=1") != std::string::npos &&
+              loadingProbe->DebugState().find("caching=1") != std::string::npos,
+          "加载转圈：播放中缓冲（PlaybackInfo::caching）→ loading=1");
+    bridge.SetCaching(false);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(loadingProbe->DebugState().find("loading=0") != std::string::npos,
+          "加载转圈：缓冲结束 → loading=0");
+    // 4) 暂停时即使 caching 为真也不转（官方暂停时 d()）；恢复后若仍在缓冲则继续转。
+    bridge.SetCaching(true);
+    host.Focus().SetFocusById("player-surface");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);  // 暂停
+    Step(host, input);
+    Check(bridge.Info().state == PlaybackState::Paused &&
+              loadingProbe->DebugState().find("loading=0") != std::string::npos,
+          "加载转圈：暂停时收起（Paused + caching 也为 0）");
+    PushKey(input, Key::Enter);  // 恢复
+    Step(host, input);
+    Check(bridge.Info().state == PlaybackState::Playing &&
+              loadingProbe->DebugState().find("loading=1") != std::string::npos,
+          "加载转圈：恢复后仍在缓冲 → 重新出现");
+    bridge.SetCaching(false);
+    bridge.SetDeferAVStarted(false);
+    Settle(host, input, drawContext, context.Get(), target);
+    // 复位：退出回详情再正常进入一次（新实例、AVStarted 正常），后续用例继续用 playerProbe。
+    for (int guard = 0; guard < 4 && std::strcmp(host.CurrentScreenName(), "player") == 0; ++guard)
+    {
+      TapKey(host, input, Key::B);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+    }
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    playerProbe = Probe(host);
+    Check(playerProbe && playerProbe->DebugState().find("loading=0") != std::string::npos,
+          "加载转圈：复位到就绪会话（loading=0）");
   }
 
   // ---- 分区：系统暂停只管「暂停」，回前台不自动恢复 ----
@@ -10951,6 +11103,405 @@ int main()
     g_seedSessionHost = savedSeedHost85;
     g_seedSessionUser = savedSeedUser85;
     g_seedSessionToken = savedSeedToken85;
+  }
+
+  // ================= issue #95/#97：云盘直连外链播放 + 重试不崩溃 =================
+  // `/v/api/v1/stream` 回直连档位时：STRM 恒直连、其他云盘看 `trim_cloud_play_<type>`（缺省 true）；
+  // 直连时 OpenAsync 带 directLink=true、URL 为外链、headers 只含服务端给的 header（不带 Authorization）。
+  {
+    const std::string savedSeedHost97 = g_seedSessionHost;
+    const std::string savedSeedUser97 = g_seedSessionUser;
+    const std::string savedSeedToken97 = g_seedSessionToken;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "tester";
+    g_seedSessionToken = "seed-token";
+    g_checkTokenMode = 0;
+    g_continueFixture = 0;
+    g_streamInfoFixtures.clear();
+    ResetVodCalls();
+
+    UiHostImpl h;
+    Check(initHost(h), "issue97：host 初始化");
+    Step(h, input);
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+
+    // 1) 普通媒体（/stream 回无云盘、无直连档位）：保持现状 media/range 路径、directLink=false。
+    {
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      Check(std::strcmp(h.CurrentScreenName(), "player") == 0, "issue97：普通媒体进入播放页");
+      Check(g_streamInfoCalls > 0 && g_lastStreamInfoMediaGuid == "media-continue-1",
+            "issue97：play/info 之后按 media_guid 调 /stream");
+      Check(bridge.LastUrl().find("/media/range/") != std::string::npos &&
+                !bridge.LastDirectLink(),
+            "issue97：普通媒体仍走 media/range（directLink=false）");
+      // 回首页：B 收 HUD → B 退出确认 → 2 秒内再 B 退出（同 issue85 用例）。
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue97：退出播放回首页");
+    }
+
+    // 2) STRM：直连外链 + 服务端 header（User-Agent: trim_player），directLink=true。
+    {
+      PlayStreamInfo strm;
+      strm.cloud.present = true;
+      strm.cloud.cloudStorageType = 9001;
+      strm.cloud.cloudNickName = "strm文件";
+      strm.cloud.valid = true;
+      DirectLinkQuality q;
+      q.resolution = "原画";
+      q.url = "https://example.invalid/direct/ep01.mkv?sign=x";
+      strm.directLinkQualities.push_back(q);
+      strm.headers.emplace_back("User-Agent", "trim_player");
+      g_streamInfoFixtures["media-continue-1"] = strm;
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      Check(std::strcmp(h.CurrentScreenName(), "player") == 0, "issue97：STRM 进入播放页");
+      Check(bridge.LastDirectLink() && bridge.LastUrl() == "https://example.invalid/direct/ep01.mkv?sign=x",
+            "issue97：STRM 直连外链 + directLink=true");
+      bool hasUa = false, hasAuth = false;
+      for (auto const& kv : bridge.LastHeaders())
+      {
+        if (kv.first == "User-Agent" && kv.second == "trim_player") hasUa = true;
+        if (kv.first == "Authorization") hasAuth = true;
+      }
+      Check(hasUa && !hasAuth, "issue97：直连 headers 只含服务端 header，不带 Authorization");
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+    }
+
+    // 3) 通用云盘直连偏好关闭（trim_cloud_play_4=0）：退回 media/range（directLink=false）。
+    {
+      PlayStreamInfo quark;
+      quark.cloud.present = true;
+      quark.cloud.cloudStorageType = 4;
+      quark.cloud.cloudNickName = "夸克网盘";
+      quark.cloud.valid = true;
+      DirectLinkQuality q;
+      q.resolution = "原画";
+      q.url = "https://example.invalid/quark/ep01.mkv";
+      quark.directLinkQualities.push_back(q);
+      quark.headers.emplace_back("User-Agent", "trim_player");
+      g_streamInfoFixtures["media-continue-1"] = quark;
+      services.Storage().SetString("trim_cloud_play_4", "0");
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      Check(!bridge.LastDirectLink() &&
+                bridge.LastUrl().find("/media/range/") != std::string::npos,
+            "issue97：云盘偏好关闭时退回 media/range");
+      // 4) 偏好打开（缺省 true）：直连外链。
+      services.Storage().SetString("trim_cloud_play_4", "1");
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      Check(bridge.LastDirectLink() && bridge.LastUrl() == "https://example.invalid/quark/ep01.mkv",
+            "issue97：云盘偏好打开时走直连外链");
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+    }
+
+    // 5) play/info 失败进错误页 → 点「重试」重新走 play/info → /stream → 打开。
+    // （真机崩溃在 CThread::Create 覆盖可 join 旧线程，那是播放层；这里验 UI 重试链。）
+    {
+      g_streamInfoFixtures.clear();
+      g_failPlayUrl = true;
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      auto* errProbe = Probe(h);
+      Check(errProbe && errProbe->DebugState().find("err=1") != std::string::npos,
+            "issue97：play/info 失败进错误页");
+      // settle 一帧让错误页注册焦点并把默认焦点落到「重试」。
+      Settle(h, input, drawContext, context.Get(), target);
+      Check(h.Focus().FocusedId() == "player-error-retry",
+            "issue97：错误页默认焦点在重试");
+      const int streamsBeforeRetry = g_streamInfoCalls;
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Step(h, input);
+      Check(bridge.LastUrl().find("/media/range/") != std::string::npos &&
+                g_streamInfoCalls > streamsBeforeRetry,
+            "issue97：重试重新走 play/info → /stream → 打开");
+      auto* retryProbe = Probe(h);
+      Check(retryProbe && retryProbe->DebugState().find("err=0") != std::string::npos,
+            "issue97：重试后离开错误页");
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      Step(h, input);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+    }
+    services.Storage().Remove("trim_cloud_play_4");
+    g_streamInfoFixtures.clear();
+    // 6) `/stream` 返回 -7015（STRM 无转码权限）：起播就给官方专有文案进错误页，
+    //    不静默回退 media/range（官方 `TrimPlayerView.N` / `trim_error_no_strm_per`）。
+    {
+      g_streamInfoFixtures.clear();
+      g_streamInfoErrorCode = -7015;
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+      auto* p7015 = Probe(h);
+      Check(p7015 && p7015->DebugState().find("err=1") != std::string::npos,
+            "issue99：/stream -7015 进错误页（不回退 media/range）");
+      Check(p7015 &&
+                p7015->DebugState().find("errstr=暂无权限播放此 STRM 文件中的链接") !=
+                    std::string::npos,
+            "issue99：/stream -7015 用官方 STRM 无权限文案");
+      g_streamInfoErrorCode = 0;
+      // 错误页退出回首页。
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::B);
+      for (int i = 0; i < 5; ++i) Step(h, input);
+      h.Nav().FinishTransition();
+    }
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHost97;
+    g_seedSessionUser = savedSeedUser97;
+    g_seedSessionToken = savedSeedToken97;
+  }
+
+  // ================= issue #95/#98：播放页 STRM / 云盘直连 UI =================
+  // STRM：无分辨率 tab、云盘 tab 纯图标（点 = toast 正在直连播放 STRM 文件）、面板「STRM 直连播放」+
+  // isStrmM3u8 元数据补全；普通云盘：遮罩名 tab、模式弹窗切换落盘并重开、面板「网盘直连播放」。
+  {
+    const std::string savedSeedHost98 = g_seedSessionHost;
+    const std::string savedSeedUser98 = g_seedSessionUser;
+    const std::string savedSeedToken98 = g_seedSessionToken;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "tester";
+    g_seedSessionToken = "seed-token";
+    g_checkTokenMode = 0;
+    g_continueFixture = 0;
+    g_streamInfoFixtures.clear();
+    ResetVodCalls();
+    services.Storage().Remove("trim_cloud_play_4");
+    services.Storage().SetString("player_info_panel", "1");
+
+    UiHostImpl h;
+    Check(initHost(h), "issue98：host 初始化");
+    Step(h, input);
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    // 退出播放页回首页（B 收面板/收 HUD/退出确认，最多 8 次）。
+    auto leaveToHome = [&]() {
+      for (int i = 0; i < 10 && std::strcmp(h.CurrentScreenName(), "home") != 0; ++i)
+      {
+        TapKey(h, input, Key::B);
+        for (int k = 0; k < 6; ++k) Step(h, input);
+        h.Nav().FinishTransition();
+      }
+    };
+
+    // 1) STRM：tab 序少了分辨率、云盘 tab 在末尾；点云盘 tab 只 toast。
+    {
+      PlayStreamInfo strm;
+      strm.cloud.present = true;
+      strm.cloud.cloudStorageType = 9001;
+      strm.cloud.cloudNickName = "strm文件";
+      strm.cloud.valid = true;
+      DirectLinkQuality q;
+      q.resolution = "原画";
+      q.url = "https://example.invalid/direct/ep01.mkv?sign=x";
+      q.isM3u8 = true;
+      strm.directLinkQualities.push_back(q);
+      strm.headers.emplace_back("User-Agent", "trim_player");
+      g_streamInfoFixtures["media-continue-1"] = strm;
+      bridge.SetMediaMeta("hls,applehttp", "h264");
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Settle(h, input, drawContext, context.Get(), target);
+      h.Nav().FinishTransition();
+      auto* pp = Probe(h);
+      Check(pp && pp->DebugState().find("cloud=1") != std::string::npos &&
+                pp->DebugState().find("tabs=SAPGC") != std::string::npos,
+            "issue98：STRM tab 序 = 字幕/音频/倍速/设置/云盘（无分辨率）");
+      // HUD 唤出 → 焦点到云盘 tab（第 5 个 = player-tab-4）→ A：toast 且不弹窗。
+      h.Focus().SetFocusById("player-tab-4");
+      Settle(h, input, drawContext, context.Get(), target);
+      Check(h.Focus().FocusedId() == "player-tab-4", "issue98：STRM 云盘 tab 可聚焦");
+      TapKey(h, input, Key::Enter);
+      Settle(h, input, drawContext, context.Get(), target);
+      Check(h.ToastVisible() && h.CurrentToast() == L"正在直连播放 STRM 文件",
+            "issue98：STRM 云盘 tab A → 正在直连播放 STRM 文件");
+      Check(pp && pp->DebugState().find("playmode=0") != std::string::npos,
+            "issue98：STRM 点云盘 tab 不弹播放方式弹窗");
+      // 播放信息面板（player_info_panel=1 已开）：播放类型 STRM 直连播放 + HLS 元数据补全。
+      // 面板快照 1 Hz 取一次（Frame 的 m_infoTickAt），推进 1.5 秒再断言。
+      for (int i = 0; i < 90; ++i) Step(h, input, 0.02);
+      RenderOnly(h, drawContext, context.Get(), target);
+      auto* pi = Probe(h);
+      Check(pi && pi->DebugState().find("infopt=STRM 直连播放（客户端硬解码）") != std::string::npos,
+            "issue98：面板播放类型 STRM 直连播放（+客户端解码后缀）");
+      Check(pi && pi->DebugState().find("infocodec=H264") != std::string::npos,
+            "issue98：STRM HLS → 视频编码用播放层元数据补全（H264）");
+      Check(pi && pi->DebugState().find("infofps=23.98") != std::string::npos,
+            "issue98：STRM HLS → 帧率用播放层元数据补全（23.98）");
+      // 整数帧率（25.00）去尾零后不能留下小数点（review #99：旧循环按 size>3 停在 "25."）。
+      bridge.SetMediaFps(25.0f);
+      for (int i = 0; i < 90; ++i) Step(h, input, 0.02);
+      RenderOnly(h, drawContext, context.Get(), target);
+      auto* pi25 = Probe(h);
+      Check(pi25 && pi25->DebugState().find("infofps=25 ") != std::string::npos &&
+                pi25->DebugState().find("infofps=25.") == std::string::npos,
+            "issue99：整数帧率显示 25（无尾点）");
+      bridge.SetMediaFps(23.976f);
+      bridge.SetMediaMeta("", "");
+      leaveToHome();
+      Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue98：STRM 退出回首页");
+    }
+
+    // 2) 普通云盘（夸克，直连缺省开）：tab 显示遮罩名；点开模式弹窗，切「NAS 代理播放」→
+    //    落盘 trim_cloud_play_4=0、toast、重开回 media/range；面板「网盘直连播放」。
+    {
+      PlayStreamInfo quark;
+      quark.cloud.present = true;
+      quark.cloud.cloudStorageType = 4;
+      quark.cloud.cloudNickName = "夸克网盘";
+      quark.cloud.valid = true;
+      DirectLinkQuality q;
+      q.resolution = "原画";
+      q.url = "https://example.invalid/quark/ep01.mkv";
+      quark.directLinkQualities.push_back(q);
+      quark.headers.emplace_back("User-Agent", "trim_player");
+      g_streamInfoFixtures["media-continue-1"] = quark;
+      services.Storage().Remove("trim_cloud_play_4");
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Settle(h, input, drawContext, context.Get(), target);
+      h.Nav().FinishTransition();
+      for (int i = 0; i < 90; ++i) Step(h, input, 0.02);
+      RenderOnly(h, drawContext, context.Get(), target);
+      auto* qp = Probe(h);
+      Check(qp && qp->DebugState().find("cloud=1") != std::string::npos &&
+                qp->DebugState().find("tabs=RSAPGC") != std::string::npos,
+            "issue98：普通云盘 tab 序 = 分辨率/字幕/音频/倍速/设置/云盘");
+      Check(qp && qp->DebugState().find("infopt=网盘直连播放（客户端硬解码）") != std::string::npos,
+            "issue98：面板播放类型 网盘直连播放（直连时）");
+      Check(bridge.LastDirectLink() && bridge.LastUrl() == "https://example.invalid/quark/ep01.mkv",
+            "issue98：普通云盘缺省走直连外链");
+      // 点云盘 tab（第 5 个 = player-tab-5）→ 模式弹窗。先唤出 HUD（1.5 秒无操作已自动收起）。
+      h.Focus().SetFocusById("player-seekbar");
+      for (int i = 0; i < 3; ++i) Step(h, input);
+      if (Probe(h) && Probe(h)->DebugState().find("hud=0") != std::string::npos)
+      {
+        TapKey(h, input, Key::Menu);
+        Settle(h, input, drawContext, context.Get(), target);
+      }
+      h.Focus().SetFocusById("player-tab-5");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      Settle(h, input, drawContext, context.Get(), target);
+      Check(h.Focus().FocusedId() == "player-playmode-direct" &&
+                qp && Probe(h) && Probe(h)->DebugState().find("playmode=1") != std::string::npos,
+            "issue98：云盘 tab A → 模式弹窗，默认焦点在网盘直连");
+      RenderPng(h, drawContext, device.Get(), context.Get(), target, L"issue98-playmode-dialog.png");
+      // DOWN → NAS 代理 → A：落盘 0、toast、重开 media/range。
+      TapKey(h, input, Key::DPadDown);
+      Settle(h, input, drawContext, context.Get(), target);
+      Check(h.Focus().FocusedId() == "player-playmode-proxy", "issue98：模式弹窗 DOWN → NAS 代理");
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Settle(h, input, drawContext, context.Get(), target);
+      std::string pref;
+      Check(services.Storage().GetString("trim_cloud_play_4", pref) && pref == "0",
+            "issue98：切 NAS 代理落盘 trim_cloud_play_4=0");
+      Check(h.ToastVisible() && h.CurrentToast() == L"播放方式切换至 NAS 代理播放",
+            "issue98：切 NAS 代理 toast 文案（官方）");
+      Check(!bridge.LastDirectLink() &&
+                bridge.LastUrl().find("/media/range/") != std::string::npos,
+            "issue98：切 NAS 代理重开回 media/range（directLink=false）");
+      // 面板播放类型随会话换回「直接播放」。
+      for (int i = 0; i < 3; ++i) Settle(h, input, drawContext, context.Get(), target);
+      auto* np = Probe(h);
+      Check(np && np->DebugState().find("infopt=直接播放（客户端硬解码）") != std::string::npos,
+            "issue98：代理会话面板播放类型 直接播放");
+      // 再开弹窗切回网盘直连：落盘 1、toast、重开外链。
+      leaveToHome();
+      h.Focus().SetFocusById("home-c-continue-1");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Settle(h, input, drawContext, context.Get(), target);
+      h.Nav().FinishTransition();
+      Check(!bridge.LastDirectLink() &&
+                bridge.LastUrl().find("/media/range/") != std::string::npos,
+            "issue98：偏好=0 时再次进入走 media/range");
+      // 唤出 HUD 再点云盘 tab。
+      if (Probe(h) && Probe(h)->DebugState().find("hud=0") != std::string::npos)
+      {
+        TapKey(h, input, Key::Menu);
+        Settle(h, input, drawContext, context.Get(), target);
+      }
+      h.Focus().SetFocusById("player-tab-5");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      Settle(h, input, drawContext, context.Get(), target);
+      // 偏好=0 → 弹窗默认焦点在 NAS 代理；UP → 网盘直连 → A。
+      Check(h.Focus().FocusedId() == "player-playmode-proxy",
+            "issue98：偏好=0 时弹窗默认焦点在 NAS 代理");
+      TapKey(h, input, Key::DPadUp);
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      for (int i = 0; i < 8; ++i) Settle(h, input, drawContext, context.Get(), target);
+      Check(services.Storage().GetString("trim_cloud_play_4", pref) && pref == "1",
+            "issue98：切回网盘直连落盘 trim_cloud_play_4=1");
+      Check(h.ToastVisible() && h.CurrentToast() == L"播放方式切换至 网盘直连播放",
+            "issue98：切网盘直连 toast 文案（官方）");
+      Check(bridge.LastDirectLink() && bridge.LastUrl() == "https://example.invalid/quark/ep01.mkv",
+            "issue98：切回网盘直连重开外链");
+      // 弹窗已随选中关闭；退出播放页回首页。
+      leaveToHome();
+      Check(std::strcmp(h.CurrentScreenName(), "home") == 0, "issue98：退出播放回首页");
+    }
+
+    services.Storage().Remove("trim_cloud_play_4");
+    services.Storage().SetString("player_info_panel", "0");
+    g_streamInfoFixtures.clear();
+    bridge.SetMediaMeta("", "");
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHost98;
+    g_seedSessionUser = savedSeedUser98;
+    g_seedSessionToken = savedSeedToken98;
   }
 
   // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。
