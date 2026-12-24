@@ -32,7 +32,7 @@ namespace ui
 class IUiServices; // 前向声明：工厂签名用，避免屏头文件拖进整个原语层
 
 // ---------------- 通用结果 ----------------
-// 对齐 C# 版 ApiResult 的三态语义（AGENTS.md「请求链路 ③」）：
+// 对齐 C# 版 ApiResult 的三态语义（`.claude/rules/architecture.md`「请求链路 ③」）：
 //   transportOk=false            → 网络/HTTP 层问题（可重试，不当业务错误）
 //   transportOk=true && code!=0  → 服务端业务错误（按 code 解释，-2 = token 失效）
 // t76：屏不要各自判 `code == -2`。token 失效统一经 `IVodApi::SetAuthFailedHandler` 上报

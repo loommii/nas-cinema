@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.6.1.0 {#v1-6-1-0}
+
+*2026-12-24* · [下载 NasCinema-1.6.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.1.0/NasCinema-1.6.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.1.0)
+
+播放页的音频、字幕和清晰度列表里，文字太长时会挤到一起，这个问题现在修好了。
+
+选中音轨或字幕时，每行左边的语言名不会再被右边的长描述压住：右边的描述最多占大约半行宽，放不下时省略中间一段、保留开头和结尾，两边各占各位，不会重叠。
+
+升级：直接从 1.6.0.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.6.0.0 {#v1-6-0-0}
 
 *2026-12-24* · [下载 NasCinema-1.6.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.0.0/NasCinema-1.6.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.0.0)

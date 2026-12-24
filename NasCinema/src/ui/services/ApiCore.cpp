@@ -225,7 +225,7 @@ BuiltRequest BuildImageRequest(ApiSession const& session, std::string_view poste
   path += posterPath;
   path += "?w=";
   path += std::to_string(width);
-  // 海报只需 GET 头；签名规则与普通 GET 相同（AGENTS.md 请求链路①要求图片也各签一次）。
+  // 海报只需 GET 头；签名规则与普通 GET 相同（`.claude/rules/architecture.md` 请求链路①要求图片也各签一次）。
   return BuildApiRequest(session, "GET", path, std::string_view());
 }
 

@@ -79,7 +79,7 @@
 
   <!--
     开发钩子（DEVHOOKS）：LocalState\dev-url.txt 播放入口 + dev-authx.json 凭据。
-    与 C# 主工程同名同语义（AGENTS.md「调试钩子只存在于维护者构建」）：
+    与 C# 主工程同名同语义（`.claude/rules/toolchain.md`「调试钩子只存在于维护者构建」）：
       · Debug 配置自动带
       · Release 需显式 /p:DevHooks=true（scripts\build-player.ps1 的 -Dev）
     两个发行构建（Release、Release -DisplayProbe）都不含。

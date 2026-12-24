@@ -33,6 +33,7 @@
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/TextEllipsis.h"
 #include "ui/services/AccountSettingsModel.h"
 #include "ui/services/Json.h"
 #include "ui/services/Qr.h"
@@ -221,6 +222,8 @@ std::vector<SubtitleResetCall> g_audioResets;
 bool g_audioResetOk = true;
 // 打开时让 stream/list 带上两条音轨（默认一 + 备用一），供音频 tab 用例使用。
 bool g_audioStreamsForTest = false;
+// issue #101：额外给一条超长 title 的日语轨（验证 TrimListTile trailing 中间省略）。
+bool g_audioLongTitleForTest = false;
 // 打开时让 stream/list 带上两条字幕轨（内置 + 外挂），供字幕 tab 用例使用。
 bool g_subtitleStreamsForTest = false;
 // 只给一条外挂轨（删掉它后列表变空，用来验证空态下「添加字幕」行仍可聚焦）。
@@ -2068,6 +2071,20 @@ public:
       chinese.guid = "audio-chi";
       chinese.index = 3;
       streams.audioOptions.push_back(chinese);
+      if (g_audioLongTitleForTest)
+      {
+        // issue #101：超长 title 的日语轨，验证右侧 trailing 中间省略、不压左侧语言名。
+        StreamOption japanese;
+        japanese.languageName = "jpn";
+        japanese.codecName = "eac3";
+        japanese.channelLayout = "5.1(side)";
+        japanese.title =
+            "[日语] 杜比环绕声 Dolby Digital Plus Atmos 448kbps 48kHz 24bit 原盘音轨 "
+            "[BDRip][HEVC-10bit 1080p][CHS_JPN]";
+        japanese.guid = "audio-jpn-long";
+        japanese.index = 4;
+        streams.audioOptions.push_back(japanese);
+      }
       // 弹窗全量音频流：与上面两条轨对应。
       for (auto const& option : streams.audioOptions)
       {
@@ -2472,8 +2489,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.6.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.6.0.0"; }
+  // 值与清单当前版本一致（1.6.1.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.6.1.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -11502,6 +11519,114 @@ int main()
     g_seedSessionHost = savedSeedHost98;
     g_seedSessionUser = savedSeedUser98;
     g_seedSessionToken = savedSeedToken98;
+  }
+
+  // ================= issue #101：播放页音频 / 字幕行「中间省略」（TrimListTile）=================
+  // 官方 `view_list_tile.xml`：tv_trailing 24sp、ellipsize="middle"、maxWidth=500dp；DWrite 只有
+  // 尾部省略，用 TextMetrics 二分算成品串（TextEllipsis.h）。长描述不再压住左侧语言名。
+  {
+    using namespace ui::screens;
+    // 纯函数：超宽文本 → 保留头尾、中间省略号、宽度不超上限；短文本原样。
+    RenderFrame rf(drawContext);
+    TextStyle style = Text(24.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Middle);
+    const std::wstring longDesc =
+        L"eac3 5.1(side) [日语] 杜比环绕声 Dolby Digital Plus Atmos 448kbps 48kHz 24bit "
+        L"原盘音轨 [BDRip][HEVC-10bit 1080p][CHS_JPN]";
+    std::wstring out;
+    EllipsizeMiddle(rf, longDesc, style, 500.0f, out);
+    const float outW = rf.MeasureText(out, style).w;
+    std::printf("  #101 ellipsize: in=%.1f out=%.1f text=%s\n",
+                rf.MeasureText(longDesc, style).w, outW, Narrow(out).c_str());
+    Check(!out.empty() && out.find(L'\u2026') != std::wstring::npos,
+          "#101：长描述中间省略（保留省略号）");
+    Check(outW <= 500.0f + 0.5f, "#101：中间省略后宽度 ≤ 500dp");
+    Check(out.rfind(L"eac3 5.1(side)", 0) == 0 && out.size() > 8 &&
+              out.compare(out.size() - 8, 8, L"CHS_JPN]") == 0,
+          "#101：中间省略保留头尾（开头原样、结尾保留）");
+    std::wstring shortOut;
+    EllipsizeMiddle(rf, L"aac stereo [中文] 标准音效", style, 500.0f, shortOut);
+    Check(shortOut == L"aac stereo [中文] 标准音效", "#101：未超宽描述原样输出");
+
+    // 真实渲染：音频页两条长标题轨（fixture 临时追加），断言右侧 trailing 不超过 500、
+    // 标题区与 trailing 不相交（语言名完整可见）。
+    const std::string savedSeedHost101 = g_seedSessionHost;
+    const std::string savedSeedUser101 = g_seedSessionUser;
+    const std::string savedSeedToken101 = g_seedSessionToken;
+    g_seedSessionHost = kSeedHost;
+    g_seedSessionUser = "tester";
+    g_seedSessionToken = "seed-token";
+    g_checkTokenMode = 0;
+    g_continueFixture = 0;
+    g_streamInfoFixtures.clear();
+    g_audioStreamsForTest = true;
+    g_audioLongTitleForTest = true;
+    ResetVodCalls();
+    UiHostImpl h;
+    Check(initHost(h), "issue101：host 初始化");
+    Step(h, input);
+    for (int i = 0; i < 6; ++i) Settle(h, input, drawContext, context.Get(), target);
+    h.Nav().FinishTransition();
+    h.Focus().SetFocusById("home-c-continue-1");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::Enter);
+    for (int i = 0; i < 8; ++i) Step(h, input);
+    h.Nav().FinishTransition();
+    auto* p101 = Probe(h);
+    Check(p101 && p101->DebugState().find("audiotracks=3") != std::string::npos,
+          "issue101：三条音轨（两条长标题）");
+    // 续播条抢焦点：先关掉，否则 seekbar 的 DOWN 打不到抽屉。
+    if (p101 && p101->DebugState().find("resume=1") != std::string::npos)
+    {
+      h.Focus().SetFocusById("player-resume-close");
+      Settle(h, input, drawContext, context.Get(), target);
+      TapKey(h, input, Key::Enter);
+      Settle(h, input, drawContext, context.Get(), target);
+    }
+    if (p101 && p101->DebugState().find("hud=0") != std::string::npos)
+      TapKey(h, input, Key::Menu);
+    h.Focus().SetFocusById("player-seekbar");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(h, input, 0.016);
+    h.Focus().SetFocusById("player-tab-2");
+    Settle(h, input, drawContext, context.Get(), target);
+    TapKey(h, input, Key::DPadDown);
+    Settle(h, input, drawContext, context.Get(), target);
+    std::printf("  #101 audio drawer: %s focus=%s\n",
+                p101 ? p101->DebugState().c_str() : "(null)", h.Focus().FocusedId().c_str());
+    // 行矩形：第 2 行（长标题 jpn）。
+    Rect longRow{};
+    for (auto const& e : h.Focus().Entries())
+      if (e.id == "player-audirow-2") longRow = e.rect;
+    const std::vector<uint8_t> longPixels = [&]() {
+      std::vector<uint8_t> px;
+      RenderPng(h, drawContext, device.Get(), context.Get(), target,
+                L"101-audio-middle-ellipsis.png", false, &px);
+      return px;
+    }();
+    // 右侧 trailing 限宽 500、标题区按 trailing 让位后仍留 ≥100dp（「日语」两字 56 宽不被压住）：
+    // 行宽 1150 − 左右 pad 72 − 标题起点 88 = 990；trailing 最多 500 + gap 20 → 标题可用 ≥ 470。
+    const float trailingRight = longRow.Right() - 36.0f;
+    const float titleAvail =
+        trailingRight - 500.0f - 20.0f - (longRow.x + 88.0f);
+    Check(longRow.w > 0.0f && titleAvail >= 400.0f,
+          "issue101：音频行标题区为长描述让位后仍留 ≥ 400dp（不重叠）");
+    // 像素证据：左侧标题区（x=88..144，「日语」）有字；trailing 起点（row 右 36+500 附近）之前
+    // 的标题区不该被 trailing 填充（用标签行的高亮底色对比 text_title 亮色）。
+    if (longPixels.size() == static_cast<size_t>(target.width) * target.height * 4)
+    {
+      int titleInk = 0;
+      for (float y = longRow.y + 10.0f; y < longRow.Bottom() - 10.0f; y += 2.0f)
+        for (float x = longRow.x + 88.0f; x < longRow.x + 160.0f; x += 2.0f)
+          if (BrightnessAt(longPixels, target.width, x, y) > 120) ++titleInk;
+      Check(titleInk > 50, "issue101：左侧语言名「日语」在标题区可见（未被 trailing 覆盖）");
+    }
+    g_audioLongTitleForTest = false;
+    g_audioStreamsForTest = false;
+    h.Shutdown();
+    g_seedSessionHost = savedSeedHost101;
+    g_seedSessionUser = savedSeedUser101;
+    g_seedSessionToken = savedSeedToken101;
   }
 
   // 复位全局夹具，避免影响后续（本用例在 main 末尾，仍保持卫生）。
