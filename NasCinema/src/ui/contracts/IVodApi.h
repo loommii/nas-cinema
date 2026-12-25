@@ -1190,6 +1190,21 @@ public:
                                   std::string const& resolution, int64_t bitrate,
                                   int64_t startTimestampMs, std::function<void(ApiResult, PlayStream)> cb) = 0;
 
+  // issue #104 追加（additive）：带 `video_encoder` 的 9 参重载，默认忽略编码转发到上面的 8 参版本。
+  // 只在新建转码会话（play/play）时生效；服务端只认蛇形 `video_encoder`，可选值 `hevc` / `h264`
+  // （`h265` 等回 8192 `TRIM_ERROR_PARAM_ERROR`）。空串 = 不传字段（与官方 `C1856nU` 的 null 一致）。
+  // 原地切档（media/p resetQuality）只有 resolution/bitrate，沿用会话已有编码。
+  virtual void GetPlayStreamAsync(std::string const& mediaGuid, std::string const& videoGuid,
+                                  std::string const& audioGuid, std::string const& subtitleGuid,
+                                  std::string const& resolution, int64_t bitrate,
+                                  int64_t startTimestampMs, std::string const& videoEncoder,
+                                  std::function<void(ApiResult, PlayStream)> cb)
+  {
+    (void)videoEncoder;
+    GetPlayStreamAsync(mediaGuid, videoGuid, audioGuid, subtitleGuid, resolution, bitrate,
+                       startTimestampMs, std::move(cb));
+  }
+
   // t110 追加：原地切清晰度（官方 `C1264gb.f` 的唯一路径）。
   // `POST /v/api/v1/media/p` + `req="media.resetQuality"`，body 是 `PlayQualityReqParams`：
   // `playLink`（play/play 返回的相对路径原样）+ `startTimestamp`（秒）+ `quality{resolution,bitrate}`

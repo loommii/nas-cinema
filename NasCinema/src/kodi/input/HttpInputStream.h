@@ -115,6 +115,26 @@ public:
   // 最近一次失败原因（自测用；正常路径为空）
   const std::string& GetLastError() const { return m_lastError; }
 
+  // 致命 HTTP 状态码（additive，见 contracts/Demuxer.h 的 IInputStream::GetFatalHttpStatus）：
+  // 4xx（408/416 与按瞬时错误重试的 429 除外；字幕 .vtt 请求豁免）记入，0 = 未遇到。
+  // 每条流各记各的，由解封装器在嵌套流打开/读取后汇总（见 DVDDemuxFFmpeg::NestedIoOpen/NestedIoRead）。
+  int GetFatalHttpStatus() const override
+  {
+    return m_fatalStatus.load(std::memory_order_relaxed);
+  }
+  // 官方 `IjkVideoView.lambda$new$8`：HTTP 4xx（408/416 豁免）当致命错误。
+  // 429 例外：它同时是 IsTransientHttpStatus 的退避重试对象，且首次写入为准——如果记成致命，
+  // 退避后恢复成功的播放也会被解封装器的 Aborted() 永久打断。所以 429 只走重试、不记致命。
+  static bool IsFatalHttpStatus(int status)
+  {
+    return status >= 400 && status <= 499 && status != 408 && status != 416 && status != 429;
+  }
+  // 字幕旁路的 VTT 请求（`.vtt` 结尾）按官方 `VideoUtil.isSubstringVtt` 豁免：
+  // 字幕分片由服务端按进度懒生成，404/410 只说明这一段还没出，不能打断主视频。
+  static bool IsSubtitleVttUrl(std::string const& url);
+  // 录制致命状态码的入口（自测可单测：`RecordFatalStatus(410)` 后再读）。
+  void RecordFatalStatus(int status);
+
   // ---------------------------------------------------------------- 自测可断言的纯函数
   // 暴露出来是为了能不起应用就验证重试策略本身（PC 上不允许跑播放器）。
   static bool IsTransientHttpStatus(int status);
@@ -180,6 +200,10 @@ private:
   // 中止标志：Abort() 置位，退避睡眠与重试循环据此立即退出，
   // 关闭不能卡在 30 s 预算上。对单条流是粘滞的：Open() 不清外部已请求的取消。
   std::atomic<bool> m_aborted{false};
+
+  // 致命 HTTP 状态码：本次打开/读取中收到的首个致命 4xx（408/416/429/VTT 豁免；首次写入为准，
+  // 后续分片不覆盖先到的码）。单实例，不跨流共享 —— 字幕旁路的 .vtt / subtitle.m3u8 失败不能打断主视频。
+  std::atomic<int> m_fatalStatus{0};
 
   std::unique_ptr<Impl> m_impl;
 };

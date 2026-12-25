@@ -429,6 +429,11 @@ namespace FnTv::KodiBridge
                                                 [this](uint64_t sessionId, int index) {
                                                     NotifySubtitleEffectiveChanged(sessionId,
                                                                                    index);
+                                                },
+                                                [this](int code) {
+                                                    // 播放层致命错误带状态码（410 = 链接失效，其它 4xx 归 404；
+                                                    // -1 = 其它错误）：经 OnError 交给屏，屏直接进错误页。
+                                                    if (code > 0) NotifyError(code, "http");
                                                 }));
 
             m_worker = std::thread(&UiPlaybackBridge::WorkerLoop, this);
@@ -813,7 +818,8 @@ namespace FnTv::KodiBridge
 
             // 输入层：把会话 headers 塞进 HttpOptions（t82 的关键：头/凭据要能进输入流）。
             factories.createInputStream =
-                [this, authx, cacheConfig](std::string const& url) -> std::shared_ptr<IInputStream> {
+                [this, authx, cacheConfig](std::string const& url,
+                                           int* fatalStatusOut) -> std::shared_ptr<IInputStream> {
                 try
                 {
                     const bool isLocalFile =
@@ -838,7 +844,13 @@ namespace FnTv::KodiBridge
                         else opts.extraHeaders.push_back(kv);
                     }
                     auto raw = std::make_shared<KodiInput::CHttpInputStream>(url, opts);
-                    if (!raw->Open()) { Log("bridge: 打开 HTTP 流失败"); return nullptr; }
+                    if (!raw->Open())
+                    {
+                        // 先取状态码：raw 随失败销毁，首请求即 410（链接失效）只能从这里带出。
+                        if (fatalStatusOut) *fatalStatusOut = raw->GetFatalHttpStatus();
+                        Log("bridge: 打开 HTTP 流失败");
+                        return nullptr;
+                    }
 
                     // #99：Kodi CFileCache 式后台预取缓存（filecache.buffermode=NETWORK 的等价行为：
                     // http/https 输入套缓存；HLS 主清单按 Kodi 先例——它的 HLS 走 FFmpegInputStream
@@ -873,14 +885,20 @@ namespace FnTv::KodiBridge
             };
 
             factories.createDemuxer = [](std::shared_ptr<IInputStream> const& in,
-                                         const std::function<void(IDemuxer*)>& onOpening)
-                -> std::shared_ptr<IDemuxer> {
+                                         const std::function<void(IDemuxer*)>& onOpening,
+                                         int* fatalStatusOut) -> std::shared_ptr<IDemuxer> {
                 try
                 {
                     auto d = std::make_shared<CDVDDemuxFFmpeg>();
                     // Open 之前登记：HLS 会在这里同步拉子播放列表，期间 CloseFile 要能 Abort 到它。
                     if (onOpening) onOpening(d.get());
-                    if (!d->Open(in, true)) { Log("bridge: 解封装打开失败"); return nullptr; }
+                    if (!d->Open(in, true))
+                    {
+                        // 先取状态码：d 随失败一起销毁，首片 410（链接失效）只能从这里带出。
+                        if (fatalStatusOut) *fatalStatusOut = d->GetFatalError();
+                        Log("bridge: 解封装打开失败");
+                        return nullptr;
+                    }
                     return d;
                 }
                 catch (...) { Log("bridge: 解封装抛异常"); return nullptr; }

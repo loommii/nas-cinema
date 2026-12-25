@@ -50,6 +50,8 @@ public:
   // #99：把缓存状态（已缓存前向字节/上限/速率）与限速暴露给播放层（IInputStream 契约）。
   bool GetCacheStatus(XFILE::SCacheStatus* status) override;
   void SetReadRate(uint32_t rate) override;
+  // 致命 HTTP 状态码透传给内层（主输入被缓存层包着时，解封装器读的是 CCachedInputStream）。
+  int GetFatalHttpStatus() const override { return m_inner ? m_inner->GetFatalHttpStatus() : 0; }
 
 private:
   std::shared_ptr<CHttpInputStream> m_inner;

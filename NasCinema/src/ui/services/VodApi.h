@@ -97,6 +97,11 @@ public:
                           std::string const& resolution, int64_t bitrate,
                           int64_t startTimestampMs,
                           std::function<void(ui::ApiResult, ui::PlayStream)> cb) override;
+  void GetPlayStreamAsync(std::string const& mediaGuid, std::string const& videoGuid,
+                          std::string const& audioGuid, std::string const& subtitleGuid,
+                          std::string const& resolution, int64_t bitrate,
+                          int64_t startTimestampMs, std::string const& videoEncoder,
+                          std::function<void(ui::ApiResult, ui::PlayStream)> cb) override;
   void ResetPlayQualityAsync(std::string const& playLink, int64_t startTimestampMs,
                              std::string const& resolution, int64_t bitrate,
                              QualityResetCallback cb) override;

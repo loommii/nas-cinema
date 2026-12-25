@@ -29,16 +29,22 @@ class CProcessInfo;
 
 struct PlayerFactories
 {
-  // 输入层（input/）：URL → 字节流。每次 read/seek 都要重新签 Authx
-  std::function<std::shared_ptr<IInputStream>(const std::string& url)> createInputStream;
+  // 输入层（input/）：URL → 字节流。每次 read/seek 都要重新签 Authx。
+  // 第二参数是失败时的致命 HTTP 状态码出口（可为空）：工厂里 Open() 就失败时（首请求即
+  // 410/403 等）输入流会随失败一起析构，状态码只能从这里带出，否则 OnExit 丢链接失效。
+  std::function<std::shared_ptr<IInputStream>(const std::string& url, int* fatalStatusOut)>
+      createInputStream;
 
   // 解封装（demux/）：没设则播放器判定为「打不开」。
   // 第二参数是「Open 之前登记」的回调：工厂必须在调 demuxer->Open() 之前把实例交给它。
   // 原因：HLS 的 Open 会同步拉子播放列表（可能几十秒），这期间 CloseFile 必须能 Abort 到它
   // （否则播放线程卡在 Open 里，下一次 Open 永远排不上；t109 实机复现）。
   // 允许为空（自测/单文件路径不需要）。
+  // 第三参数是失败时的致命 HTTP 状态码出口（可为空）：Open 失败时工厂在销毁解封装器之前把
+  // demuxer->GetFatalError() 写进去。首片 HLS 分片 410 就发生在 Open 里、解封装器随失败一起析构，
+  // 不从这里带出来，CVideoPlayer::OnExit 只能看到「打不开」而丢链接失效（410）。
   std::function<std::shared_ptr<IDemuxer>(const std::shared_ptr<IInputStream>&,
-                                          const std::function<void(IDemuxer*)>&)>
+                                          const std::function<void(IDemuxer*)>&, int*)>
       createDemuxer;
 
   // 视频解码（codec/）：hints + 播放统计视图 → 解码器

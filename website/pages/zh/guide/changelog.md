@@ -4,6 +4,20 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.6.2.0 {#v1-6-2-0}
+
+*2026-12-25* · [下载 NasCinema-1.6.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.2.0/NasCinema-1.6.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.2.0)
+
+现在可以在「设置 → 播放偏好」里选择转码时使用的视频编码了。
+
+选项有三档：自动、H.265（HEVC）、H.264。默认的「自动」由服务器决定，和以前的播放结果完全一样；选 HEVC 或 H.264 后，新开始的转码播放会按所选编码出流，适合电视或主机上某种编码的硬解效果更好的情况。如果服务器不支持所选编码，会自动改回「自动」重试一次，并弹出「当前视频编码不可用，已回退为自动」的提示。
+
+另外，从首页「继续播放」直接进电影时，切清晰度偶尔会提示「切换分辨率失败」，这个问题也修好了。
+
+还有一个问题也修好了：切到转码清晰度后，如果视频分片链接失效，以前会直接跳到播放结束页；现在会提示「链接失效」，按「重试」就能重新播放。
+
+升级：直接从 1.6.1.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.6.1.0 {#v1-6-1-0}
 
 *2026-12-24* · [下载 NasCinema-1.6.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.1.0/NasCinema-1.6.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.1.0)

@@ -571,6 +571,11 @@ public:
   void OnPlayBackEnded() override { ended++; }
   void OnPlayBackStopped() override { stopped++; }
   void OnPlayBackError() override { errors++; }
+  void OnPlayBackError(int code) override
+  {
+    errorCode = code;
+    OnPlayBackError();
+  }
   void OnPlayBackPaused() override { paused++; }
   void OnPlayBackResumed() override { resumed++; }
   void OnAVStarted() override { avStarted++; }
@@ -580,6 +585,7 @@ public:
   std::atomic<int> ended{0};
   std::atomic<int> stopped{0};
   std::atomic<int> errors{0};
+  std::atomic<int> errorCode{-1};
   std::atomic<int> paused{0};
   std::atomic<int> resumed{0};
   std::atomic<int> avStarted{0};
@@ -603,13 +609,28 @@ struct CPlayerHarness
   CStubCallback callback;
   CStubRenderManager* render = nullptr;
   CVideoPlayer* player = nullptr;
+  int demuxFailFatal = 0; // 非 0 = 解封装工厂按该 HTTP 状态失败（模拟首片 410）
+  int inputFailFatal = 0; // 非 0 = 输入流工厂按该 HTTP 状态失败（模拟首请求即 410）
 
   void Open(const char* url)
   {
     PlayerFactories factories;
-    factories.createInputStream = [](const std::string& u) { return std::make_shared<CStubInputStream>(u); };
-    factories.createDemuxer = [](const std::shared_ptr<IInputStream>& in,
-                                 const std::function<void(IDemuxer*)>&) {
+    factories.createInputStream = [this](const std::string& u, int* fatalStatusOut) -> std::shared_ptr<IInputStream> {
+      if (inputFailFatal != 0)
+      {
+        if (fatalStatusOut) *fatalStatusOut = inputFailFatal;
+        return nullptr;
+      }
+      return std::make_shared<CStubInputStream>(u);
+    };
+    factories.createDemuxer = [this](const std::shared_ptr<IInputStream>& in,
+                                     const std::function<void(IDemuxer*)>&,
+                                     int* fatalStatusOut) -> std::shared_ptr<IDemuxer> {
+      if (demuxFailFatal != 0)
+      {
+        if (fatalStatusOut) *fatalStatusOut = demuxFailFatal;
+        return nullptr;
+      }
       return std::make_shared<CStubDemuxer>(in);
     };
     factories.createVideoCodec = [](CDVDStreamInfo&, CProcessInfo&) {
@@ -783,6 +804,36 @@ int main()
     h.Close();
   }
 
+  // ---------------------------------------------------------------- 场景 6：首片即 410（解封装 Open 失败）
+  //
+  // 第三方验收 #107 提的边界：首片 410 发生在 createDemuxer 的 d->Open 里，解封装器随失败销毁，
+  // 状态码必须经 createDemuxer 的第三参数带出，OnExit 才会上报 OnPlayBackError(410)（链接失效）。
+  {
+    CPlayerHarness h;
+    h.demuxFailFatal = 410;
+    h.Open("http://192.168.1.10/media/range?id=first-seg-410");
+    Check(WaitFor([&] { return h.callback.errors.load() > 0; }, 3000ms),
+          "issue #107：解封装打开失败（首片 410）走错误回调");
+    Check(h.callback.errorCode.load() == 410,
+          "issue #107：首片 410 经工厂失败路径带出，OnPlayBackError(410)");
+    Check(h.callback.ended.load() == 0, "issue #107：首片 410 不触发 OnPlayBackEnded");
+  }
+
+  // ---------------------------------------------------------------- 场景 7：首请求即 410（输入流工厂 Open 失败）
+  //
+  // 主清单/直连地址的第一次请求就 410/403 时，输入流在工厂里 Open() 失败、随失败析构，
+  // 状态码必须经 createInputStream 的第二参数带出，OnExit 才会上报 OnPlayBackError(410)。
+  {
+    CPlayerHarness h;
+    h.inputFailFatal = 410;
+    h.Open("http://192.168.1.10/media/range?id=first-request-410");
+    Check(WaitFor([&] { return h.callback.errors.load() > 0; }, 3000ms),
+          "issue #107：输入流工厂 Open 失败（首请求 410）走错误回调");
+    Check(h.callback.errorCode.load() == 410,
+          "issue #107：首请求 410 经输入流工厂失败路径带出，OnPlayBackError(410)");
+    Check(h.callback.ended.load() == 0, "issue #107：首请求 410 不触发 OnPlayBackEnded");
+  }
+
   // ---------------------------------------------------------------- 场景 5：桥的回调中继（P0-2）
   //
   // 代码评审发现：生产桥只把 OnPlayBackEnded 映射成 Stopped，IPlaybackObserver::OnEnded()
@@ -825,6 +876,22 @@ int main()
     relay.OnPlayBackResumed();
     Check(states.size() == 4 && states[2] == St::Paused && states[3] == St::Playing,
           "P0-2：Pause/Resume 映射到 Paused/Playing");
+
+    // issue #107：带 HTTP 状态码的错误（410 链接失效）也要走错误分支、不触发 OnEnded，
+    // 且状态码经 OnPlayBackError(int) 转发给 relay 的 onError 回调（桥据此 OnError(410)）。
+    states.clear();
+    int errorCodeSeen = 0;
+    FnTv::KodiBridge::PlayerEventRelay<St> relayHttp(St::Playing, St::Paused, St::Stopped,
+                                                     St::Error,
+                                                     [&](St s) { states.push_back(s); },
+                                                     [&] { ++endedCount; }, {}, {}, {}, {},
+                                                     [&](int code) { errorCodeSeen = code; });
+    relayHttp.OnPlayBackError(410);
+    Check(states.size() == 1 && states.back() == St::Error && endedCount == 1 &&
+              errorCodeSeen == 410,
+          "issue #107：OnPlayBackError(410) 走错误分支、带状态码、不触发 OnEnded");
+    relayHttp.OnPlayBackError();
+    Check(errorCodeSeen == -1, "issue #107：无码错误按 -1 上报");
   }
 
   std::printf("== %s (failures=%d) ==\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);

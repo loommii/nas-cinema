@@ -81,6 +81,14 @@ public:
   // 不套缓存的输入流（本地文件/内存/未启用缓存的 HTTP）沿用默认实现即可（旧实现无需改动）。
   virtual bool GetCacheStatus(XFILE::SCacheStatus* /*status*/) { return false; }
   virtual void SetReadRate(uint32_t /*rate*/) {}
+
+  // 浏览器/HTTP 层本次打开/读取中收到的首个「链接失效」类状态码（additive、带默认实现，0 = 无）。
+  // 官方 `IjkVideoView` 把 HTTP 4xx（408/416 除外）当致命错误：410 → 「链接失效」错误页并重试
+  // 重新建会话，其它 4xx 归成 404。我们原先只把它们当 permanent 返回 -1，ffmpeg hls 解复用器
+  // 会一个段一个段跳过、读完整张清单后返回 EOF，播放器误判为自然播完（「播到一半变播放结束」）。
+  // 429 例外：它按瞬时错误退避重试，不记致命（否则已恢复的播放会被 Aborted() 打断）。
+  // 首次写入为准（后续分片不覆盖先到的码）；解封装器据此终止并上报。
+  virtual int GetFatalHttpStatus() const { return 0; }
 };
 
 // 对应 IDemux + CDVDDemux
@@ -123,6 +131,13 @@ public:
   // ConvertTimestamp 从每个包减掉的 start_time 同值；X-TIMESTAMP-MAP 的 MPEGTS 要减掉它
   // 才能落到播放时钟（从片内 0 开始）。没有/不支持返回 0。
   virtual double GetStartTimeUs() const { return 0.0; }
+
+  // 致命错误（additive、带默认实现）：读流期间任何一条 HTTP 子请求收到 4xx（408/416 与按瞬时
+  // 错误重试的 429 除外；字幕旁路的 VTT 请求除外）时置位，返回首个状态码（0 = 正常）。官方
+  // `IjkVideoView` 收到回放原生回调的 HTTP 码后立即 `onError` 中断播放，由 UI 弹「链接失效」
+  // 错误页；我们由解封装器读每个嵌套流后检查、并同时让 `Aborted()` 返回 true 把 ffmpeg hls
+  // 的逐段跳过打断。
+  virtual int GetFatalError() const { return 0; }
 };
 
 // DemuxPacket 的分配/释放（对应 CDVDDemuxUtils，cores/VideoPlayer/DVDDemuxUtils.cpp）

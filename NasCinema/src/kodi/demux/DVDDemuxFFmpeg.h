@@ -29,6 +29,7 @@
 #include "kodi/platform/CriticalSection.h"
 #include "kodi/platform/TimeUtils.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -112,6 +113,9 @@ public:
   void FillBuffer(bool mode) override { m_fillBuffer = mode; }
   std::string GetFileName() override;
   std::string GetContainerFormat() const override;
+  // 致命 HTTP 错误（additive）：任一子流/主输入收到 4xx（408/416/VTT 除外）后非 0，
+  // 见 contracts/Demuxer.h 的 IDemuxer::GetFatalError。
+  int GetFatalError() const override;
 
   // 对应 DVDDemuxFFmpeg.h:95：seek 之后要保留「下一帧是关键帧」的标记，
   // Read() 会把它翻成 DemuxPacket::recoveryPoint（h264 的 IDR 判定靠它）
@@ -185,6 +189,8 @@ protected:
     // 回调里没有 AVFormatContext 可拿（opaque 是我们的 NestedIo 而不是 self），
     // 读之前要看一眼 abort 就必须自带这条回指。
     CDVDDemuxFFmpeg* owner{nullptr};
+    // 子 URL（判断是否字幕旁路的 subtitle.m3u8 / .vtt：那些 4xx 不算主视频致命）。
+    std::string url;
     // 前几次读取留痕（t110 排查：分片到底有没有被读、读到多少字节）。
     int loggedReads{0};
     int64_t totalRead{0};
@@ -200,6 +206,11 @@ protected:
   std::vector<std::unique_ptr<NestedIo>> m_nestedIo;
   std::mutex m_nestedMutex; // Abort() 在别的线程遍历；开/关只在解封装线程
   bool m_bHls{false};
+  // 致命 HTTP 状态码汇总：主输入或任一 HLS 嵌套流（分片/子清单）收到的首个 4xx
+  // （408/416 与 .vtt 字幕请求除外）。只记音频/视频流，字幕旁路（subtitle.m3u8 / .vtt）
+  // 的 4xx 不记（字幕失败不能打断主视频）。读在播放线程、写在网络线程，用 atomic。
+  std::atomic<int> m_fatalHttpStatus{0};
+  void NoteFatalStatus(int status, std::string const& url);
 
   CCriticalSection m_critSection;
   std::map<int, CDemuxStream*> m_streams;

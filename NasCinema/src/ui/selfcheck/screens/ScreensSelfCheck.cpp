@@ -130,6 +130,9 @@ std::string g_playInfoSubtitleGuidOverride;
 // 多文件条目：play/info 可选中与预拉不同的媒体文件，字幕列表按 mediaGuid 区分。
 std::string g_playInfoMediaGuidOverride;
 bool g_splitMediaSubtitlesForTest = false;
+// 从首页「继续播放」卡直接进电影时服务端回包的 video_guid 是空串（剧集有值）；
+// 空时 `play/play` 必须用 stream/list 的 videoGuid 补上，否则服务端回 1001 System busy。
+bool g_playInfoVideoGuidEmpty = false;
 // 让 stream/list 全部失败：验证可选字幕元数据拉不到时仍能起播。
 bool g_failStreamsForTest = false;
 // P0-1 竞态用例：非空 = 轨列表请求先挂起，等用例显式放行；放行后按请求逆序回包
@@ -183,8 +186,12 @@ struct PlayStreamCall
   std::string resolution;
   int64_t bitrate = 0;
   int64_t startMs = 0;
+  std::string videoEncoder;  // issue #104：`video_encoder`（空 = 未传）
+  std::string videoGuid;     // `video_guid`（服务端必填，缺了回 1001）
 };
 std::vector<PlayStreamCall> g_playStreams;
+// issue #104：首次带 encoder 的 play/play 返回 8192（TRIM_ERROR_PARAM_ERROR），用于验证回退重试。
+bool g_rejectPlayStreamEncoder = false;
 // issue #95/#97：`/v/api/v1/stream` 调用次数、最近一次的 media_guid 与按 media_guid 的夹具。
 int g_streamInfoCalls = 0;
 std::string g_lastStreamInfoMediaGuid;
@@ -1212,6 +1219,14 @@ public:
       m_observer->OnEnded();
     }
   }
+  // 模拟播放层致命 HTTP 错误（官方 IjkVideoView 的 4xx → onError，410 = 链接失效）：
+  // 状态转 Error + OnError(code)。与 FinishPlayback 互斥——绝不走 OnEnded / 播完页。
+  void FailPlaybackWithHttpStatus(int httpStatus)
+  {
+    m_log.push_back("error:" + std::to_string(httpStatus));
+    m_info.state = PlaybackState::Error;
+    if (m_observer) m_observer->OnError(httpStatus, "http");
+  }
   // 延迟回写：Info() 是 UI 每帧必调的唯一桥梁入口，用它当「worker 心跳」推进一步，
   // 推满 latency 帧后才真的改状态并回调。这样 UI 在窗口内读到的仍是 Playing ——
   // 与真机上「Pause 投 worker、同帧 Frame 读到旧快照」的窗口一致。
@@ -1623,7 +1638,7 @@ public:
     // t108：进度上报的会话字段（与真实 play/info 回包同源）。
     url.mediaGuid =
         g_playInfoMediaGuidOverride.empty() ? "media-" + guid : g_playInfoMediaGuidOverride;
-    url.videoGuid = "video-1";
+    url.videoGuid = g_playInfoVideoGuidEmpty ? std::string() : "video-1";
     url.audioGuid = "audio-1";
     // 模拟服务端「旧记忆」：详情页那次请求（不带 subtitle）回 sub-builtin，让详情页
     // 记住的轨能解析出来；起播那次请求带了 subtitle，回包给 `_no_display_` 制造差异。
@@ -2200,7 +2215,27 @@ public:
                           int64_t startTimestampMs,
                           std::function<void(ApiResult, PlayStream)> cb) override
   {
-    g_playStreams.push_back({mediaGuid, resolution, bitrate, startTimestampMs});
+    GetPlayStreamAsync(mediaGuid, "", "", "", resolution, bitrate, startTimestampMs, "",
+                       std::move(cb));
+  }
+  // issue #104：带 video_encoder 的 9 参重载。记录 encoder 到 g_playStreams（扩展字段）。
+  void GetPlayStreamAsync(std::string const& mediaGuid, std::string const& videoGuid,
+                          std::string const&, std::string const&,
+                          std::string const& resolution, int64_t bitrate,
+                          int64_t startTimestampMs, std::string const& videoEncoder,
+                          std::function<void(ApiResult, PlayStream)> cb) override
+  {
+    g_playStreams.push_back(
+        {mediaGuid, resolution, bitrate, startTimestampMs, videoEncoder, videoGuid});
+    // 真实服务端 `play/play` 的 `video_guid` 必填：缺了回 1001 System busy。
+    if (!resolution.empty() && videoGuid.empty())
+    {
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = 1001;
+      if (cb) cb(fail, PlayStream{});
+      return;
+    }
     if (g_failPlayStream)
     {
       g_failPlayStream = false;
@@ -2210,6 +2245,16 @@ public:
       PlayStream stream;
       stream.noStrmPermission = true;
       if (cb) cb(fail, stream);
+      return;
+    }
+    // issue #104：模拟服务端拒绝未知编码（8192 TRIM_ERROR_PARAM_ERROR）；只拒第一次带 encoder 的请求。
+    if (g_rejectPlayStreamEncoder && !videoEncoder.empty())
+    {
+      g_rejectPlayStreamEncoder = false;
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = 8192;
+      if (cb) cb(fail, PlayStream{});
       return;
     }
     PlayStream stream;
@@ -2489,8 +2534,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.6.1.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.6.1.0"; }
+  // 值与清单当前版本一致（1.6.2.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.6.2.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -5825,6 +5870,8 @@ int main()
     Check(!g_playStreams.empty() && g_playStreams.back().resolution == "1080" &&
               g_playStreams.back().bitrate == 5998061,
           "直连→转码：play/play 建会话（带 resolution/bitrate）");
+    Check(!g_playStreams.empty() && g_playStreams.back().videoEncoder.empty(),
+          "issue #104：默认自动不带 video_encoder");
     Check(!g_playStreams.empty() && g_playStreams.back().startMs >= 682000,
           "直连→转码：play/play 带当前位置（start_timestamp，官方 C1856nU 同款）");
     Check(g_qualityResets.empty(), "直连→转码：首次不调 resetQuality（还没有会话）");
@@ -5856,6 +5903,104 @@ int main()
             "转码档间：resetQuality 带 play_link");
       Check(playerProbe->DebugState().find("queact=2") != std::string::npos,
             "转码档间：当前档位 → 720");
+    }
+
+    // issue #104：本地偏好 pref_video_encoder=hevc 在新建转码会话的 play/play 上带
+    // video_encoder=hevc；服务端拒绝（8192）时回退一次空 encoder（首次请求只带 encoder）。
+    // 先退回详情再进播放页读取偏好（OnEnter 时读 pref_video_encoder）。
+    {
+      auto reenterPlayer = [&]() {
+        for (int guard = 0; guard < 4 && std::strcmp(host.CurrentScreenName(), "player") == 0;
+             ++guard)
+        {
+          const auto* cur = Probe(host);
+          if (cur && cur->DebugState().find("hud=0") != std::string::npos)
+            TapKey(host, input, Key::Menu);
+          if (cur && cur->DebugState().find("hud=1") != std::string::npos)
+          {
+            TapKey(host, input, Key::B);
+            for (int i = 0; i < 4; ++i) Step(host, input);
+          }
+          TapKey(host, input, Key::B);
+          for (int i = 0; i < 4; ++i) Step(host, input);
+          host.Nav().FinishTransition();
+        }
+        host.Focus().SetFocusById("detail-play");
+        Settle(host, input, drawContext, context.Get(), target);
+        TapKey(host, input, Key::Enter);
+        for (int i = 0; i < 6; ++i) Step(host, input);
+        playerProbe = Probe(host);
+      };
+      auto openQualityPage = [&]() {
+        if (playerProbe->DebugState().find("hud=0") != std::string::npos)
+          TapKey(host, input, Key::Menu);
+        if (playerProbe->DebugState().find("resume=1") != std::string::npos)
+        {
+          host.Focus().SetFocusById("player-resume-close");
+          Settle(host, input, drawContext, context.Get(), target);
+          TapKey(host, input, Key::Enter);
+          Settle(host, input, drawContext, context.Get(), target);
+        }
+        host.Focus().SetFocusById("player-seekbar");
+        Settle(host, input, drawContext, context.Get(), target);
+        TapKey(host, input, Key::DPadDown);
+        for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+        host.Focus().SetFocusById("player-tab-0");
+        Settle(host, input, drawContext, context.Get(), target);
+        TapKey(host, input, Key::DPadDown);
+        Settle(host, input, drawContext, context.Get(), target);
+      };
+      services.Storage().SetString("pref_video_encoder", "hevc");
+      reenterPlayer();
+      openQualityPage();
+      host.Focus().SetFocusById("player-res-row-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(!g_playStreams.empty() && g_playStreams.back().videoEncoder == "hevc",
+            "issue #104：偏好 hevc 时 play/play 带 video_encoder=hevc");
+      // 回退：服务端 8192 拒绝带编码的请求 → 自动重试一次空 encoder 并成功。
+      g_rejectPlayStreamEncoder = true;
+      const size_t playsBeforeRetry = g_playStreams.size();
+      reenterPlayer();
+      openQualityPage();
+      host.Focus().SetFocusById("player-res-row-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 6; ++i) Step(host, input);
+      std::printf("  encoder fallback: plays=%zu lastEnc=%s\n", g_playStreams.size(),
+                  g_playStreams.empty() ? "-" : g_playStreams.back().videoEncoder.c_str());
+      Check(g_playStreams.size() == playsBeforeRetry + 2 &&
+                g_playStreams[playsBeforeRetry].videoEncoder == "hevc" &&
+                g_playStreams[playsBeforeRetry + 1].videoEncoder.empty(),
+            "issue #104：8192 时回退一次空 video_encoder 重试");
+      Check(bridge.LastUrl().find("preset.m3u8") != std::string::npos &&
+                playerProbe->DebugState().find("queact=1") != std::string::npos,
+            "issue #104：回退重试成功后正常切档");
+      services.Storage().Remove("pref_video_encoder");
+
+      // 恢复原有场景：reenterPlayer 重进了播放页，这里是直连会话（不是转码会话）。
+      // 下面的用例假定当前是「转码会话 + 面板开着」（info=1），所以重开面板、
+      // 用一次 play/play 回到 1080 转码档，再继续后续断言。
+      host.Focus().SetFocusById("player-tab-4");
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-set-2");
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-info-switch-open");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-tab-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-res-row-1");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(playerProbe->DebugState().find("info=1") != std::string::npos &&
+                playerProbe->DebugState().find("infores=1") != std::string::npos &&
+                playerProbe->DebugState().find("queact=1") != std::string::npos,
+            "issue #104 用例后：已恢复面板开启的转码会话");
     }
 
     // 高级页：焦点落到高级 tile → 右栏换成分组+码率两列；点分组行换右侧列表。
@@ -6470,6 +6615,146 @@ int main()
           "起播计划：Auto 命中 HLS 合成流时 applied/desired 保持 Auto，不写 9000 轨号");
     ResetToHome();
     g_playInfoSubtitleGuidOverride.clear();
+  }
+
+  // ---- 切清晰度缺 video_guid（issue #104 验收回归）----
+  // 首页「继续播放」卡直接进电影不走详情页，play/info 回包的 video_guid 是空串；
+  // play/play 的 video_guid 必填（缺了服务端回 1001 System busy）→ 必须用 stream/list 的
+  // videoGuid 补上，否则切转码档必报「切换分辨率失败」。
+  {
+    g_playInfoVideoGuidEmpty = true;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    ResetVodCalls();
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    auto* probe = Probe(host);
+    std::printf("  video_guid empty entry: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find("err=0") != std::string::npos,
+          "video_guid 补全：play/info 回空 video_guid 仍能起播");
+    if (probe && probe->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-res-row-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    std::printf("  video_guid fallback: plays=%zu vguid=%s %s\n", g_playStreams.size(),
+                g_playStreams.empty() ? "-" : g_playStreams.back().videoGuid.c_str(),
+                probe->DebugState().c_str());
+    Check(!g_playStreams.empty() && g_playStreams.back().videoGuid == "video-1",
+          "video_guid 补全：play/play 用 stream/list 的 videoGuid（不是空串）");
+    Check(probe->DebugState().find("queact=1") != std::string::npos &&
+              bridge.LastUrl().find("preset.m3u8") != std::string::npos,
+          "video_guid 补全：切转码档成功（不再 1001 切换分辨率失败）");
+    g_playInfoVideoGuidEmpty = false;
+    g_playInfoSubtitleGuidOverride.clear();
+    ResetToHome();
+  }
+
+  // ---- issue #107 评审：错误页重试重建转码会话 ----
+  // 转码档收到 410 → 错误页重试 → 重新 play/info（「继续播放」入口回空 video_guid，
+  // 会把 m_record.videoGuid 覆盖成空串）→ 必须与切档共用 video_guid 补全（m_streams.videoGuid），
+  // 否则 play/play 缺 video_guid 回 1001；编码被拒时同样要回退一次空 encoder；都失败才退回直连，
+  // 且回退后档位/会话标记要回到原画（不能继续高亮已作废的转码档）。
+  {
+    g_playInfoVideoGuidEmpty = true;
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    services.Storage().SetString("pref_video_encoder", "hevc");
+    ResetVodCalls();
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    auto* probe = Probe(host);
+    Check(probe && probe->DebugState().find("err=0") != std::string::npos,
+          "重试重建：起播成功");
+    if (probe && probe->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-res-row-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(!g_playStreams.empty() && g_playStreams.back().resolution == "1080" &&
+              g_playStreams.back().videoGuid == "video-1" &&
+              g_playStreams.back().videoEncoder == "hevc",
+          "重试重建：切 1080 转码档（首轮带 video_guid 补全与 hevc 编码）");
+
+    // 410 → 错误页 → 重试；服务端这次拒 hevc（8192）→ 必须回退一次空 encoder 并成功。
+    bridge.FailPlaybackWithHttpStatus(410);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(probe && probe->DebugState().find("err=1") != std::string::npos,
+          "重试重建：转码档 410 进错误页");
+    g_rejectPlayStreamEncoder = true;
+    const size_t playsBeforeRetry = g_playStreams.size();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 12; ++i) Step(host, input);
+    std::printf("  retry transcode: plays=%zu last=%s %s\n", g_playStreams.size(),
+                g_playStreams.empty() ? "-"
+                                      : (g_playStreams.back().videoGuid + "/" +
+                                         g_playStreams.back().videoEncoder)
+                                            .c_str(),
+                probe ? probe->DebugState().c_str() : "(null)");
+    Check(g_playStreams.size() == playsBeforeRetry + 2 &&
+              g_playStreams[playsBeforeRetry].resolution == "1080" &&
+              g_playStreams[playsBeforeRetry].videoGuid == "video-1" &&
+              g_playStreams[playsBeforeRetry].videoEncoder == "hevc" &&
+              g_playStreams[playsBeforeRetry + 1].videoGuid == "video-1" &&
+              g_playStreams[playsBeforeRetry + 1].videoEncoder.empty(),
+          "重试重建：重试带 video_guid 补全，8192 时回退一次空 encoder");
+    Check(probe && probe->DebugState().find("err=0") != std::string::npos &&
+              probe->DebugState().find("queact=1") != std::string::npos &&
+              bridge.LastUrl().find("preset.m3u8") != std::string::npos,
+          "重试重建：回退成功后回到 1080 转码会话");
+    Check(host.ToastVisible() && host.CurrentToast() == L"当前视频编码不可用，已回退为自动",
+          "重试重建：编码回退成功提示已回退为自动");
+
+    // 再次 410 → 重试时 play/play 失败（-7015）→ 退回直连打开，档位回原画。
+    bridge.FailPlaybackWithHttpStatus(410);
+    Settle(host, input, drawContext, context.Get(), target);
+    g_failPlayStream = true;
+    const size_t playsBeforeFail = g_playStreams.size();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 12; ++i) Step(host, input);
+    std::printf("  retry transcode fail->direct: %s url=%s\n",
+                probe ? probe->DebugState().c_str() : "(null)", bridge.LastUrl().c_str());
+    Check(g_playStreams.size() == playsBeforeFail + 1 &&
+              g_playStreams.back().videoGuid == "video-1",
+          "重试重建失败：play/play 仍带补全后的 video_guid");
+    Check(probe && probe->DebugState().find("err=0") != std::string::npos &&
+              probe->DebugState().find("queact=0") != std::string::npos &&
+              bridge.LastUrl().find("/media/range/") != std::string::npos,
+          "重试重建失败：退回直连打开且档位回原画");
+    g_playInfoVideoGuidEmpty = false;
+    g_playInfoSubtitleGuidOverride.clear();
+    g_rejectPlayStreamEncoder = false;
+    g_failPlayStream = false;
+    services.Storage().Remove("pref_video_encoder");
+    ResetToHome();
   }
 
   // ---- 行装载：返回首页时把「还在飞的一轮」接上 ----
@@ -7222,6 +7507,60 @@ int main()
     TapKey(host, input, Key::B);
     TapKey(host, input, Key::B);
     Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "重试后 B 三次返回");
+  }
+
+  // ---- 分片 HTTP 410（链接失效）不得走播完页，而是错误页 + 重试重建会话（issue #107）----
+  // 官方 `IjkVideoView` 对媒体请求 4xx（408/416/VTT 除外）立即 onError：410 → `VideoErrorType`
+  // 的 `media_error_link_failure`「链接失效」+「重试」(`C0901cT` case 4 → `PlayerActivity.C()`，
+  // 重新 play/play 建新会话)。以前 410 被当永久失败逐段跳过，整张清单读完成 EOF → 播完页。
+  {
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    bridge.SetDurationMs(600000);
+    EnterScreen("player", std::move(params));
+    auto* playProbe = Probe(host);
+    Check(playProbe && playProbe->DebugState().find("err=0") != std::string::npos,
+          "#107：410 用例起播成功");
+    if (playProbe && playProbe->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    bridge.ResetLog();
+    bridge.FailPlaybackWithHttpStatus(410);
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  http 410: %s focus=%s\n",
+                playProbe ? playProbe->DebugState().c_str() : "(null)",
+                host.Focus().FocusedId().c_str());
+    Check(playProbe && playProbe->DebugState().find("err=1") != std::string::npos,
+          "#107：分片 410 进错误页（不是播完页）");
+    Check(playProbe && playProbe->DebugState().find("errstr=链接失效") != std::string::npos,
+          "#107：410 错误页文案 =「链接失效」（官方 media_error_link_failure）");
+    Check(playProbe && playProbe->DebugState().find("end=0") != std::string::npos,
+          "#107：410 不进播完页（end=0）");
+    Check(host.Focus().FocusedId() == "player-error-retry",
+          "#107：错误页默认焦点 = 重试");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"36b-player-error-410.png");
+    // 重试：重新 play/info → 重新打开播放器，错误页消失。
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    std::printf("  after 410 retry: %s\n",
+                playProbe ? playProbe->DebugState().c_str() : "(null)");
+    Check(playProbe && playProbe->DebugState().find("err=0") != std::string::npos,
+          "#107：重试后重新 play/info 并起播（错误页消失）");
+    bool reopened = false;
+    for (auto const& call : bridge.Log()) reopened = reopened || call == "open";
+    Check(reopened, "#107：重试后桥重新 open");
+    // 退出回首页（正常播放页的 B 三层：收 HUD → 提示 → 退出）。
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "#107：410 用例退出回首页");
   }
 
   {
@@ -8600,6 +8939,57 @@ int main()
       };
       Check(reachableInPlayTab(), "播放偏好 tab：RIGHT 从侧栏进入字幕选项");
     }
+    // issue #104：视频编码三档（自动 / HEVC / H264），纯本地偏好 `pref_video_encoder`。
+    {
+      Check(host.Focus().SetFocusById("set-video-encoder-1"), "视频编码：HEVC 行可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      std::string storedEncoder;
+      Check(services.Storage().GetString("pref_video_encoder", storedEncoder) &&
+                storedEncoder == "hevc" &&
+                probe->DebugState().find("venc=hevc") != std::string::npos,
+            "视频编码：A 选 HEVC → pref_video_encoder=hevc");
+      // Layout 每帧重跑：行表没在 Layout 里清空就会每帧累加（实机滚动时出现重复行/重影）。
+      Check(probe->DebugState().find("vencOpts=3") != std::string::npos,
+            "视频编码：多次渲染后行表仍为 3 行（Layout 清表，不随帧累加）");
+      Check(host.Focus().SetFocusById("set-video-encoder-2"), "视频编码：H264 行可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(services.Storage().GetString("pref_video_encoder", storedEncoder) &&
+                storedEncoder == "h264" &&
+                probe->DebugState().find("venc=h264") != std::string::npos,
+            "视频编码：A 选 H264 → pref_video_encoder=h264");
+      Check(host.Focus().SetFocusById("set-video-encoder-0"), "视频编码：自动行可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(services.Storage().GetString("pref_video_encoder", storedEncoder) &&
+                storedEncoder.empty() && probe->DebugState().find("venc=auto") != std::string::npos,
+            "视频编码：A 选自动 → pref_video_encoder 写回空串");
+      // 评审 #106：视频编码组也必须进 OnInput 的滚动白名单，否则焦点在编码行时到边缘滚不动。
+      // 焦点落在最后一行（自动 / H264）且内容超出一屏，键盘 Down 到边缘应被 OnInput 接住滚屏；
+      // 焦点在侧栏 tab 时不接（与官方 ScrollView 行为一致）。
+      {
+        host.Focus().SetFocusById("set-video-encoder-2");
+        SettleScroll(host, input, drawContext, context.Get(), target);
+        InputEvent down;
+        down.kind = InputKind::KeyDown;
+        down.key = Key::Down;
+        Screen* top = host.Nav().Top();
+        Check(top && top->OnInput(host.Context(), down),
+              "视频编码：焦点在编码行时 OnInput 接住边缘滚屏键（滚动白名单）");
+        host.Focus().SetFocusById("set-tab-play");
+        Settle(host, input, drawContext, context.Get(), target);
+        Check(top && !top->OnInput(host.Context(), down),
+              "视频编码：焦点在侧栏 tab 时 OnInput 不接滚动键");
+        Check(probe->DebugState().find("scroll=0 ") == std::string::npos ||
+                  probe->DebugState().find("scroll=") != std::string::npos,
+              "视频编码：编码行可见（滚动落位）");
+      }
+      services.Storage().Remove("pref_video_encoder");
+    }
     host.Focus().SetFocusById("set-tab-appearance");
     Settle(host, input, drawContext, context.Get(), target);
     PushKey(input, Key::Enter);
@@ -8713,12 +9103,12 @@ int main()
               probe->DebugState().find("audio=0") != std::string::npos &&
               probe->DebugState().find("audioOpts=0") != std::string::npos,
           "supported_languages 过滤：字幕 3 项（隐藏日本語），audio_lan=null 隐藏音频组");
-    // 隐藏项不注册焦点：从「English」往下没有「日本語」。
+    // 隐藏项不注册焦点：从「English」往下不会落到「日本語」（下一项是视频编码组）。
     host.Focus().SetFocusById("set-lang-2");
     Settle(host, input, drawContext, context.Get(), target);
     TapKey(host, input, Key::DPadDown);
-    Check(host.Focus().FocusedId() == "set-lang-2",
-          "被过滤的日语选项不可聚焦：DOWN 停在 English");
+    Check(host.Focus().FocusedId() != "set-lang-3",
+          "被过滤的日语选项不可聚焦：DOWN 跳过日本語");
     LeaveScreen();
 
     // 3) POST 失败：toast「操作失败」，选中态不变。

@@ -245,6 +245,27 @@ CHttpInputStream::CHttpInputStream(std::string url, HttpOptions options)
   m_impl = std::make_unique<Impl>();
 }
 
+bool CHttpInputStream::IsSubtitleVttUrl(std::string const& url)
+{
+  // 与官方 `VideoUtil.isSubstringVtt` 同口径：只看路径最后一个 '.' 后的扩展名，小写比较。
+  const ParsedUrl parsed = ParseUrl(url);
+  const std::string& path = parsed.valid ? parsed.path : url;
+  const size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos) return false;
+  std::string ext = path.substr(dot + 1);
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == "vtt";
+}
+
+void CHttpInputStream::RecordFatalStatus(int status)
+{
+  if (!IsFatalHttpStatus(status)) return;
+  if (IsSubtitleVttUrl(m_url)) return;
+  // 第一次写入的码为准（重试/后续分片不覆盖先到的那个，410 与 404 的文案不同）。
+  int expected = 0;
+  m_fatalStatus.compare_exchange_strong(expected, status, std::memory_order_relaxed);
+}
+
 CHttpInputStream::~CHttpInputStream()
 {
   Close();
@@ -377,6 +398,7 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
     ++m_impl->faultInjectedCount;
     ++m_requestCount; // 计入请求数，便于与真实请求一起统计
     m_lastError = "http " + std::to_string(fault.syntheticStatus);
+    RecordFatalStatus(fault.syntheticStatus);
     // at 打实际请求起点（不是 offset）：日后核对「是哪次请求覆盖了它」
     CLog::LogF(LOGINFO,
                "CHttpInputStream: [fault-injection] synthetic {} at {} range=[{},{}) hitOffset={} "
@@ -444,6 +466,9 @@ CHttpInputStream::FillResult CHttpInputStream::FillOnce()
   if (status != 200 && status != 206)
   {
     m_lastError = "http " + std::to_string(status);
+    // 官方 `IjkVideoView` 把媒体请求的 4xx（408/416 与 VTT 字幕豁免）当致命错误、立即 onError：
+    // 我们只记账，由解封装器读完之后判（ffmpeg hls 不会因单段失败停下，见 Demuxer.h 该条）。
+    RecordFatalStatus(status);
     const bool transient = IsTransientHttpStatus(status);
     // 瞬时错误降级成 DEBUG：真正要报错时由 Fill() 在预算耗尽后打 ERROR，
     // 否则一次抖动会在日志里留下三条吓人的 ERROR（正是 t24 的起因）。
@@ -884,6 +909,9 @@ std::shared_ptr<IInputStream> CHttpInputStream::CreateNested(const std::string& 
   // 把同一个 offset 套上去只会误伤。DEVHOOKS 的注入点本来就是主文件偏移。
   HttpOptions options = m_options;
   options.faultInjection = HttpFaultInjection{};
+  // 子流各记各的致命状态码（不共享主输入槽位：字幕旁路的 .vtt / subtitle.m3u8 失败不能打断主视频）；
+  // 解封装器在 NestedIoOpen/NestedIoRead 后把子流的码汇总到自己的 m_fatalHttpStatus
+  // （DVDDemuxFFmpeg::NoteFatalStatus 过滤 subtitle.m3u8 / .vtt）。
   return std::make_shared<CHttpInputStream>(absoluteUrl, std::move(options));
 }
 

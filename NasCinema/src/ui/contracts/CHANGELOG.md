@@ -3,6 +3,17 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-25（转码视频编码设置，issue #104）`IVodApi::GetPlayStreamAsync` 追加 9 参重载（additive）**
+  - `IVodApi.h` 新增 `GetPlayStreamAsync(mediaGuid, videoGuid, audioGuid, subtitleGuid, resolution,
+    bitrate, startTimestampMs, std::string const& videoEncoder, cb)`，带默认实现：忽略 encoder 转发到
+    原 8 参纯虚版本，旧实现方与旧自测桩不改也能编译。
+  - 目的：把本地偏好「视频编码（自动/HEVC/H264）」带进新建转码会话的 `play/play`（服务端只认蛇形
+    `video_encoder`，可选 `hevc`/`h264`；空串 = 不传字段，与官方一致）。原地切档 `media/p resetQuality`
+    不带编码，沿用会话已有编码。
+  - 实现方：`ui/services/VodApi` 覆写 9 参版本、8 参转调它；`ui/screens/PlayerScreen`（`SelectQuality`
+    传偏好，8192/68157457 时回退一次空 encoder）；自测桩 `ScreensSelfCheck::FakeVod` 覆写 9 参记录
+    encoder，`FrameworkSelfCheck::StubVodApi` 沿用默认转发。
+
 - **2026-12-23（播放页 STRM / 云盘直连 UI，issue #95/#98）`PlaybackMediaInfo` 追加（additive）**
   - `IPlaybackBridge.h` 的 `PlaybackMediaInfo` 追加 `containerFormat`（解封装器探测的容器名，ffmpeg
     `iformat->name`，可能带逗号别名）与 `videoCodec`（视频流 avcodec 名），STRM 的 `stream/list`
@@ -880,3 +891,11 @@
     契约签名不变。
 
 - **2026-12-20 输入通道说明更正（无签名变化，issue #73）**：上文 t68「自动化只能注入键盘通道」一句作废——`/ext/remoteinput` 的 `0x01`（KeyboardKeyCodes）同时接收键盘 VK 与手柄键 `VK_GAMEPAD_*`（`0xC3`–`0xDA`），2026-12-20 实机验证（X/B/长按 A/方向键均原样到达）。`Key::Tab` 仍保留，行为与数值不变。
+
+- **2026-12-25（HLS 分片 410 → 链接失效错误页，issue #107）`IPlaybackObserver::OnError` 的 code 约定（无签名变化）**
+  - `OnError(code, message)` 的 `code`：>0 = 播放层收到的 HTTP 致命状态码（410 = 链接失效；其它 4xx 归 404，
+    与官方 `IjkVideoView` 同口径），-1 = 其它错误。`PlayerScreen` 据此给错误页文案：410 →「链接失效」、
+    其它 4xx →「无效的操作」（官方 `VideoErrorType`：`HTTP_ERROR_LINK_INVALID(410, media_error_link_failure)` /
+    `HTTP_ERROR_LINK_FAILURE(404, trim_error_invalid_operation)`）；错误页「重试」重新 `play/info`，若出错时
+    停在转码档则按原档重建 `play/play` 会话。实现方：`kodi/bridge/UiPlaybackBridge`（`PlayerEventRelay`
+    的 `onError(code)` → `NotifyError(code, "http")`）、`ui/screens/PlayerScreen`；假桥/桩不改也能编译。

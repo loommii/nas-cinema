@@ -1571,10 +1571,24 @@ void VodApiImpl::GetPlayStreamInfoAsync(std::string const& mediaGuid, PlayStream
 // video_guid / audio_guid / subtitle_guid。`start_timestamp` 是秒（官方 `PlayInfoModel` 的 ts）。
 // 原画档（resolution 为空）不发请求：直接回 `media/range/<media_guid>`，与 play/info 的起播地址
 // 同形（官方 `PlayPlayModel.originalLink()`），续播由播放层 seek 完成。
+// 8 参版本转调下面的 9 参版本、`video_encoder` 留空（与官方一致，由服务端决定编码）。
 void VodApiImpl::GetPlayStreamAsync(std::string const& mediaGuid, std::string const& videoGuid,
                                     std::string const& audioGuid, std::string const& subtitleGuid,
                                     std::string const& resolution, int64_t bitrate,
                                     int64_t startTimestampMs,
+                                    std::function<void(ui::ApiResult, ui::PlayStream)> cb)
+{
+  GetPlayStreamAsync(mediaGuid, videoGuid, audioGuid, subtitleGuid, resolution, bitrate,
+                     startTimestampMs, std::string(), std::move(cb));
+}
+
+// issue #104：`videoEncoder` 非空才写蛇形 `video_encoder`（服务端只认蛇形，驼峰被忽略；
+// 可选值 `hevc` / `h264`，`h265` 等回 8192 `TRIM_ERROR_PARAM_ERROR`）。官方 `C1856nU`
+// 固定传 null，默认空串与此一致。原画分支不发 play/play，编码参数无意义。
+void VodApiImpl::GetPlayStreamAsync(std::string const& mediaGuid, std::string const& videoGuid,
+                                    std::string const& audioGuid, std::string const& subtitleGuid,
+                                    std::string const& resolution, int64_t bitrate,
+                                    int64_t startTimestampMs, std::string const& videoEncoder,
                                     std::function<void(ui::ApiResult, ui::PlayStream)> cb)
 {
   const std::string baseUrl = CurrentBaseUrl();
@@ -1603,6 +1617,7 @@ void VodApiImpl::GetPlayStreamAsync(std::string const& mediaGuid, std::string co
   if (!videoGuid.empty()) writer.Key("video_guid").String(videoGuid);
   if (!audioGuid.empty()) writer.Key("audio_guid").String(audioGuid);
   if (!subtitleGuid.empty()) writer.Key("subtitle_guid").String(subtitleGuid);
+  if (!videoEncoder.empty()) writer.Key("video_encoder").String(videoEncoder);
   writer.EndObject();
 
   SendPost("/v/api/v1/play/play", writer.Build(),
