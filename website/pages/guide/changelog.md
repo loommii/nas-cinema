@@ -4,6 +4,20 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.6.2.0 {#v1-6-2-0}
+
+*2026-12-25* · [Download NasCinema-1.6.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.2.0/NasCinema-1.6.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.2.0)
+
+You can now pick the video codec used for transcoding under Settings → Playback preferences.
+
+There are three choices: Auto, H.265 (HEVC) and H.264. The default "Auto" lets the server decide and plays exactly as before; after choosing HEVC or H.264, newly started transcoded playback uses that codec, which helps when a TV or console decodes one codec in hardware better than the other. If the server rejects the chosen codec, the app automatically retries with "Auto" and shows a "current video codec unavailable, fell back to Auto" notice.
+
+Also fixed: changing quality after jumping straight into a movie from Continue Watching on the home screen could fail with "failed to switch resolution".
+
+Also fixed: after switching to a transcoded quality, if the video's segment links became invalid, playback used to end and show the "finished" screen. It now shows a "link invalid" message with a Retry button, and pressing Retry starts the video again.
+
+Upgrade: install directly from 1.6.1.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.6.1.0 {#v1-6-1-0}
 
 *2026-12-24* · [Download NasCinema-1.6.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.1.0/NasCinema-1.6.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.1.0)

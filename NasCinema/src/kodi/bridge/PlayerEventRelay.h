@@ -25,6 +25,7 @@ class PlayerEventRelay final : public IPlayerCallback
 public:
     using StateFn = std::function<void(State)>;
     using SimpleFn = std::function<void()>;
+    using ErrorFn = std::function<void(int)>;
     using SubtitleFn = std::function<void(uint64_t, uint64_t, int)>;
     using SubtitleErrorFn = std::function<void(uint64_t, uint64_t, int, std::string const&)>;
     using SubtitleEffectiveFn = std::function<void(uint64_t, int)>;
@@ -32,7 +33,7 @@ public:
     PlayerEventRelay(State playing, State paused, State stopped, State error,
                      StateFn onState, SimpleFn onEnded, SimpleFn onAVStarted = {},
                      SubtitleFn onSubtitleApplied = {}, SubtitleErrorFn onSubtitleError = {},
-                     SubtitleEffectiveFn onSubtitleEffective = {})
+                     SubtitleEffectiveFn onSubtitleEffective = {}, ErrorFn onError = {})
         : m_playing(playing)
         , m_paused(paused)
         , m_stopped(stopped)
@@ -43,6 +44,7 @@ public:
         , m_onSubtitleApplied(std::move(onSubtitleApplied))
         , m_onSubtitleError(std::move(onSubtitleError))
         , m_onSubtitleEffective(std::move(onSubtitleEffective))
+        , m_onError(std::move(onError))
     {
     }
 
@@ -57,7 +59,16 @@ public:
         }
     }
     void OnPlayBackStopped() override { Emit(m_stopped); }
-    void OnPlayBackError() override { Emit(m_error); }
+    void OnPlayBackError() override { OnPlayBackError(-1); }
+    void OnPlayBackError(int code) override
+    {
+        Emit(m_error);
+        if (m_onError)
+        {
+            try { m_onError(code); }
+            catch (...) { /* 与桥一致：回调异常不外溢到播放线程 */ }
+        }
+    }
     void OnPlayBackPaused() override { Emit(m_paused); }
     void OnPlayBackResumed() override { Emit(m_playing); }
     void OnAVStarted() override
@@ -110,5 +121,6 @@ private:
     SubtitleFn m_onSubtitleApplied;
     SubtitleErrorFn m_onSubtitleError;
     SubtitleEffectiveFn m_onSubtitleEffective;
+    ErrorFn m_onError;
 };
 } // namespace FnTv::KodiBridge

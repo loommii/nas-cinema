@@ -1677,6 +1677,41 @@ void TestVodApi()
                 body.find("\"audio_guid\":\"a1\"") != std::string::npos &&
                 body.find("\"subtitle_guid\":\"_no_display_\"") != std::string::npos,
             "play/play：resolution/bitrate/start_timestamp(秒)/轨道 guid", body);
+      Check(body.find("video_encoder") == std::string::npos,
+            "issue #104：8 参重载不带 video_encoder（默认自动）", body);
+    }
+
+    // issue #104：9 参重载带 `video_encoder`（服务端只认蛇形；`hevc` / `h264` 合法）。
+    {
+      const size_t before = services.http.calls.size();
+      bool encDone = false;
+      ui::PlayStream encStream;
+      api->GetPlayStreamAsync(
+          "m1", "v1", "a1", "_no_display_", "1080", 5998061, 125000, "hevc",
+          [&](ui::ApiResult result, ui::PlayStream value) {
+            encDone = result.code == 0;
+            encStream = std::move(value);
+          });
+      Check(encDone && encStream.playLink == "/v/media/hash/preset.m3u8",
+            "issue #104：带 video_encoder=hevc 的 play/play 成功");
+      bool foundBody = false;
+      for (size_t i = before; i < services.http.calls.size(); ++i)
+      {
+        auto const& call = services.http.calls[i];
+        if (call.request.url.find("/v/api/v1/play/play") == std::string::npos) continue;
+        foundBody = true;
+        Check(call.request.body.find("\"video_encoder\":\"hevc\"") != std::string::npos,
+              "issue #104：9 参重载 body 带蛇形 video_encoder=hevc", call.request.body);
+        Check(call.request.body.find("videoEncoder") == std::string::npos,
+              "issue #104：不带驼峰 videoEncoder（服务端忽略）", call.request.body);
+      }
+      Check(foundBody, "issue #104：9 参重载确实发了 play/play");
+      // 空 encoder 与 8 参等价：不写字段。
+      api->GetPlayStreamAsync("m1", "v1", "a1", "_no_display_", "1080", 5998061, 125000,
+                              std::string(), [&](ui::ApiResult, ui::PlayStream) {});
+      auto const* lastPlay = &services.http.calls.back();
+      Check(lastPlay->request.body.find("video_encoder") == std::string::npos,
+            "issue #104：9 参重载空 encoder 不写 video_encoder", lastPlay->request.body);
     }
 
     // 原画：不发 play/play，直接回直连地址（官方 `PlayPlayModel.originalLink()`）。

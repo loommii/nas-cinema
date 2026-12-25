@@ -461,6 +461,10 @@ protected:
   // 它的嵌套子流就没人打断 —— 播放线程卡在 Open 里永远收不到下一次 Open（t109 实机复现）。
   // 由工厂在 Open 之前回调登记（见 createDemuxer 的第二参数），Open 返回后立即清空。
   std::atomic<IDemuxer*> m_openingDemuxer{nullptr};
+  // 输入流/解封装工厂失败时带出的致命 HTTP 状态码（首请求即 410 / 首片 HLS 410 在工厂
+  // Open 里失败、对象随即析构）。仅播放线程读写：OpenInputStream/OpenDemuxStream 之前清零，
+  // 成功后清掉；OnExit 在工厂失败的路径上（没有 demuxer / 输入流已析构）从这里补取。
+  int m_openFatalHttpStatus{0};
 
   std::unique_ptr<IRenderManager> m_renderManager;
 

@@ -90,10 +90,20 @@ public:
     m_lastFocus.clear();
     m_subtitleRows.clear();
     m_audioRows.clear();
+    m_videoEncoderRows.clear();
+    // issue #104：转码视频编码（本地偏好 `pref_video_encoder`：空 = 自动 / "hevc" / "h264"）。
+    m_videoEncoder.clear();
+    {
+      std::string stored;
+      if (ctx.services.Storage().GetString("pref_video_encoder", stored) &&
+          (stored == "hevc" || stored == "h264"))
+        m_videoEncoder = stored;
+    }
     LoadUserInfo(ctx);
     LoadServerInfo(ctx);
-    FnTv::Log("UI 设置：进入（score=%d watched=%d resolution=%d）", m_score ? 1 : 0,
-              m_watchedMark ? 1 : 0, m_resolution ? 1 : 0);
+    FnTv::Log("UI 设置：进入（score=%d watched=%d resolution=%d venc=%s）", m_score ? 1 : 0,
+              m_watchedMark ? 1 : 0, m_resolution ? 1 : 0,
+              m_videoEncoder.empty() ? "auto" : m_videoEncoder.c_str());
   }
 
   void OnLeave(ScreenContext&) override
@@ -117,6 +127,7 @@ public:
     const std::vector<LangRow>* rows = nullptr;
     if (focused.rfind("set-lang-", 0) == 0) rows = &m_subtitleRows;
     else if (focused.rfind("set-audio-lang-", 0) == 0) rows = &m_audioRows;
+    else if (focused.rfind("set-video-encoder-", 0) == 0) rows = &m_videoEncoderRows;
     if (!rows) return;
     for (auto const& row : *rows)
     {
@@ -146,9 +157,12 @@ public:
         },
         -1.0f);
 
+    // Layout 每帧都会重跑：所有行表必须在这里清空，漏一个就会每帧累加 —— 滚动动画中
+    // 旧坐标上的残留行会和新行一起画出来（实机出现重影/重复行）。
     m_rows.clear();
     m_subtitleRows.clear();
     m_audioRows.clear();
+    m_videoEncoderRows.clear();
     if (m_tab == Tab::Play)
     {
       LayoutPlay();
@@ -214,7 +228,8 @@ public:
     if (m_tab != Tab::Play) return false;
     // 只在焦点位于滚动内容内时给页面滚动机会（官方焦点在侧栏 tab 时按键不走 ScrollView）。
     const std::string& focused = Host().Focus().FocusedId();
-    if (focused.rfind("set-lang-", 0) != 0 && focused.rfind("set-audio-lang-", 0) != 0)
+    if (focused.rfind("set-lang-", 0) != 0 && focused.rfind("set-audio-lang-", 0) != 0 &&
+        focused.rfind("set-video-encoder-", 0) != 0)
       return false;
     return ScrollOnDirection(m_scroll, Host().Focus(), ev);
   }
@@ -229,6 +244,8 @@ public:
            " audio=" + (m_hasAudioLan ? "1" : "0") +
            " subOpts=" + std::to_string(m_subtitleRows.size()) +
            " audioOpts=" + std::to_string(m_audioRows.size()) +
+           " vencOpts=" + std::to_string(m_videoEncoderRows.size()) +
+           " venc=" + (m_videoEncoder.empty() ? std::string("auto") : m_videoEncoder) +
            " scroll=" + std::to_string(static_cast<int>(m_scroll.offset));
   }
 
@@ -406,8 +423,34 @@ private:
                            {}, -1.0f);
       }
     }
+    // issue #104：转码视频编码（本地偏好，非官方项）。三档：自动（空串 = 不传 video_encoder，
+    // 官方默认） / HEVC / H264。只影响新建转码会话的 play/play 请求。
+    y += kAudioGap;
+    m_videoEncoderTitleRect = Rect{kContentX, y, kContentW, kTitleH};
+    y += kTitleH + kDescGap;
+    m_videoEncoderDescRect = Rect{kContentX, y, kContentW, kDescH};
+    y += kDescH;
+    for (size_t i = 0; i < std::size(kVideoEncoders); ++i)
+    {
+      y += kOptionGap;
+      const Rect content{kContentX, y, kContentW, kOptionH};
+      y += kOptionH;
+      const std::string id = "set-video-encoder-" + std::to_string(i);
+      m_videoEncoderRows.push_back(LangRow{id, content});
+      const std::string value = kVideoEncoders[i].value;
+      Host().Focus().Add(id, ScreenRect(content), true, [this, value]() { SelectVideoEncoder(value); },
+                         {}, -1.0f);
+    }
     m_contentBottom = y + kPadBottom;
     m_scroll.SetExtents(kDesignHeight, std::max(kDesignHeight, m_contentBottom));
+  }
+
+  void SelectVideoEncoder(std::string const& value)
+  {
+    if (value == m_videoEncoder) return;
+    m_videoEncoder = value;
+    Host().Context().services.Storage().SetString("pref_video_encoder", value);
+    FnTv::Log("UI 设置：pref_video_encoder -> %s", value.empty() ? "auto" : value.c_str());
   }
 
   Rect ScreenRect(Rect const& content) const
@@ -539,7 +582,38 @@ private:
       dc.DrawText(L"优先使用首选语言的音频，播放时可切换至其他语言。", m_audioDescRect, desc);
       DrawOptions(dc, m_audioRows, m_audioLanguage);
     }
+    dc.DrawText(L"视频编码", m_videoEncoderTitleRect, title);
+    dc.DrawText(L"转码播放时使用的视频编码，自动由服务器决定（与官方默认一致）。",
+                m_videoEncoderDescRect, desc);
+    DrawVideoEncoderOptions(dc);
     PopScroll(rf);
+  }
+
+  void DrawVideoEncoderOptions(IDrawContext& dc)
+  {
+    for (auto const& row : m_videoEncoderRows)
+    {
+      const size_t optionIndex =
+          static_cast<size_t>(std::atoi(row.id.c_str() + row.id.rfind('-') + 1));
+      if (optionIndex >= std::size(kVideoEncoders)) continue;
+      const Rect& rect = row.content;
+      const bool focused = Host().Focus().IsFocused(row.id);
+      const bool selected = std::string(kVideoEncoders[optionIndex].value) == m_videoEncoder;
+      dc.FillRoundedRect(rect, 16.0f,
+                         focused ? style::bgTabFocus : Color::FromBytes(0x2F, 0x30, 0x35, 0x99));
+      const Color ink = focused ? style::textTitleFix : style::textDesc;
+      TextStyle label = Text(28.0f, ink, 400.0f, HAlign::Left, VAlign::Middle);
+      dc.DrawText(kVideoEncoders[optionIndex].label,
+                  Rect{rect.x + 56.0f, rect.y, rect.w - 160.0f, rect.h}, label);
+      if (selected)
+      {
+        IconStyle check;
+        check.size = 40.0f;
+        check.color = ink;
+        dc.DrawIcon(kIconCheck, Rect{rect.Right() - 36.0f - 40.0f, rect.y + 30.0f, 40.0f, 40.0f},
+                    check);
+      }
+    }
   }
 
   void DrawOptions(IDrawContext& dc, std::vector<LangRow> const& rows, std::string const& current)
@@ -610,6 +684,16 @@ private:
                                                      {"zh-CN", L"简体中文"},
                                                      {"en", L"English"},
                                                      {"ja-JP", L"日本語"}};
+  // issue #104：转码视频编码默认值（非官方项）。服务端只认蛇形 `video_encoder` 的
+  // `hevc` / `h264`；空串 = 不传字段，由服务端决定（与官方一致）。
+  struct VideoEncoderOption
+  {
+    char const* value;
+    wchar_t const* label;
+  };
+  static inline constexpr VideoEncoderOption kVideoEncoders[] = {{"", L"自动"},
+                                                                 {"hevc", L"H.265（HEVC）"},
+                                                                 {"h264", L"H.264"}};
 
   // 官方预览卡（`fragment_setting_appearance.xml` 左侧那 260×390 的示例卡）：
   // 占位图 + 评分角标 8.8 + 底部 4K/1080 角标 + 已看眼睛。
@@ -668,6 +752,10 @@ private:
   Rect m_audioDescRect{};
   std::vector<LangRow> m_subtitleRows;
   std::vector<LangRow> m_audioRows;
+  std::vector<LangRow> m_videoEncoderRows;
+  Rect m_videoEncoderTitleRect{};
+  Rect m_videoEncoderDescRect{};
+  std::string m_videoEncoder;  // `pref_video_encoder`：空 = 自动 / "hevc" / "h264"
   Rect m_tabPlayRect{};
   Rect m_tabAppearanceRect{};
   std::vector<Row> m_rows;

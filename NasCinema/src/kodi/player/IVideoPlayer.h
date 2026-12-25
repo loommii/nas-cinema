@@ -125,6 +125,14 @@ public:
   virtual void OnPlayBackSeek(int64_t iTime, int64_t seekOffset) {}
   virtual void OnAVStarted() {}
   virtual void OnAVChange() {}
+  // 带致命原因码的播放错误（additive、带默认实现转发旧回调）：`CVideoPlayer::OnExit` 统一走
+  // `OnPlayBackError(code)`——HTTP 4xx 时 code = 状态码（410 = 链接失效、其它 4xx 归 404，见
+  // contracts/Demuxer.h）；非 HTTP 错误 code = 0，只覆盖无参版本时由默认实现转发到 `OnPlayBackError()`。
+  virtual void OnPlayBackError(int code)
+  {
+    (void)code;
+    OnPlayBackError();
+  }
   // 字幕控制面的结果。sessionId/opId 原样带回，桥和屏幕都据此拒绝旧会话/旧意图。
   virtual void OnSubtitleApplied(uint64_t sessionId, uint64_t opId, int index)
   {

@@ -316,6 +316,9 @@ public:
     m_headers.clear();
     m_state = PlaybackState::Opening;
     m_error.clear();
+    m_lastErrorCode = 0;
+    m_retryResumeQuality = -1;
+    m_retryResumeMs = 0;
     m_mediaReady = false;
     m_caching = false;
     m_loadingAngle = 0.0f;
@@ -346,6 +349,15 @@ public:
     // 播放信息面板：官方是**全局**开关（`VideoGlobalEntity.isOpenPlayDetail`，缺省关），
     // 不是按片记忆 —— 打开过一次之后每次进播放页都会自动显示（直播除外，见 BuildTitleLines）。
     m_infoPanel = ReadBoolPref(ctx, "player_info_panel", false);
+    // issue #104：转码视频编码（设置页「播放偏好」的本地偏好 `pref_video_encoder`：
+    // 空 = 自动 / "hevc" / "h264"）。只影响新建转码会话的 play/play；缺省空 = 不传字段（官方同款）。
+    m_videoEncoder.clear();
+    {
+      std::string stored;
+      if (ctx.services.Storage().GetString("pref_video_encoder", stored) &&
+          (stored == "hevc" || stored == "h264"))
+        m_videoEncoder = stored;
+    }
     // 播放信息面板的数据随会话复位：`stream/list` 的回包按 guid 重拉，转码统计属于上一个
     // 会话（playLink 都变了），不能带进来。
     m_streams = ui::MediaStreams{};
@@ -865,7 +877,11 @@ public:
     FnTv::Log("UI 播放：起播选音轨 请求=%s 回包=%s（用 %s）→ 起播音轨号 %d", requested.audioGuid.c_str(),
               url.audioGuid.c_str(), m_audioGuidFromServer.c_str(), startAudioIndex);
     // 播放地址、记住的字幕 guid 已到齐；还缺轨类型时这里只登记等待，不打开播放器。
-    TryOpenPlannedPlayback(ctx, startAudioIndex);
+    // 错误页「重试」续体：之前停在转码档时直接按原档位重建转码会话；失败再退回直连打开。
+    if (m_retryResumeQuality > 0)
+      ResumeRetryQuality(ctx, startAudioIndex);
+    else
+      TryOpenPlannedPlayback(ctx, startAudioIndex);
     ApplyServerAudioSelection();
   }
 
@@ -2825,56 +2841,136 @@ public:
       return;
     }
 
+    // `play/play` 的 `video_guid` 是必填（缺了服务端回 1001 System busy）。从首页「继续播放」
+    // 卡直接进电影时不经过详情页，`play/info` 回包的 `video_guid` 是空串；`stream/list` 的
+    // 视频流就是同一个视频流，由 `RequestPlayStream` 用 `m_streams.videoGuid` 补上。
+    RequestPlayStream(qualityIndex, isOriginal, keepMs, quality,
+                      [this, qualityIndex, isOriginal, keepMs,
+                       quality](ApiResult const& result, PlayStream const& stream, bool fellBack) {
+                        m_qualityBusy = false;
+                        if (fellBack)
+                        {
+                          if (!result.transportOk)
+                          {
+                            Host().ShowToast(L"网络不可用");
+                            return;
+                          }
+                          if (result.code != 0 || stream.url.empty())
+                          {
+                            Host().ShowToast(L"切换分辨率失败");
+                            FnTv::Log("UI 播放：回退自动编码仍失败（code=%d res=%s）", result.code,
+                                      quality.resolution.c_str());
+                            return;
+                          }
+                          Host().ShowToast(L"当前视频编码不可用，已回退为自动");
+                          ApplySelectedStream(qualityIndex, isOriginal, keepMs, quality, stream,
+                                              std::string());
+                          return;
+                        }
+                        if (!result.transportOk)
+                        {
+                          Host().ShowToast(L"网络不可用");
+                          return;
+                        }
+                        if (result.code != 0 || stream.url.empty())
+                        {
+                          // -7015 = STRM 无转码权限（官方 `trim_error_no_strm_per` 的专有文案）。
+                          Host().ShowToast(stream.noStrmPermission
+                                               ? L"暂无权限播放此 STRM 文件中的链接。请联系管理员开通权限。"
+                                               : L"切换分辨率失败");
+                          FnTv::Log("UI 播放：切清晰度失败（code=%d res=%s）", result.code,
+                                    quality.resolution.c_str());
+                          return;
+                        }
+                        ApplySelectedStream(qualityIndex, isOriginal, keepMs, quality, stream,
+                                            isOriginal ? std::string() : m_videoEncoder);
+                      });
+  }
+
+  // 新建转码会话（或原画档直连）的统一请求入口（`SelectQuality` 与错误页重试共用，
+  // issue #104 评审：两处必须保持同一套 video_guid 补全 + 8192/68157457 编码回退）。
+  // `done(result, stream, fellBack)` 在 `token/epoch/guid` 校验通过后回调；`fellBack` 表示
+  // 本次结果是「服务端拒绝编码后自动回退空 encoder」的重试结果。
+  void RequestPlayStream(int qualityIndex, bool isOriginal, int64_t keepMs,
+                         PlayQuality const& quality,
+                         std::function<void(ApiResult const&, PlayStream const&, bool)> done)
+  {
+    m_qualityBusy = true;
+    if (m_record.videoGuid.empty() && !m_streams.videoGuid.empty())
+    {
+      m_record.videoGuid = m_streams.videoGuid;
+      FnTv::Log("UI 播放：video_guid 缺失，用 stream/list 补上（%s）", m_streams.videoGuid.c_str());
+    }
+    const std::shared_ptr<AsyncToken> token = m_token;
+    const unsigned epoch = m_epoch;
+    const std::string guid = m_guid;
+    const std::string encoder = isOriginal ? std::string() : m_videoEncoder;
+    MessageQueue* queue = &Host().Messages();
     Host().Context().vod.GetPlayStreamAsync(
         m_record.mediaGuid, m_record.videoGuid, m_record.audioGuid, m_record.subtitleGuid,
         isOriginal ? std::string() : quality.resolution, isOriginal ? 0 : quality.bitrate, keepMs,
-        [this, queue, token, epoch, guid, qualityIndex, isOriginal, keepMs,
-         quality](ApiResult result, PlayStream stream) {
-          queue->Post(0, [this, token, epoch, guid, qualityIndex, isOriginal, keepMs, quality,
-                          result, stream = std::move(stream)]() {
+        encoder,
+        [this, queue, token, epoch, guid, quality, encoder, keepMs, done = std::move(done)](
+            ApiResult result, PlayStream stream) {
+          queue->Post(0, [this, token, epoch, guid, quality, encoder, keepMs, done, result,
+                          stream = std::move(stream)]() {
             if (!token->alive || epoch != m_epoch || guid != m_guid) return;
-            m_qualityBusy = false;
-            if (!result.transportOk)
+            // issue #104：只带编码参数的首次请求被服务端拒（8192 TRIM_ERROR_PARAM_ERROR /
+            // 68157457 TRIM_ERROR_GPU_UNSUPPORT_QUALITY）→ 回退一次「不传 video_encoder」。
+            if (result.transportOk && (result.code == 8192 || result.code == 68157457) &&
+                !encoder.empty())
             {
-              Host().ShowToast(L"网络不可用");
+              FnTv::Log("UI 播放：play/play 拒绝 video_encoder=%s（code=%d），回退自动重试",
+                        encoder.c_str(), result.code);
+              MessageQueue* retryQueue = &Host().Messages();
+              Host().Context().vod.GetPlayStreamAsync(
+                  m_record.mediaGuid, m_record.videoGuid, m_record.audioGuid,
+                  m_record.subtitleGuid, quality.resolution, quality.bitrate, keepMs, std::string(),
+                  [this, retryQueue, token, epoch, guid, done](ApiResult retryResult,
+                                                                PlayStream retryStream) {
+                    retryQueue->Post(0, [this, token, epoch, guid, done, retryResult,
+                                         retryStream = std::move(retryStream)]() {
+                      if (!token->alive || epoch != m_epoch || guid != m_guid) return;
+                      done(retryResult, retryStream, true);
+                    });
+                  });
               return;
             }
-            if (result.code != 0 || stream.url.empty())
-            {
-              // -7015 = STRM 无转码权限（官方 `trim_error_no_strm_per` 的专有文案）。
-              Host().ShowToast(stream.noStrmPermission
-                            ? L"暂无权限播放此 STRM 文件中的链接。请联系管理员开通权限。"
-                            : L"切换分辨率失败");
-              FnTv::Log("UI 播放：切清晰度失败（code=%d res=%s）", result.code,
-                        quality.resolution.c_str());
-              return;
-            }
-            m_activeQuality = qualityIndex;
-            m_qualityGroupIndex = QualityGroupOf(qualityIndex);
-            m_url = stream.url;
-            // 会话状态：play/play 的非 original 分支 = 新建了转码会话（下一个转码档可以原地切）；
-            // 原画档是 media/range 直连，下一次切到转码档要重新 play/play 建会话。
-            m_transcodeSession = !isOriginal && !stream.playLink.empty();
-            // 进度上报跟着换档：play_link 原画用 media/range（官方 `getRecordPlayLink` 的
-            // original 分支），转码用 play/play 的 play_link 相对路径。
-            m_record.playLink = isOriginal ? "/v/api/v1/media/range/" + m_record.mediaGuid
-                                           : stream.playLink;
-            // 换档 = 换会话（playLink 变了）：上一个会话的转码统计整列作废。少了这步，
-            // 面板会一直显示上一档的「转码播放 / 列 B / 覆盖码率」；切回原画时轮询还会停掉，
-            // 错数据永不自愈。面板开着就按新会话立刻重取（直连会话的自检在 Request 里挡掉）。
-            m_transcode = ui::TranscodeStatis{};
-            m_transcodeRequested = false;
-            m_transcodePending = m_infoPanel && m_transcodeSession;
-            m_transcodeAt = m_nowSeconds;
-            m_record.resolution = isOriginal ? m_originalResolution : quality.resolution;
-            m_record.bitrate = isOriginal ? m_originalBitrate : static_cast<int>(quality.bitrate);
-            PrepareReopen(keepMs);
-            FnTv::Log("UI 播放：切清晰度 %s / %lld → %s", quality.resolution.c_str(),
-                      static_cast<long long>(quality.bitrate), stream.url.c_str());
-            Host().Context().playback.CloseAsync();
-            ReopenManagedPlayback(keepMs);
+            done(result, stream, false);
           });
         });
+  }
+
+  // issue #104：play/play 成功后的统一落地（首次与回退重试共用）。
+  void ApplySelectedStream(int qualityIndex, bool isOriginal, int64_t keepMs,
+                           PlayQuality const& quality, PlayStream const& stream,
+                           std::string const& encoder)
+  {
+    m_activeQuality = qualityIndex;
+    m_qualityGroupIndex = QualityGroupOf(qualityIndex);
+    m_url = stream.url;
+    // 会话状态：play/play 的非 original 分支 = 新建了转码会话（下一个转码档可以原地切）；
+    // 原画档是 media/range 直连，下一次切到转码档要重新 play/play 建会话。
+    m_transcodeSession = !isOriginal && !stream.playLink.empty();
+    // 进度上报跟着换档：play_link 原画用 media/range（官方 `getRecordPlayLink` 的
+    // original 分支），转码用 play/play 的 play_link 相对路径。
+    m_record.playLink = isOriginal ? "/v/api/v1/media/range/" + m_record.mediaGuid
+                                   : stream.playLink;
+    // 换档 = 换会话（playLink 变了）：上一个会话的转码统计整列作废。少了这步，
+    // 面板会一直显示上一档的「转码播放 / 列 B / 覆盖码率」；切回原画时轮询还会停掉，
+    // 错数据永不自愈。面板开着就按新会话立刻重取（直连会话的自检在 Request 里挡掉）。
+    m_transcode = ui::TranscodeStatis{};
+    m_transcodeRequested = false;
+    m_transcodePending = m_infoPanel && m_transcodeSession;
+    m_transcodeAt = m_nowSeconds;
+    m_record.resolution = isOriginal ? m_originalResolution : quality.resolution;
+    m_record.bitrate = isOriginal ? m_originalBitrate : static_cast<int>(quality.bitrate);
+    PrepareReopen(keepMs);
+    FnTv::Log("UI 播放：切清晰度 %s / %lld → %s（video_encoder=%s）", quality.resolution.c_str(),
+              static_cast<long long>(quality.bitrate), stream.url.c_str(),
+              encoder.empty() ? "auto" : encoder.c_str());
+    Host().Context().playback.CloseAsync();
+    ReopenManagedPlayback(keepMs);
   }
 
   // 「分辨率」档位的显示名（官方 `C2638wb0.f(res, progressive)`）：带 K 的原样大写，
@@ -7229,9 +7325,18 @@ public:
   void OnError(int code, std::string const& message) override
   {
     PostObserver([this, code, message]() {
-      m_error = "播放错误（" + std::to_string(code) + "）";
+      // 官方 `VideoErrorType`：HTTP 410 → `media_error_link_failure`「链接失效」并可点「重试」；
+      // 其它 4xx 在 IjkVideoView 里统一上报 404 → `trim_error_invalid_operation`「无效的操作」。
+      // 桥把 HTTP 致命码原样放在 code 里（见 contracts/Demuxer.h 的 IInputStream::GetFatalHttpStatus）。
+      if (code == 410)
+        m_error = "链接失效";
+      else if (code >= 400 && code <= 499)
+        m_error = "无效的操作";
+      else
+        m_error = "播放错误（" + std::to_string(code) + "）";
+      m_lastErrorCode = code;
       m_subtitle.EndPlayback();
-      if (!message.empty()) FnTv::Log("UI 播放：桥错误 %s", message.c_str());
+      if (!message.empty()) FnTv::Log("UI 播放：桥错误 %s（code=%d）", message.c_str(), code);
     });
   }
   // 字幕回执先验播放会话，再验当前意图。旧会话的结果绝不能由新屏消费；同一会话里
@@ -7796,10 +7901,14 @@ private:
   }
 
   // 错误页的「重试」：官方 `PlayerErrorView` 的 retry 回调 → 重新 `play/info`。
+  // 官方链接失效（410）时 `C0901cT` case 4 → `PlayerActivity.C()` 重走 play/info：服务端按
+  // 当前记住的档位重新出流（新的 playLink，不复用旧 preset.m3u8）。
+  // 之前是转码会话（用户选了某个转码档）时，`play/info` 只会给直连地址；重试后按原档位
+  // 重新 `play/play` 建一条新会话（会话已作废，旧的 playLink 不再可用）。
   void RetryPlayback()
   {
     if (m_error.empty()) return;
-    FnTv::Log("UI 播放：重试（%s）", m_error.c_str());
+    FnTv::Log("UI 播放：重试（%s，code=%d）", m_error.c_str(), m_lastErrorCode);
     m_closed = false;
     // 重试前先把上一条流关掉：第一次 Open 失败时播放线程已自己 OnExit，但线程句柄没人 join；
     // 直接再 OpenFile 会覆盖可 join 的 std::thread 触发 std::terminate（issue #95 评论）。
@@ -7817,7 +7926,63 @@ private:
     m_transcodeRequested = false;
     m_transcodePending = false;
     m_transcodeAt = m_nowSeconds;
+    m_lastErrorCode = 0;
+    // 重试时保留用户当前选的档位（错误页不展示抽屉，但 m_activeQuality 仍是出错时的值）；
+    // play/info 回来后若它在转码档上，由重试续体按该档重建转码会话。
+    m_retryResumeQuality = m_activeQuality;
+    m_retryResumeMs = m_bridgePositionMs > 0 ? m_bridgePositionMs : m_positionMs;
     StartPlayback(Host().Context());
+  }
+
+  // 重试续体（`StartPlayback` 的 play/info 成功分支调用）：之前停在转码档时，按原档位
+  // 重新 `play/play` 建会话并重开（播放位置沿用出错时的位置）。原画/失败回退直连。
+  // 与 `SelectQuality` 共用 `RequestPlayStream`：play/info 重发后 m_record.videoGuid 可能被
+  // 覆盖成空串（「继续播放」入口），这里同样用 m_streams.videoGuid 补全；编码被拒同样回退。
+  void ResumeRetryQuality(ScreenContext& ctx, int startAudioIndex)
+  {
+    const int qualityIndex = m_retryResumeQuality;
+    const int64_t keepMs = std::max<int64_t>(0, m_retryResumeMs);
+    m_retryResumeQuality = -1;
+    m_retryResumeMs = 0;
+    if (qualityIndex <= 0 || qualityIndex >= static_cast<int>(m_qualities.size()) ||
+        m_directLinkMode)
+    {
+      TryOpenPlannedPlayback(ctx, startAudioIndex);  // 原画档或云盘直连：按直连打开
+      return;
+    }
+    const PlayQuality quality = m_qualities[static_cast<size_t>(qualityIndex)];
+    // 与切档共用同一套 play/play（video_guid 补全 + 编码回退）；失败回退直连打开。
+    RequestPlayStream(qualityIndex, /*isOriginal=*/false, keepMs, quality,
+                      [this, qualityIndex, keepMs, startAudioIndex,
+                       quality](ApiResult const& result, PlayStream const& stream, bool fellBack) {
+                        m_qualityBusy = false;
+                        if (result.transportOk && result.code == 0 && !stream.url.empty())
+                        {
+                          if (fellBack) Host().ShowToast(L"当前视频编码不可用，已回退为自动");
+                          ApplySelectedStream(qualityIndex, /*isOriginal=*/false, keepMs, quality,
+                                              stream, fellBack ? std::string() : m_videoEncoder);
+                          return;
+                        }
+                        FnTv::Log("UI 播放：重试后重建转码会话失败（code=%d res=%s），回退直连打开",
+                                  result.code, quality.resolution.c_str());
+                        if (result.transportOk) Host().ShowToast(L"切换分辨率失败");
+                        // 回退直连：档位回到原画、清转码会话标记，否则分辨率页高亮与进度上报
+                        // 会继续指向已经作废的转码会话。
+                        m_activeQuality = 0;
+                        m_qualityGroupIndex = QualityGroupOf(0);
+                        m_transcodeSession = false;
+                        if (!m_record.mediaGuid.empty())
+                          m_record.playLink = "/v/api/v1/media/range/" + m_record.mediaGuid;
+                        m_record.resolution = m_originalResolution;
+                        m_record.bitrate = m_originalBitrate;
+                        PrepareReopen(keepMs);
+                        // 直连地址已在 play/info 里拿到（m_url），这里直接按托管方式打开。
+                        if (!OpenManagedPlayback(keepMs, startAudioIndex))
+                        {
+                          m_error = "播放器未能开始打开视频";
+                          m_state = PlaybackState::Error;
+                        }
+                      });
   }
 
   void TogglePause()
@@ -8094,6 +8259,13 @@ private:
   double m_backArmedAt = -1.0e9;  // 上一次「已提示、等待确认」的时刻
   double m_exitHintRemain = 0.0;  // 提示剩余秒数（>0 时画 toast）
   std::string m_error;
+  // 最近一次错误的原因码（0 = 非 HTTP；410 = 链接失效；其它 4xx 归 404）。错误页「重试」据此
+  // 决定：链接失效（410）按官方 `C0901cT` case 4 → `PlayerActivity.C()` 重新 `play/info` /
+  // `play/play` 建新会话；其它原因也走同一条重建路径。
+  int m_lastErrorCode = 0;
+  // 错误页「重试」续体：出错时停在的档位（m_qualities 下标，0 = 原画 / -1 = 无）与播放位置。
+  int m_retryResumeQuality = -1;
+  int64_t m_retryResumeMs = 0;
   // 进度上报（play/record）：基座字段来自 play/info，resolution/bitrate 来自 stream/list；
   // 何时发由 PlaybackSessionReporter 决定（规则与官方出处见该头文件）。
   PlayRecordReport m_record;
@@ -8134,6 +8306,8 @@ private:
   float m_speed = 1.0f;
   // 「播放信息」只读浮层（官方 `lt_video_info`；没有转码统计接口，展示本地信息）。
   bool m_infoPanel = false;
+  // issue #104：转码视频编码偏好（`pref_video_encoder`：空 = 自动 / "hevc" / "h264"）。
+  std::string m_videoEncoder;
   // ---- 播放信息面板的数据（官方 `view_play_info`）----
   // 列 C/D/E 与列 A 的源流字段来自 `stream/list`（此前只用完即弃，面板要留一份）；
   // 缓冲时长与「客户端硬解/软解」后缀来自播放层快照（阶段 1 的 MediaInfo）；

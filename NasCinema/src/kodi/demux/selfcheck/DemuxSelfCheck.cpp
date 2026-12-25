@@ -69,6 +69,33 @@ int RunRetryPolicySelfTest()
   Check(!CHttpInputStream::IsTransientHttpStatus(410), "410 is permanent");
   Check(!CHttpInputStream::IsTransientHttpStatus(416), "416 is permanent (handled as EOF)");
 
+  // 致命 4xx（官方 IjkVideoView 口径：4xx 但 408/416 豁免；429 按瞬时错误重试，不能同时记致命；
+  // VTT 字幕请求豁免）：410 → 链接失效。
+  Check(CHttpInputStream::IsFatalHttpStatus(400), "400 is fatal 4xx");
+  Check(CHttpInputStream::IsFatalHttpStatus(401), "401 is fatal 4xx");
+  Check(CHttpInputStream::IsFatalHttpStatus(403), "403 is fatal 4xx");
+  Check(CHttpInputStream::IsFatalHttpStatus(404), "404 is fatal 4xx");
+  Check(CHttpInputStream::IsFatalHttpStatus(410), "410 is fatal 4xx (link invalid)");
+  Check(!CHttpInputStream::IsFatalHttpStatus(408), "408 is not fatal (timeout)");
+  Check(!CHttpInputStream::IsFatalHttpStatus(416), "416 is not fatal (range not satisfiable)");
+  Check(!CHttpInputStream::IsFatalHttpStatus(429), "429 is not fatal (retried as transient)");
+  Check(!CHttpInputStream::IsFatalHttpStatus(200), "200 is not fatal");
+  Check(!CHttpInputStream::IsFatalHttpStatus(500), "500 is not fatal 4xx (transient)");
+  // 429 先到、后来 410：429 不占致命槽位，否则退避恢复后 Aborted() 会永久打断播放。
+  {
+    KodiInput::HttpOptions options;
+    CHttpInputStream stream("http://192.168.1.10:45346/v/media/abc/00001.ts", options);
+    stream.RecordFatalStatus(429);
+    const int after429 = stream.GetFatalHttpStatus();
+    stream.RecordFatalStatus(410);
+    Check(after429 == 0 && stream.GetFatalHttpStatus() == 410,
+          "429 does not occupy fatal slot; later 410 still recorded");
+  }
+  Check(CHttpInputStream::IsSubtitleVttUrl("http://192.168.1.10:45346/v/media/abc/00001.vtt"),
+        "subtitle .vtt url is exempt");
+  Check(!CHttpInputStream::IsSubtitleVttUrl("http://192.168.1.10:45346/v/media/abc/00001.ts"),
+        "media .ts url is not exempt");
+
   // 瞬时错误：t24 的实测就是 500
   Check(CHttpInputStream::IsTransientHttpStatus(500), "500 is transient (the t24 case)");
   Check(CHttpInputStream::IsTransientHttpStatus(502), "502 is transient");

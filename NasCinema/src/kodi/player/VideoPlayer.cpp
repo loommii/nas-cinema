@@ -208,6 +208,7 @@ bool CVideoPlayer::OpenFile(const std::string& url, const CPlayerOptions& option
   }
   m_bAbortRequest = false;
   m_error = false;
+  m_openFatalHttpStatus = 0;
   m_bCloseRequest = false;
   m_effectiveSubtitleIndex.store(-1);
   m_hasPendingHlsSubtitle = false;
@@ -300,7 +301,8 @@ bool CVideoPlayer::OpenInputStream()
     return false;
   }
 
-  m_pInputStream = m_factories.createInputStream(m_item);
+  m_openFatalHttpStatus = 0;
+  m_pInputStream = m_factories.createInputStream(m_item, &m_openFatalHttpStatus);
   if (m_pInputStream == nullptr)
   {
     CLog::LogF(LOGERROR, "CVideoPlayer::OpenInputStream - unable to create input stream for [{}]",
@@ -313,6 +315,8 @@ bool CVideoPlayer::OpenInputStream()
     CLog::LogF(LOGERROR, "CVideoPlayer::OpenInputStream - error opening [{}]", RedactUrl(m_item));
     return false;
   }
+  // 输入流已打开：工厂失败路径的状态码不再适用（后续 4xx 由 demuxer/输入流自己记录）。
+  m_openFatalHttpStatus = 0;
 
   // 不自动扫描同名外挂字幕（CUtil::ScanForExternalSubtitles）：外挂字幕由 UI 下载后
   // 经 LoadSubtitleFile 载入
@@ -334,15 +338,19 @@ bool CVideoPlayer::OpenDemuxStream()
     return false;
   }
 
-  m_pDemuxer = m_factories.createDemuxer(m_pInputStream, [this](IDemuxer* opening) {
-    m_openingDemuxer.store(opening, std::memory_order_release);
-  });
+  m_openFatalHttpStatus = 0;
+  m_pDemuxer = m_factories.createDemuxer(
+      m_pInputStream,
+      [this](IDemuxer* opening) { m_openingDemuxer.store(opening, std::memory_order_release); },
+      &m_openFatalHttpStatus);
   m_openingDemuxer.store(nullptr, std::memory_order_release);
   if (!m_pDemuxer)
   {
+    // 工厂失败时已把首片 410 写进 m_openFatalHttpStatus，OnExit 从那里补取（见 OnExit）。
     CLog::LogF(LOGERROR, "{} - Error creating demuxer", __FUNCTION__);
     return false;
   }
+  m_openFatalHttpStatus = 0;
 
   m_demuxerSpeed = DVD_PLAYSPEED_NORMAL;
   m_processInfo->SetStateRealtime(false);
@@ -1503,6 +1511,15 @@ void CVideoPlayer::OnExit()
   // 视频流先关再清 overlay，顺序与 Kodi VideoPlayer.cpp:2538 一致。
   CloseStream(m_CurrentSubtitle, false); // clear overlay container
 
+  // 致命 HTTP 4xx 先抄下来（下面会 reset 解封装器/输入流）：官方把分片 4xx 当致命错误、
+  // 立即 onError，不能按 EOF 走播完页（「切 720P 后直接变成播放结束」）。
+  // m_openFatalHttpStatus 覆盖两条工厂失败路径（输入流 Open 失败 / 解封装 Open 失败，
+  // 失败对象都随工厂析构）；两者都取不到再看输入流自己记的（主播放列表 410）。
+  int fatalHttpStatus = m_pDemuxer ? m_pDemuxer->GetFatalError() : 0;
+  if (fatalHttpStatus == 0) fatalHttpStatus = m_openFatalHttpStatus;
+  if (fatalHttpStatus == 0 && m_pInputStream)
+    fatalHttpStatus = m_pInputStream->GetFatalHttpStatus();
+
   m_pDemuxer.reset();
   m_pInputStream.reset();
 
@@ -1537,12 +1554,16 @@ void CVideoPlayer::OnExit()
 
   m_bStop = true;
 
-  const bool error = m_error;
+  const bool error = m_error || fatalHttpStatus != 0;
   const bool close = m_bCloseRequest;
   if (close)
     m_callback.OnPlayBackStopped();
   else if (error)
-    m_callback.OnPlayBackError();
+  {
+    if (fatalHttpStatus != 0)
+      CLog::LogF(LOGERROR, "CVideoPlayer::OnExit - fatal HTTP status {} (link invalid)", fatalHttpStatus);
+    m_callback.OnPlayBackError(fatalHttpStatus);
+  }
   else
     m_callback.OnPlayBackEnded();
 }

@@ -116,6 +116,9 @@ public:
   // 位置回调：4–5 Hz（不是 1 Hz —— HUD 进度条要平滑）。UI 仍须按本地时钟插值
   // （每次回调只做校准，dtSeconds 推进显示值），否则进度条会一格一格跳。
   virtual void OnPosition(int64_t positionMs, int64_t durationMs) = 0;
+  // 播放错误。code 约定（additive）：>0 = 播放层收到的 HTTP 致命状态码（410 = 链接失效、
+  // 其它 4xx 归 404，见 kodi/contracts/Demuxer.h）；-1 = 其它错误。屏据 code 给错误页文案
+  // （官方 `VideoErrorType`：410 →「链接失效」）。
   virtual void OnError(int code, std::string const& message) = 0;
   virtual void OnEnded() = 0;
   // 旧版无会话号的字幕失败回执，默认实现保留给只关心旧接口的桩。

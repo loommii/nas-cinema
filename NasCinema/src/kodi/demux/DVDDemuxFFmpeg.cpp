@@ -42,6 +42,7 @@
 
 #include "kodi/demux/DemuxUtils.h"
 
+#include "kodi/input/HttpInputStream.h"
 #include "kodi/input/MemoryInputStream.h"
 #include "kodi/input/Url.h"
 #include "kodi/platform/KodiLog.h"
@@ -207,6 +208,10 @@ int CDVDDemuxFFmpeg::NestedIoRead(void* opaque, uint8_t* buf, int size)
               nested->loggedReads, len, static_cast<long long>(nested->totalRead),
               RedactUrl(nested->input->GetFileName()));
   }
+  // 4xx 致命错误（410 链接失效等）汇总给解封装器：hls 会「失败太多就跳过这一段」并继续读，
+  // 不在这里记下来就会一路跳到清单末尾被当成 EOF（「播到一半变播放结束」）。
+  if (nested->owner)
+    nested->owner->NoteFatalStatus(nested->input->GetFatalHttpStatus(), nested->url);
   // 0 在 ffmpeg 侧表示 EOF；Read 的错误（<0）原样透传，hls 会按段失败重试。
   // 【必须是 AVERROR_EOF，不能是 0】ffmpeg 的 fill_buffer 只在 read_packet 返回
   // AVERROR_EOF(-541478725) 时置 eof_reached；返回 0 会落进「正常读到 0 字节」分支，
@@ -269,6 +274,7 @@ int CDVDDemuxFFmpeg::NestedIoOpen(AVFormatContext* s, AVIOContext** pb, const ch
     auto entry = std::make_unique<NestedIo>();
     entry->input = input;
     entry->owner = self;
+    entry->url = url ? url : "";
     raw = entry.get();
     std::lock_guard<std::mutex> lock(self->m_nestedMutex);
     self->m_nestedIo.push_back(std::move(entry));
@@ -280,6 +286,9 @@ int CDVDDemuxFFmpeg::NestedIoOpen(AVFormatContext* s, AVIOContext** pb, const ch
   if (!input->Open())
   {
     CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::NestedIoOpen - open failed for {}", RedactUrl(url));
+    // Open 阶段的 4xx（410 等）同样要汇总：hls 对分片 Open 失败只跳过这一段，不汇总就会
+    // 一路跳到清单末尾被当成 EOF。
+    self->NoteFatalStatus(input->GetFatalHttpStatus(), raw->url);
     self->CloseNestedIoIf(raw);
     return AVERROR(EIO);
   }
@@ -437,7 +446,30 @@ bool CDVDDemuxFFmpeg::Aborted()
   if (m_pInput && m_pInput->IsEOF() && !m_pFormatContext)
     return true;
 
+  // issue #104 后续：任一 HTTP 分片/主输入收到致命 4xx（410 等）后立刻让 ffmpeg 中断回调返回 1，
+  // 把 hls 的「失败太多就跳过这一段」循环打断（官方 IjkVideoView 同样是立即 onError）。
+  if (GetFatalError() != 0)
+    return true;
+
   return false;
+}
+
+int CDVDDemuxFFmpeg::GetFatalError() const
+{
+  const int fromSelf = m_fatalHttpStatus.load(std::memory_order_relaxed);
+  if (fromSelf != 0) return fromSelf;
+  return m_pInput ? m_pInput->GetFatalHttpStatus() : 0;
+}
+
+void CDVDDemuxFFmpeg::NoteFatalStatus(int status, std::string const& url)
+{
+  if (status == 0) return;
+  // 字幕旁路的请求（subtitle.m3u8 / .vtt）不算主视频致命：字幕分片由服务端按进度懒生成，
+  // 404/410 只说明这一段还没出（见 HttpInputStream::IsSubtitleVttUrl 的 .vtt 豁免）。
+  if (url.find("subtitle.m3u8") != std::string::npos) return;
+  if (KodiInput::CHttpInputStream::IsSubtitleVttUrl(url)) return;
+  int expected = 0;
+  m_fatalHttpStatus.compare_exchange_strong(expected, status, std::memory_order_relaxed);
 }
 
 // 主清单剥离（issue #48）。转码档 HLS 的字幕 rendition 由服务端按转码进度懒生成：
@@ -497,6 +529,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
   m_speed = DVD_PLAYSPEED_NORMAL;
   m_program = UINT_MAX;
   m_seekToKeyFrame = false;
+  m_fatalHttpStatus.store(0, std::memory_order_relaxed);
 
   const AVIOInterruptCB int_cb = {interrupt_cb, this};
 

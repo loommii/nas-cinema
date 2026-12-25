@@ -511,7 +511,8 @@ namespace FnTv
         // "\uFEFFhttp://…"）会抛 hresult_error；这个工厂跑在播放线程里，异常一旦逃出去就是
         // std::terminate（实测 0xC0000409 / ucrtbase.dll）。这里吞掉并返回 nullptr，
         // 让播放器走正常的「播放：出错」分支。
-        factories.createInputStream = [](const std::string& url) -> std::shared_ptr<IInputStream> {
+        factories.createInputStream = [](const std::string& url,
+                                         int* fatalStatusOut) -> std::shared_ptr<IInputStream> {
             try
             {
                 const bool isLocalFile =
@@ -545,7 +546,13 @@ namespace FnTv
 #endif
 #endif
                 auto s = std::make_shared<KodiInput::CHttpInputStream>(url, opts);
-                if (!s->Open()) { Log("打开 HTTP 流失败"); return nullptr; }
+                if (!s->Open())
+                {
+                    // 先取状态码：s 随失败销毁，首请求即 410（链接失效）只能从这里带出。
+                    if (fatalStatusOut) *fatalStatusOut = s->GetFatalHttpStatus();
+                    Log("打开 HTTP 流失败");
+                    return nullptr;
+                }
                 Log("输入：HTTP（每请求签 Authx）");
                 return s;
             }
@@ -567,13 +574,19 @@ namespace FnTv
         };
 
         factories.createDemuxer = [](const std::shared_ptr<IInputStream>& in,
-                                     const std::function<void(IDemuxer*)>& onOpening) -> std::shared_ptr<IDemuxer> {
+                                     const std::function<void(IDemuxer*)>& onOpening,
+                                     int* fatalStatusOut) -> std::shared_ptr<IDemuxer> {
             try
             {
                 auto d = std::make_shared<CDVDDemuxFFmpeg>();
                 // Open 之前登记：HLS 会在这里同步拉子播放列表，期间 CloseFile 要能 Abort 到它。
                 if (onOpening) onOpening(d.get());
-                if (!d->Open(in, true)) { Log("解封装打开失败"); return nullptr; }
+                if (!d->Open(in, true))
+                {
+                    if (fatalStatusOut) *fatalStatusOut = d->GetFatalError();
+                    Log("解封装打开失败");
+                    return nullptr;
+                }
                 return d;
             }
             catch (std::exception const& e)
