@@ -285,6 +285,12 @@ public:
   // 框外留黑），不是等比 letterbox，也不是裁切。非 0/4/5/6 的值按 0（默认）处理。
   virtual void SetAspectRatio(int officialValue) = 0;
 
+  // ---- 解码方式（硬解 / 软解，issue #103）----
+  // 立即返回，只记录播放层设置：false = 硬解（默认），true = 软解。
+  // `CODEC_FORCE_SOFTWARE` 只在视频流 Open() 时读取，因此调用方须随后按原进度重开播放。
+  // 软解下 HDR 可能出现颜色异常；本接口不负责强制 SDR 映射。
+  virtual void SetDecodingMode(bool forceSoftware) = 0;
+
   virtual IPlaybackCapability& Capability() = 0;
   virtual IDisplayMode& Display() = 0;
 };

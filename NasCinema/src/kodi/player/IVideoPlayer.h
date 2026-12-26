@@ -178,4 +178,8 @@ struct CPlayerOptions
   PlayerSubtitleStart subtitleStart{PlayerSubtitleStart::Default};
   int subtitleStream{-1};
   int audioStream{-1};
+  // 解码方式（issue #103）：true = 强制软解；false = 默认（先试硬解，不可用时按既有链路
+  // 自动回落软解）。由 CVideoPlayer::OpenVideoStream 在创建视频解码器前写进
+  // CDVDStreamInfo::codecOptions，不在桥里另造平行开关。
+  bool forceSoftwareDecode{false};
 };

@@ -268,6 +268,9 @@ namespace FnTv::KodiBridge
             // ---- 画面比例（官方 0/4/5/6）：只记值，几何等可渲染帧再应用 ----
             void SetAspectRatio(int officialValue) override;
 
+            // ---- 解码方式：false = 硬解 / true = 软解；下次建视频解码器时生效 ----
+            void SetDecodingMode(bool forceSoftware) override;
+
             ui::IPlaybackCapability& Capability() override { return m_capability; }
             ui::IDisplayMode& Display() override { return m_display; }
 
@@ -308,6 +311,8 @@ namespace FnTv::KodiBridge
             void SetSessionHeaders(std::vector<std::pair<std::string, std::string>> headers);
             // 当前会话是否云盘直连外链（输入层据此不发本服务端凭据）。
             bool CurrentDirectLink() const;
+            // 当前会话是否强制软解（视频解码器工厂在建解码器前读取）。
+            bool CurrentForceSoftwareDecode() const;
 
             // ---- 快照刷新（只在 worker / 渲染线程调，见文件头）----
             void RefreshInfoFromPlayer();
@@ -371,6 +376,8 @@ namespace FnTv::KodiBridge
             mutable std::mutex m_sessionMutex;
             std::vector<std::pair<std::string, std::string>> m_sessionHeaders;
             bool m_sessionDirectLink{false};
+            // issue #103：false = 硬解（缺省）/ true = 软解；重开与换集都沿用当前片的设置。
+            bool m_sessionForceSoftware{false};
 
             // ---- 画面比例（官方 0 默认 / 4 16:9 / 5 4:3 / 6 21:9）----
             // 只存官方取值：具体 zoom 依赖片源宽高比，必须在打开后按实际内容换算
@@ -789,6 +796,12 @@ namespace FnTv::KodiBridge
             return m_sessionDirectLink;
         }
 
+        bool UiPlaybackBridge::CurrentForceSoftwareDecode() const
+        {
+            std::lock_guard<std::mutex> lock(m_sessionMutex);
+            return m_sessionForceSoftware;
+        }
+
         // 工厂只捕获 `this`：每次创建输入流时读当前会话头。
         // 之前把 headers 按值捕获进 lambda，而 CVideoPlayer 只在第一次 Open 时构造，
         // 于是换账号/重登录后的 token 永远送不进去 —— 恒 401，必须重启进程（代码评审 P0-1）。
@@ -1045,6 +1058,9 @@ namespace FnTv::KodiBridge
                                             : PlayerSubtitleStart::Default;
                 options.subtitleStream = subtitleStream;
                 options.audioStream = audioStream;
+                // issue #103：解码方式作为本次会话的打开参数下发，由 Kodi 播放层在
+                // OpenVideoStream 里写进 CDVDStreamInfo::codecOptions。
+                options.forceSoftwareDecode = CurrentForceSoftwareDecode();
                 ok = m_player && m_player->OpenFile(url, options);
             }
             catch (winrt::hresult_error const& e)
@@ -1454,6 +1470,16 @@ namespace FnTv::KodiBridge
             Log("bridge: SetAspectRatio(%d) 已记录，等可渲染帧应用", officialValue);
             // 播放中改（用户在设置页点了另一项）：不必等下一次 open，本帧之后就会生效。
             // 这里不能直接调播放器 —— 几何走渲染线程（与 RenderVideo 同一条路径）。
+        }
+
+        void UiPlaybackBridge::SetDecodingMode(bool forceSoftware)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_sessionMutex);
+                m_sessionForceSoftware = forceSoftware;
+            }
+            Log("bridge: SetDecodingMode(%s) 已记录；须重开视频流后生效",
+                forceSoftware ? "软解" : "硬解");
         }
 
         void UiPlaybackBridge::ApplyPendingAspectRatio()

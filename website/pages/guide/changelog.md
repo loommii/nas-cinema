@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.0.0 {#v1-7-0-0}
+
+*2026-12-26* · [Download NasCinema-1.7.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.0.0/NasCinema-1.7.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.0.0)
+
+You can now choose the decoding mode in the player settings.
+
+Open Settings → Decoding mode from the player menu to pick Hardware or Software. Hardware is the default — efficient and low-power; Software works with more video formats and is handy when hardware playback misbehaves. Switching restarts playback from where you were, so you don't lose your place. The choice is remembered per video, and the playback info panel shows whether hardware or software decoding is in use.
+
+Also fixed: 10-bit videos decoded in software could turn green and nearly freeze.
+
+Upgrade: install directly from 1.6.2.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.6.2.0 {#v1-6-2-0}
 
 *2026-12-25* · [Download NasCinema-1.6.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.2.0/NasCinema-1.6.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.2.0)

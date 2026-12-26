@@ -7,7 +7,9 @@
 //   3. CDVDOverlayContainer（字幕 overlay）不移植：ProcessOverlays 变空实现，字幕相关成员保留接口。
 //   4. m_processInfo.GetVideoBufferManager().ReleasePools() 去掉：buffer 池归 codec/buffer 模块
 //      （CProcessInfo 里也没有 CVideoBufferManager，见 ProcessInfo.h 顶部）。
-//   5. hint.codecOptions / CODEC_ALLOW_FALLBACK 去掉：contracts 的 CDVDStreamInfo 没有 codecOptions。
+//   5. hint.codecOptions 的 CODEC_FORCE_SOFTWARE 由 CVideoPlayer::OpenVideoStream 按
+//      CPlayerOptions.forceSoftwareDecode 置入（issue #103）；
+//      OpenStream 不设 CODEC_ALLOW_FALLBACK（本仓库硬解链恒允许回落，见 DVDVideoCodecFFmpeg.cpp）。
 //   6. hint.codec_tag 判断去掉（contracts 的 CDVDStreamInfo 没有 codec_tag）：H264 一律要求 extradata。
 //   7. CDVDDemuxUtils::FreeDemuxPacket 不变（platform/DemuxPacketUtils.cpp 已实现）。
 //   8. CLog::Log 的 {} 占位符改用 LogF（平台层 Log 是 printf 风格，见 platform/KodiLog.h）。

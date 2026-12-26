@@ -17,9 +17,13 @@
 //   8. CJobQueue（outboundEvents）去掉，回调直接在播放线程同步发（没有 Kodi GUI 线程要保护）。
 //   9. CLog::Log 的 {} 占位符改用 LogF（平台层 Log 是 printf 风格）。
 //  10. 日志里的 URL 只打 '?' 之前的部分：Authx 签名在 query 里，不能落盘（AGENTS.md 规则 8c/8d）。
+//  11. 解码方式（issue #103）：OpenVideoStream 按 CPlayerOptions.forceSoftwareDecode 给
+//      hint.codecOptions 置/清 CODEC_FORCE_SOFTWARE（上游由设置项的「允许硬解」决定，
+//      本仓库没有设置页，改由播放页选项传入）。
 
 #include "kodi/player/VideoPlayer.h"
 
+#include "kodi/codec/DVDCodecs.h"
 #include "kodi/player/VideoPlayerAudio.h"
 #include "kodi/player/VideoPlayerSubtitle.h"
 #include "kodi/player/subtitles/hls/HlsSubtitleSource.h"
@@ -2762,6 +2766,16 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
 {
   if (hint.flags & AV_DISPOSITION_ATTACHED_PIC)
     return false;
+
+  // 解码方式（issue #103）：CODEC_FORCE_SOFTWARE 只在视频流 Open 时读取。
+  // 硬解档清掉该位，恢复「先试硬解、不可用自动回落」的默认行为。
+  if (m_playerOptions.forceSoftwareDecode)
+    hint.codecOptions |= CODEC_FORCE_SOFTWARE;
+  else
+    hint.codecOptions &= ~CODEC_FORCE_SOFTWARE;
+  CLog::LogF(LOGINFO, "OpenVideoStream: forceSoftwareDecode={} codecOptions=0x{:x}",
+             m_playerOptions.forceSoftwareDecode ? 1 : 0,
+             static_cast<unsigned>(hint.codecOptions));
 
   // 按片源帧率挑显示模式。播放层只算出帧率并请求切换；
   // 「挑哪个模式」由注入的 chooseResolution（render/Resolution）决定，切模式由窗口系统执行。

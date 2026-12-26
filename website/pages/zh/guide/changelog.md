@@ -4,6 +4,18 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.0.0 {#v1-7-0-0}
+
+*2026-12-26* · [下载 NasCinema-1.7.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.0.0/NasCinema-1.7.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.0.0)
+
+播放页的设置里现在可以手动选择解码方式了。
+
+在播放页按菜单进入「设置 → 解码方式」，有「硬解」和「软解」两项：硬解效率高、功耗低，是默认选择；软解兼容更多视频格式，遇到硬解播放不正常时可以用它。切换后会从当前进度继续播放，不需要重新找位置；选择会按视频记住，下次再播同一部片仍然生效，播放信息面板里也会显示当前是硬解还是软解。
+
+另外，软解播放 10-bit 视频时画面发绿、几乎不动的问题也修好了。
+
+升级：直接从 1.6.2.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.6.2.0 {#v1-6-2-0}
 
 *2026-12-25* · [下载 NasCinema-1.6.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.6.2.0/NasCinema-1.6.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.6.2.0)

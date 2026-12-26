@@ -994,6 +994,23 @@ public:
     m_info.durationMs = m_openDurationMs;
     m_info.hasVideo = true;
     m_info.hasAudio = true;
+    // issue #103：按当前会话标志模拟硬解/软解；硬解不可用时自动回落软解（真机 DXVA 同形）。
+    // 延迟 AVStarted 时还要保留旧解码器快照：真桥 OpenFile 返回的 Playing 早于新视频解码器创建，
+    // MediaInfo 在 OnPlaybackReady 之前读到的仍是上一会话的 hwDecode（实机软解误判失败的根因）。
+    const bool newHwDecode = !m_forceSoftwareDecode && m_hardDecodeAvailable;
+    const std::string newVideoDecoder = newHwDecode ? "d3d11va" : "ff-hevc";
+    if (!m_deferAVStarted)
+    {
+      m_media.hwDecode = newHwDecode;
+      m_media.videoDecoder = newVideoDecoder;
+      m_mediaDecodePending = false;
+    }
+    else
+    {
+      m_mediaDecodePending = true;
+      m_pendingHwDecode = newHwDecode;
+      m_pendingVideoDecoder = newVideoDecoder;
+    }
     // 夹具：默认 open 当下就报 AVStarted（旧行为）；`SetDeferAVStarted(true)` 时不报，
     // 模拟真桥「OpenFile 返回 → 解封装探测/起播同步 → 才 AVStarted」的窗口（加载转圈用例）。
     m_avStartedPending = m_deferAVStarted;
@@ -1006,6 +1023,12 @@ public:
   void FireAVStarted()
   {
     m_avStartedPending = false;
+    if (m_mediaDecodePending)
+    {
+      m_media.hwDecode = m_pendingHwDecode;
+      m_media.videoDecoder = m_pendingVideoDecoder;
+      m_mediaDecodePending = false;
+    }
     if (m_observer) m_observer->OnAVStarted();
   }
   bool AVStartedPending() const { return m_avStartedPending; }
@@ -1192,6 +1215,13 @@ public:
     m_log.push_back("aspect:" + std::to_string(value));
     m_lastAspectRatio = value;
   }
+  void SetDecodingMode(bool forceSoftware) override
+  {
+    m_log.push_back(std::string("decode:") + (forceSoftware ? "1" : "0"));
+    m_forceSoftwareDecode = forceSoftware;
+  }
+  void SetHardDecodeAvailable(bool available) { m_hardDecodeAvailable = available; }
+  bool LastForceSoftwareDecode() const { return m_forceSoftwareDecode; }
   void SeekTo(int64_t positionMs) override
   {
     m_log.push_back("seek");
@@ -1342,6 +1372,12 @@ private:
   int m_lastAudioIndex = -2;
   // 画面比例夹具状态（SetAspectRatio 的记录位；-1 = 还没收到过）
   int m_lastAspectRatio = -1;
+  // 解码方式夹具状态（issue #103）：SetDecodingMode 为最近一次请求，硬解不可用模拟自动回落。
+  bool m_forceSoftwareDecode = false;
+  bool m_hardDecodeAvailable = true;
+  bool m_mediaDecodePending = false;
+  bool m_pendingHwDecode = true;
+  std::string m_pendingVideoDecoder = "d3d11va";
   // 加载转圈夹具：延迟 AVStarted（见 SetDeferAVStarted）与是否已报过。
   bool m_deferAVStarted = false;
   bool m_avStartedPending = false;
@@ -2534,8 +2570,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.6.2.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.6.2.0"; }
+  // 值与清单当前版本一致（1.7.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.7.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -4687,7 +4723,94 @@ int main()
   }
   TapKey(host, input, Key::DPadLeft);
   Settle(host, input, drawContext, context.Get(), target);
-  Check(host.Focus().FocusedId() == "player-set-2", "关浮层后焦点回播放信息项");
+  Check(host.Focus().FocusedId() == "player-set-3",
+        "关浮层后焦点落最近可用项（解码方式）");
+
+  // 解码方式（issue #103）：第 4 项可聚焦，硬解/软解可切换且保进度重开；
+  // 选硬解回落软解时按实际值回填并回左列，偏好保持原档位。
+  Check(host.Focus().FocusedId() == "player-set-3", "解码方式：电影设置页第 4 项可聚焦");
+  TapKey(host, input, Key::DPadRight);
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(host.Focus().FocusedId().rfind("player-decode-", 0) == 0,
+        "解码方式：RIGHT 进入硬解/软解右栏");
+  host.Focus().SetFocusById("player-decode-1");
+  Settle(host, input, drawContext, context.Get(), target);
+  bridge.AdvanceTo(725000);
+  Step(host, input);
+  {
+    // 复现实机时序（issue #103）：OpenFile 返回就报 Playing，但视频解码器尚未创建，
+    // MediaInfo 仍是上一会话的硬解。延迟 AVStarted，确认就绪前不误判失败。
+    bridge.SetDeferAVStarted(true);
+    const auto opensBefore =
+        std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    const auto opensAfter =
+        std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+    Check(opensAfter == opensBefore + 1, "解码方式：切换会保进度重开（非热切）");
+    Check(bridge.LastStart() >= 724000 && bridge.LastStart() <= 727000,
+          "解码方式：重开起点保留当前播放进度");
+    // 新会话已报 Playing 但 AVStarted 还没来：旧解码器快照无效，不能立刻判失败。
+    const std::string pending = playerProbe->DebugState();
+    Check(pending.find(" decodebusy=1 ") != std::string::npos &&
+              pending.find(" decodepref=0 ") != std::string::npos,
+          "解码方式：AVStarted 前保持切换中、偏好未落盘");
+    Check(!host.ToastVisible() || host.CurrentToast() != L"切换为软解失败",
+          "解码方式：就绪前不误判「切换为软解失败」");
+    // 就绪回执（AVStarted）到达后才按新解码器判档位。
+    bridge.FireAVStarted();
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find(" decode=1 ") != std::string::npos &&
+              playerProbe->DebugState().find(" decodepref=1 ") != std::string::npos &&
+              playerProbe->DebugState().find(" decodebusy=0 ") != std::string::npos,
+          "解码方式：硬解→软解成功，选中态与偏好均落软解");
+    Check(host.ToastVisible() && host.CurrentToast() == L"切换为软解成功",
+          "解码方式：软解成功 Toast");
+    std::string storedDecode;
+    services.Storage().GetString("player_decode_test-movie", storedDecode);
+    Check(storedDecode == "1", "解码方式：按视频 guid 落盘 player_decode_test-movie=1");
+  }
+  // 后续用例走即时 AVStarted（与旧夹具一致）；延迟窗口只在本段验证。
+  bridge.SetDeferAVStarted(false);
+  // 模拟硬解协商失败自动回落软解：失败不覆盖偏好，焦点回左列 tile。
+  bridge.SetHardDecodeAvailable(false);
+  host.Focus().SetFocusById("player-decode-0");
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::Enter);
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(playerProbe->DebugState().find(" decode=1 ") != std::string::npos &&
+            playerProbe->DebugState().find(" decodepref=1 ") != std::string::npos &&
+            playerProbe->DebugState().find(" decodebusy=0 ") != std::string::npos,
+        "解码方式：切硬解回落软解时按实际值回填，偏好保留软解");
+  Check(host.Focus().FocusedId() == "player-set-3",
+        "解码方式：切换失败焦点回左列「解码方式」tile");
+  Check(bridge.LastForceSoftwareDecode(), "解码方式：失败后桥恢复原偏好（软解）");
+  Check(host.CurrentToast() == L"切换为硬解失败", "解码方式：硬解失败 Toast");
+  {
+    std::string storedDecode;
+    services.Storage().GetString("player_decode_test-movie", storedDecode);
+    Check(storedDecode == "1", "解码方式：失败不覆盖已落盘偏好");
+  }
+  // 硬解可用时再切回硬解：成功并恢复默认档，避免影响后续用例。
+  bridge.SetHardDecodeAvailable(true);
+  host.Focus().SetFocusById("player-decode-0");
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::Enter);
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(playerProbe->DebugState().find(" decode=0 ") != std::string::npos &&
+            playerProbe->DebugState().find(" decodepref=0 ") != std::string::npos &&
+            playerProbe->DebugState().find(" decodebusy=0 ") != std::string::npos,
+        "解码方式：软解→硬解成功，选中态与偏好回硬解");
+  Check(!bridge.LastForceSoftwareDecode(), "解码方式：硬解成功桥标志为 false");
+  Check(host.CurrentToast() == L"切换为硬解成功", "解码方式：硬解成功 Toast");
+  {
+    std::string storedDecode;
+    services.Storage().GetString("player_decode_test-movie", storedDecode);
+    Check(storedDecode == "0", "解码方式：硬解成功落盘 player_decode_test-movie=0");
+  }
+  // 复位到播放信息 tile，保持后续 UP 导航用例的起点不变。
+  host.Focus().SetFocusById("player-set-2");
+  Settle(host, input, drawContext, context.Get(), target);
   // 内容 → UP：先按几何回到上面的「画面比例」tile（官方 FocusFinder 同行为 ——
   // 两个 tile 都可聚焦时先落最近的那个），再 UP 才回 tab 条；tab 条 → UP 收抽屉、
   // 焦点回 seekbar（`Ma0.n` case 0）。
