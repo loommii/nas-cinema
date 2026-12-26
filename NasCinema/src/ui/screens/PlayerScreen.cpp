@@ -395,6 +395,17 @@ public:
       }
     }
     ctx.playback.SetAspectRatio(m_aspectRatio);
+    // 解码方式按视频 guid 记忆（issue #103；官方 `VideoPlayEntity.decoder`：缺省/0 = 硬解、1 = 软解）。
+    // 每次进会话都重读并同步给桥；真正的 codecOptions 在下次 CreateVideoCodec 前读取。
+    m_decodePreferenceSoft = false;
+    m_decodeSwitchPending = false;
+    m_decodeSwitchTargetSoft = false;
+    {
+      std::string stored;
+      if (ctx.services.Storage().GetString("player_decode_" + m_guid, stored))
+        m_decodePreferenceSoft = stored == "1";
+    }
+    ctx.playback.SetDecodingMode(m_decodePreferenceSoft);
     // 字幕样式：字号与距底是**全局**（官方 `VideoGlobalEntity.subtitleFontScale` /
     // `.subtitleMargin`），偏移**按片**（`VideoPlayEntity.subtitleOffset`）。每次进会话
     // 都重读再下发；桥会缓存，并在每次 OpenFile 之后自动重放（换档/换集不丢）。
@@ -2192,9 +2203,10 @@ public:
       }
     }
 
-    // 播放信息面板：1 Hz 取一次播放层快照（缓冲时长每秒都在变，没必要每帧读锁）。
-    // 只在面板可见或设置页停在「播放信息」时取，其余时间不进桥。
-    if ((m_infoPanel || (m_drawerOpen && m_drawerTab == TabPage::Settings && m_settingsTile == 2)) &&
+    // 播放信息面板 / 解码方式页：1 Hz 取一次播放层快照（缓冲时长每秒都在变，没必要每帧读锁）。
+    if ((m_infoPanel ||
+         (m_drawerOpen && m_drawerTab == TabPage::Settings &&
+          (m_settingsTile == 2 || m_settingsTile == 3))) &&
         m_nowSeconds - m_infoTickAt >= 1.0)
     {
       m_infoTickAt = m_nowSeconds;
@@ -2205,6 +2217,8 @@ public:
         m_mediaInfoValid = true;
       }
     }
+    // 解码切换的结果由会话就绪事件（OnPlaybackReady / AVStarted）驱动，不跟 1 Hz 刷新节奏走。
+    if (m_decodeSwitchPending) EvaluateDecodingSwitch(ctx);
 
     // 转码统计：面板可见 + 转码会话时，打开即取一次、之后每 30 秒重发。
     if (m_infoPanel && m_transcodeSession && !m_record.playLink.empty() &&
@@ -3204,11 +3218,10 @@ public:
   // 右栏在「自动连播」下方多出「跳过片头片尾」提示 + 两行设置入口（issue #86）。
   bool ShowTitleTrailer() const { return m_playType == "Episode" && m_hasPlayConfig; }
 
-  // 已接的设置项：连播（0，仅 Episode/Video 可见）、画面比例（1）、播放信息（2）。
+  // 已接的设置项：连播（0，仅 Episode/Video 可见）、画面比例（1）、播放信息（2）、解码方式（3）。
   // 「连播」的运行行为已有（结束页「下个视频」按钮 + 3 秒倒计时自动下一集），
-  // 缺的只是这里右栏的设置 UI（自动连播开关 / 片头片尾）。
-  // 其余项按官方禁用色画、不注册焦点。
-  static bool SettingsRowEnabled(int index) { return index <= 2; }
+  // 缺的只是这里右栏的设置 UI（自动连播开关 / 片头片尾）；「高级」仍按官方禁用色画、不注册焦点。
+  static bool SettingsRowEnabled(int index) { return index <= 3; }
 
   // 进设置 tab 的默认 tile（官方 `C0722aR.Q()` 的 `r0`）：连播可见时落 0（连播），
   // 否则落「画面比例」（`aR.2.smali:410`、`:538`）。
@@ -3225,6 +3238,19 @@ public:
   static std::string AspectItemId(int index)
   {
     return "player-aspect-" + std::to_string(index);
+  }
+
+  static std::string DecodeItemId(int index)
+  {
+    return "player-decode-" + std::to_string(index);
+  }
+
+  // 选中态优先取播放层实际生效值（官方优先 `isVideoDecoder()`），但只有会话就绪后
+  // 的快照才算数——重建期间读到的可能是上一会话的解码器；未就绪回落偏好。
+  bool DecodingSelectionSoft() const
+  {
+    if (m_mediaInfoValid && m_mediaReady) return !m_mediaInfo.hwDecode;
+    return m_decodePreferenceSoft;
   }
 
   void LayoutSettingsList()
@@ -3300,6 +3326,14 @@ public:
       AddDrawerItem("player-info-switch-close", 520.0f, 96.0f + (kDrawerItemH + kDrawerItemGap),
                     1320.0f, kDrawerItemH, [this]() { SelectInfoPanel(false); });
     }
+    if (m_settingsTile == 3)
+    {
+      // 解码方式（issue #103）：与画面比例同宽的右栏列表，顺序固定「硬解 → 软解」。
+      AddDrawerItem(DecodeItemId(0), 520.0f, 40.0f, 1320.0f, kDrawerItemH,
+                    [this]() { SelectDecodingMode(false); });
+      AddDrawerItem(DecodeItemId(1), 520.0f, 40.0f + (kDrawerItemH + kDrawerItemGap), 1320.0f,
+                    kDrawerItemH, [this]() { SelectDecodingMode(true); });
+    }
   }
 
   // 自动连播开关（官方 `PlayerAutoSwitchModel`：开启 / 关闭，选中写 `VideoPlayEntity.autoNext`，
@@ -3333,6 +3367,70 @@ public:
                                                   std::to_string(value));
     Host().Context().playback.SetAspectRatio(value);
     FnTv::Log("UI 播放：画面比例 -> %d（已落盘 player_aspect_%s）", value, m_guid.c_str());
+  }
+
+  // 解码方式（issue #103）：CODEC_FORCE_SOFTWARE 只在视频流 Open() 读取，因此不是热切；
+  // 先记目标并更新桥标志，再按当前位置整体重开（与官方 rePlay 同形态）。
+  void SelectDecodingMode(bool forceSoftware)
+  {
+    if (m_decodeSwitchPending) return;
+    if (DecodingSelectionSoft() == forceSoftware) return;
+    m_decodeSwitchPending = true;
+    m_decodeSwitchTargetSoft = forceSoftware;
+    Host().Context().playback.SetDecodingMode(forceSoftware);
+    const int64_t keepMs = std::max<int64_t>(0, m_positionMs);
+    FnTv::Log("UI 播放：切换解码方式 -> %s，保进度 %lld ms 重开",
+              forceSoftware ? "软解" : "硬解", static_cast<long long>(keepMs));
+    PrepareReopen(keepMs);
+    Host().Context().playback.CloseAsync();
+    ReopenManagedPlayback(keepMs);
+    if (m_state == PlaybackState::Error || !m_error.empty()) FinishDecodingSwitch(false);
+  }
+
+  void FinishDecodingSwitch(bool success)
+  {
+    const bool targetSoft = m_decodeSwitchTargetSoft;
+    const bool actualSoft = m_mediaInfoValid ? !m_mediaInfo.hwDecode : targetSoft;
+    m_decodeSwitchPending = false;
+    if (success)
+    {
+      m_decodePreferenceSoft = targetSoft;
+      Host().Context().services.Storage().SetString("player_decode_" + m_guid,
+                                                    targetSoft ? "1" : "0");
+      Host().ShowToast(targetSoft ? L"切换为软解成功" : L"切换为硬解成功");
+      FnTv::Log("UI 播放：解码方式 -> %s（实际=%s，已落盘 player_decode_%s）",
+                targetSoft ? "软解" : "硬解", actualSoft ? "软解" : "硬解", m_guid.c_str());
+      return;
+    }
+    // 失败不覆盖偏好；把桥也恢复到原偏好，避免后续重开继续沿用失败的本次尝试。
+    Host().Context().playback.SetDecodingMode(m_decodePreferenceSoft);
+    Host().ShowToast(targetSoft ? L"切换为软解失败" : L"切换为硬解失败");
+    if (m_drawerOpen) Host().Focus().SetFocusById("player-set-3");
+    FnTv::Log("UI 播放：解码方式切换失败（目标=%s，实际=%s，保留偏好=%s）",
+              targetSoft ? "软解" : "硬解", actualSoft ? "软解" : "硬解",
+              m_decodePreferenceSoft ? "软解" : "硬解");
+  }
+
+  void EvaluateDecodingSwitch(ScreenContext& ctx)
+  {
+    if (!m_decodeSwitchPending) return;
+    // 重开失败走错误页（桥只回调 OnError，`m_state` 不一定是 Error）；此时清掉 pending，
+    // 否则 decodebusy 永久为 1、后续切档全被挡住。
+    if (m_state == PlaybackState::Error || !m_error.empty())
+    {
+      FinishDecodingSwitch(false);
+      return;
+    }
+    // 就绪边界是 OnPlaybackReady（AVStarted）：CVideoPlayer::OpenFile() 一返回就报 Playing，
+    // 此时新视频解码器还没创建，CProcessInfo 里仍是上一会话的档位（issue #103 实机
+    // 切软解立刻误报「切换为软解失败」的根因）。就绪后直接取一次最新快照判实际解码器。
+    if (!m_mediaReady) return;
+    PlaybackMediaInfo media;
+    if (!ctx.playback.MediaInfo(media)) return;  // 渲染锁忙：下一帧再取
+    m_mediaInfo = media;
+    m_mediaInfoValid = true;
+    m_infoTickAt = m_nowSeconds;
+    FinishDecodingSwitch((!media.hwDecode) == m_decodeSwitchTargetSoft);
   }
 
   // ---------------- issue #86：跳过片头片尾时长设置（官方 `TitleTrailerSettingDialog`）----------------
@@ -5622,7 +5720,7 @@ public:
     case TabPage::Speed: RenderSpeedList(dc); break;
     case TabPage::Resolution: RenderQualityPage(dc, tm); break;
     case TabPage::Episode: RenderEpisodeGrid(dc); break;
-    case TabPage::Settings: RenderSettingsList(dc); break;
+    case TabPage::Settings: RenderSettingsList(dc, tm); break;
     case TabPage::Subtitle: RenderSubtitlePage(dc, tm); break;
     case TabPage::Audio: RenderAudioPage(dc, tm); break;
     default: RenderUnavailable(dc); break;
@@ -5898,7 +5996,7 @@ public:
     }
   }
 
-  void RenderSettingsList(IDrawContext& dc)
+  void RenderSettingsList(IDrawContext& dc, TextMetrics& tm)
   {
     const wchar_t* labels[] = {L"连播", L"画面比例", L"播放信息", L"解码方式", L"高级"};
     const bool showTitleTrailer = ShowTitleTrailer();
@@ -5936,6 +6034,7 @@ public:
     if (m_settingsTile == 1) RenderAspectList(dc, rect);
     else if (m_settingsTile == 0) RenderAutoNextList(dc, rect, showTitleTrailer);
     else if (m_settingsTile == 2) RenderInfoSwitchList(dc, rect);
+    else if (m_settingsTile == 3) RenderDecodeList(dc, tm, rect);
   }
 
   // 播放信息页（官方 `fragment_play_setting.xml` 的 `video_info_group`）：
@@ -5990,6 +6089,36 @@ public:
                focused ? style::textTitleFix : (selected ? kBrandDefault : style::textTitle),
                400.0f, HAlign::Left, VAlign::Middle);
       dc.DrawText(AspectLabel(i), Rect{r.x + 88.0f, r.y, r.w - 124.0f, r.h}, title);
+    }
+  }
+
+  // 右栏「解码方式」：官方 `PlayerDecodingMode` 两档 + `TrimListTile` 的 trailing 说明。
+  // 选中态优先取实际解码器，快照未就绪才回落按片偏好。
+  void RenderDecodeList(IDrawContext& dc, TextMetrics& tm, int start)
+  {
+    static const wchar_t* kTitles[2] = {L"硬解", L"软解"};
+    static const wchar_t* kTips[2] = {L"效率高，功耗低，推荐选择", L"兼容更多视频格式"};
+    const bool selectionSoft = DecodingSelectionSoft();
+    for (int i = 0; i < 2; ++i)
+    {
+      if (start + i >= static_cast<int>(m_drawerItemRects.size())) break;
+      const Rect& r = m_drawerItemRects[static_cast<size_t>(start + i)];
+      const std::string id = DecodeItemId(i);
+      const bool focused = Host().Focus().IsFocused(id);
+      const bool selected = (i == 1) == selectionSoft;
+      dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      if (selected)
+      {
+        IconStyle is{28.0f, focused ? style::textTitleFix : kBrandDefault};
+        dc.DrawIcon(kIconCheck, Rect{r.x + 36.0f, r.y + (r.h - 32.0f) * 0.5f, 32.0f, 32.0f}, is);
+      }
+      TextStyle title =
+          Text(28.0f,
+               focused ? style::textTitleFix : (selected ? kBrandDefault : style::textTitle),
+               400.0f, HAlign::Left, VAlign::Middle);
+      TextStyle desc = Text(24.0f, focused ? style::textDescFix : style::textDesc, 400.0f,
+                            HAlign::Left, VAlign::Middle);
+      DrawListTileTexts(tm, dc, r, kTitles[i], title, kTips[i], desc);
     }
   }
 
@@ -7235,6 +7364,9 @@ public:
            " audiosel=" + std::to_string(m_audioSelected) +
            " audiobusy=" + (m_audioBusy ? "1" : "0") +
            " aspect=" + std::to_string(m_aspectRatio) +
+           " decode=" + std::to_string(DecodingSelectionSoft() ? 1 : 0) +
+           " decodepref=" + std::to_string(m_decodePreferenceSoft ? 1 : 0) +
+           " decodebusy=" + (m_decodeSwitchPending ? "1" : "0") +
            " settile=" + std::to_string(m_settingsTile) +
            " autonextoff=" + (m_autoNext ? "0" : "1") +
            " haspc=" + (m_hasPlayConfig ? "1" : "0") +
@@ -8108,6 +8240,10 @@ private:
   bool m_audioBusy = false;  // 转码会话切换音轨的请求在途（防连按）
   // 画面比例：官方取值（0 默认 / 4 16:9 / 5 4:3 / 6 21:9），按视频 guid 存 LocalState。
   int m_aspectRatio = 0;
+  // 解码方式（issue #103）：按视频 guid 存 `player_decode_<guid>`，0 = 硬解 / 1 = 软解，缺省硬解。
+  bool m_decodePreferenceSoft = false;
+  bool m_decodeSwitchPending = false;
+  bool m_decodeSwitchTargetSoft = false;
   // 自动连播开关（官方 `VideoPlayEntity.autoNext`）：按视频 guid 存，缺省开。
   bool m_autoNext = true;
   // 设置页右栏当前显示的 tile（逻辑下标 0..4；焦点驱动，官方 `YQ`）。

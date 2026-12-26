@@ -24,6 +24,7 @@
 #include "kodi/contracts/VideoPicture.h"
 #include "kodi/contracts/VideoRenderer.h"
 #include "kodi/bridge/PlayerEventRelay.h"
+#include "kodi/codec/DVDCodecs.h"
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/TimeUtils.h"
 #include "kodi/player/PlayerFactory.h"
@@ -209,12 +210,60 @@ void CDVDStreamInfo::Clear()
 
 void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
 {
-  *this = right;
-  if (!withextradata)
+  if (this == &right) return;
+
+  codec = right.codec;
+  type = right.type;
+  uniqueId = right.uniqueId;
+  demuxerId = right.demuxerId;
+  source = right.source;
+  flags = right.flags;
+  filename = right.filename;
+  dvd = right.dvd;
+
+  if (withextradata && right.extradata && right.extradataSize > 0)
+  {
+    extradataSize = right.extradataSize;
+    extradata = std::shared_ptr<uint8_t[]>(new uint8_t[static_cast<size_t>(extradataSize)]());
+    std::memcpy(extradata.get(), right.extradata.get(), static_cast<size_t>(extradataSize));
+  }
+  else
   {
     extradata.reset();
     extradataSize = 0;
   }
+
+  fpsscale = right.fpsscale;
+  fpsrate = right.fpsrate;
+  interlaced = right.interlaced;
+  height = right.height;
+  width = right.width;
+  aspect = right.aspect;
+  stills = right.stills;
+  level = right.level;
+  profile = right.profile;
+  ptsinvalid = right.ptsinvalid;
+  forced_aspect = right.forced_aspect;
+  orientation = right.orientation;
+  bitsperpixel = right.bitsperpixel;
+  bitdepth = right.bitdepth;
+  vfr = right.vfr;
+  codecOptions = right.codecOptions;
+  hdrType = right.hdrType;
+  colorSpace = right.colorSpace;
+  colorRange = right.colorRange;
+  colorPrimaries = right.colorPrimaries;
+  colorTransferCharacteristic = right.colorTransferCharacteristic;
+  masteringMetadata = right.masteringMetadata;
+  contentLightMetadata = right.contentLightMetadata;
+  stereo_mode = right.stereo_mode;
+
+  channels = right.channels;
+  samplerate = right.samplerate;
+  blockalign = right.blockalign;
+  bitrate = right.bitrate;
+  bitspersample = right.bitspersample;
+  channellayout = right.channellayout;
 }
 
 void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
@@ -611,8 +660,9 @@ struct CPlayerHarness
   CVideoPlayer* player = nullptr;
   int demuxFailFatal = 0; // 非 0 = 解封装工厂按该 HTTP 状态失败（模拟首片 410）
   int inputFailFatal = 0; // 非 0 = 输入流工厂按该 HTTP 状态失败（模拟首请求即 410）
+  std::atomic<int> lastCodecOptions{-1}; // 最近一次创建视频解码器时的 hint.codecOptions
 
-  void Open(const char* url)
+  void Open(const char* url, CPlayerOptions options = CPlayerOptions())
   {
     PlayerFactories factories;
     factories.createInputStream = [this](const std::string& u, int* fatalStatusOut) -> std::shared_ptr<IInputStream> {
@@ -633,7 +683,8 @@ struct CPlayerHarness
       }
       return std::make_shared<CStubDemuxer>(in);
     };
-    factories.createVideoCodec = [](CDVDStreamInfo&, CProcessInfo&) {
+    factories.createVideoCodec = [this](CDVDStreamInfo& hint, CProcessInfo&) {
+      lastCodecOptions.store(hint.codecOptions);
       return std::unique_ptr<IVideoCodec>(new CStubVideoCodec());
     };
     auto* renderManager = new CStubRenderManager();
@@ -644,7 +695,7 @@ struct CPlayerHarness
     // 音频模块（t9）还没接：不给 createAudioPlayer，播放器应走「没有音频流」分支
 
     player = new CVideoPlayer(callback, std::move(factories));
-    player->OpenFile(url, CPlayerOptions());
+    player->OpenFile(url, options);
   }
 
   void Close()
@@ -758,6 +809,30 @@ int main()
     Check(!h.player->IsPlaying(), "CloseFile 后播放线程已停止");
     Check(closeMs < 3000, "CloseFile 在 3 秒内返回（队列/线程都被打断）");
     Check(h.callback.stopped.load() == 1, "CloseFile 触发 OnPlayBackStopped");
+  }
+
+  // ---------------------------------------------------------------- 场景 1b：解码方式（issue #103）
+  // OpenVideoStream 按 CPlayerOptions.forceSoftwareDecode 给 CDVDStreamInfo::codecOptions
+  // 置/清 CODEC_FORCE_SOFTWARE，解码器工厂拿到的 hint 必须带着目标位。
+  {
+    CPlayerHarness h;
+    CPlayerOptions options;
+    options.forceSoftwareDecode = true;
+    h.Open("http://192.168.1.10/media/range?id=stub-soft-decode", options);
+    Check(WaitFor([&] { return h.lastCodecOptions.load() >= 0; }, 5000ms),
+          "软解：进入创建视频解码器");
+    Check((h.lastCodecOptions.load() & CODEC_FORCE_SOFTWARE) != 0,
+          "软解：hint.codecOptions 带 CODEC_FORCE_SOFTWARE");
+    h.Close();
+  }
+  {
+    CPlayerHarness h;
+    h.Open("http://192.168.1.10/media/range?id=stub-hard-decode");
+    Check(WaitFor([&] { return h.lastCodecOptions.load() >= 0; }, 5000ms),
+          "硬解：进入创建视频解码器");
+    Check((h.lastCodecOptions.load() & CODEC_FORCE_SOFTWARE) == 0,
+          "硬解：hint.codecOptions 不带 CODEC_FORCE_SOFTWARE（走默认自动选择）");
+    h.Close();
   }
 
   // ---------------------------------------------------------------- 场景 2：播到 EOF

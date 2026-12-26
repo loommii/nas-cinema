@@ -123,7 +123,11 @@ void CropSource(CRect& src, CRect& dst, const CRect& target, UINT rotation)
   dst.y2 = std::ceil(dst.y2);
 }
 
-// 逐行拷贝（Kodi 的 copy_plane 是 SSE2 版，语义相同）
+// 逐行拷贝（Kodi 的 copy_plane / memcpy_aligned 是 SSE2 版，语义相同）。
+// P010/P016 的 16bit 容器要求 10bit/12bit 样本左对齐（值 << 6）：软解 yuv420p10le 的
+// 样本只有低 10 位有效，直接放进 P010 纹理会被 VideoProcessor 当成 <<6 后的值，
+// 结果亮度/色度只剩最低几位 —— 画面变绿且几乎不动（issue #103 软解实机现象）。
+// 对应上游 memcpy_aligned(bpp != 0 && bpp != 16) 的 xmm << (16 - bpp)。
 void CopyPlane(const uint8_t* src,
                int srcStride,
                unsigned height,
@@ -133,6 +137,17 @@ void CopyPlane(const uint8_t* src,
                uint8_t bpp = 8)
 {
   const size_t bytes = bpp == 8 ? width : static_cast<size_t>(width) * 2;
+  if (bpp == 10)
+  {
+    for (unsigned y = 0; y < height; y++)
+    {
+      const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * srcStride);
+      uint16_t* d = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(y) * dstStride);
+      for (unsigned x = 0; x < width; x++)
+        d[x] = static_cast<uint16_t>(s[x] << 6);
+    }
+    return;
+  }
   for (unsigned y = 0; y < height; y++)
     memcpy(dst + static_cast<size_t>(y) * dstStride, src + static_cast<size_t>(y) * srcStride, bytes);
 }
@@ -169,10 +184,11 @@ void ConvertYuv420PlanarToNV12(const uint8_t* const (&src)[3],
       const uint16_t* u16 = reinterpret_cast<const uint16_t*>(u);
       const uint16_t* v16 = reinterpret_cast<const uint16_t*>(v);
       uint16_t* out16 = reinterpret_cast<uint16_t*>(out);
+      const uint8_t shift = bpp == 10 ? 6 : 0; // P010 左对齐；上游 convert_yuv420_p01x_chrome 同
       for (unsigned x = 0; x < chromaWidth; x++)
       {
-        out16[x * 2] = u16[x];
-        out16[x * 2 + 1] = v16[x];
+        out16[x * 2] = static_cast<uint16_t>(u16[x] << shift);
+        out16[x * 2 + 1] = static_cast<uint16_t>(v16[x] << shift);
       }
     }
   }

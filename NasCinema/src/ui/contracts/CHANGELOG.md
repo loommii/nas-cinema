@@ -3,6 +3,18 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-25（播放页解码方式硬解/软解，issue #103）`IPlaybackBridge::SetDecodingMode(bool)` 追加（纯虚）**
+  - `IPlaybackBridge.h` 新增 `SetDecodingMode(bool forceSoftware)`：false = 硬解（默认），true = 软解。
+    桥只记会话设置，`OpenFile` 时放进 `CPlayerOptions::forceSoftwareDecode`，由
+    `CVideoPlayer::OpenVideoStream` 置/清 `CDVDStreamInfo::codecOptions` 的 `CODEC_FORCE_SOFTWARE`；
+    因此 UI 须按原进度重开播放，并在 `OnPlaybackReady`（AVStarted，新解码器已创建）之后用
+    `PlaybackMediaInfo::hwDecode` 判实际结果。
+  - 实现方：`kodi/player/IVideoPlayer.h`、`kodi/player/VideoPlayer.cpp`、`kodi/bridge/UiPlaybackBridge.cpp`、
+    `ui/framework/selfcheck/NullPlaybackBridge.cpp`、`ui/selfcheck/screens/ScreensSelfCheck.cpp`；
+    调用方：`ui/screens/PlayerScreen.cpp`（设置 tab 第 4 项、按视频 guid 落 LocalState
+    `player_decode_<guid>`：0 硬解 / 1 软解，缺省硬解）。
+  - 不做热切，不解析 `play/play` 的 `is_hard_decode`，不做软解 HDR 强制 SDR 映射。
+
 - **2026-12-25（转码视频编码设置，issue #104）`IVodApi::GetPlayStreamAsync` 追加 9 参重载（additive）**
   - `IVodApi.h` 新增 `GetPlayStreamAsync(mediaGuid, videoGuid, audioGuid, subtitleGuid, resolution,
     bitrate, startTimestampMs, std::string const& videoEncoder, cb)`，带默认实现：忽略 encoder 转发到
