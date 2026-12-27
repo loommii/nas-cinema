@@ -28,6 +28,10 @@ enum class PlaybackState
   Error,
 };
 
+// OnError(code) 的扩展错误码（issue #111）：播放层渲染器无法选择/配置持续失败。
+// 与 kodi/player/IVideoPlayer.h 的 kPlaybackErrorRendererUnavailable 保持一致。
+inline constexpr int kPlaybackErrorRendererUnavailable = -2;
+
 // 起播字幕的三种合法状态。不要把“显示与否”和“是否允许内置字幕”压成一个 bool：
 // 外挂和关闭都要求内置字幕完全不参与本次起播，连强制轨也不能因可见标志而漏出。
 enum class SubtitleStartMode
@@ -117,8 +121,8 @@ public:
   // （每次回调只做校准，dtSeconds 推进显示值），否则进度条会一格一格跳。
   virtual void OnPosition(int64_t positionMs, int64_t durationMs) = 0;
   // 播放错误。code 约定（additive）：>0 = 播放层收到的 HTTP 致命状态码（410 = 链接失效、
-  // 其它 4xx 归 404，见 kodi/contracts/Demuxer.h）；-1 = 其它错误。屏据 code 给错误页文案
-  // （官方 `VideoErrorType`：410 →「链接失效」）。
+  // 其它 4xx 归 404，见 kodi/contracts/Demuxer.h）；-2 = 渲染器无法配置（引导切转码档）；
+  // -1 = 其它错误。屏据 code 给错误页文案（官方 `VideoErrorType`：410 →「链接失效」）。
   virtual void OnError(int code, std::string const& message) = 0;
   virtual void OnEnded() = 0;
   // 旧版无会话号的字幕失败回执，默认实现保留给只关心旧接口的桩。

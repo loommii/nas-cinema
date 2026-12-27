@@ -31,9 +31,11 @@
 #include <mutex>
 #include <sstream>
 
-// AV_DISPOSITION_* 在 libavformat 里，契约头只包含 libavcodec
+// AV_DISPOSITION_* 在 libavformat 里，契约头只包含 libavcodec；
+// av_get_pix_fmt_name 在 libavutil/pixdesc.h（日志里打印像素格式名，issue #111）。
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/pixdesc.h>
 }
 
 // windows.h 的 min/max 宏会打断 std::min/std::max（契约 VideoRenderer.h 里间接包含它）
@@ -45,6 +47,13 @@ extern "C" {
 #endif
 
 using namespace std::chrono_literals;
+
+namespace
+{
+// 渲染器配置连续失败达到该次数即按致命错误处理（issue #111）：
+// 1~2 次可能只是解码/渲染切换瞬间的过渡，3 次足以确认「选不出渲染器或渲染器起不来」。
+constexpr int kRendererConfigureFailLimit = 3;
+} // namespace
 
 // Kodi cores/VideoSettings.h 的 RENDER_STEREO_MODE_*（不做立体相关的 UI，逻辑保留）
 #define RENDER_STEREO_MODE_SPLIT_VERTICAL 1
@@ -190,6 +199,9 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<IVideoC
 {
   CLog::LogF(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec id: {}",
              static_cast<int>(hint.codec));
+
+  // 新流/解码器重开都要清掉上一轮的渲染失败累计（issue #111）。
+  ResetFatalError();
 
   // 容器报的帧率通常不准
   if (hint.fpsrate && hint.fpsscale)
@@ -889,9 +901,36 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   if (!m_renderManager.Configure(*pPicture, static_cast<float>(config_framerate), orientation,
                                  m_pVideoCodec->GetAllowedReferences()))
   {
-    CLog::LogF(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
+    ++m_renderFailCount;
+    if (m_renderFailCount == 1)
+    {
+      const char* bufferName = pPicture->videoBuffer
+                                   ? av_get_pix_fmt_name(pPicture->videoBuffer->GetFormat())
+                                   : nullptr;
+      CLog::LogF(LOGERROR,
+                 "{} - failed to configure renderer: {}x{} pix_fmt={} buffer_fmt={} "
+                 "colorBits={} color_space={} primaries={} transfer={} full_range={} "
+                 "interlaced={}",
+                 __FUNCTION__, pPicture->iWidth, pPicture->iHeight,
+                 static_cast<int>(pPicture->pixelFormat), bufferName ? bufferName : "none",
+                 pPicture->colorBits, static_cast<int>(pPicture->color_space),
+                 static_cast<int>(pPicture->color_primaries),
+                 static_cast<int>(pPicture->color_transfer), pPicture->color_range,
+                 (pPicture->iFlags & DVP_FLAG_INTERLACED) ? 1 : 0);
+    }
+    // 连续失败若干次说明不是偶发失败：停止继续黑屏空转，让播放线程带错误码退出到 UI 错误页。
+    if (m_renderFailCount >= kRendererConfigureFailLimit &&
+        m_fatalErrorCode.load(std::memory_order_acquire) == 0)
+    {
+      m_fatalErrorCode.store(kPlaybackErrorRendererUnavailable, std::memory_order_release);
+      CLog::LogF(LOGERROR,
+                 "{} - 渲染器连续 {} 次配置失败，终止播放并上报错误码 {}（请切换码率/转码档）",
+                 __FUNCTION__, m_renderFailCount, kPlaybackErrorRendererUnavailable);
+      m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_ABORT));
+    }
     return OUTPUT_ABORT;
   }
+  m_renderFailCount = 0;
 
   // 试着算出真实帧率
   m_ptsTracker.Add(pPicture->pts);

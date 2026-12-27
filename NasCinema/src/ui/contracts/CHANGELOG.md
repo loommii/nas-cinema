@@ -3,6 +3,13 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-27（渲染器不可用错误码，issue #111）`OnError` 约定追加 -2（additive）**
+  - `IPlaybackBridge.h` 新增 `kPlaybackErrorRendererUnavailable = -2`：播放层选不出渲染器或
+    渲染器配置连续失败时，`CVideoPlayer` 经 `OnPlayBackError(-2)` 上报，桥转 `OnError(-2, "renderer")`；
+    `PlayerScreen` 显示专用文案并增加「切换清晰度」按钮打开转码档抽屉。原 410/4xx 语义不变。
+  - 实现方：`kodi/player/IVideoPlayer.h`（同值常量）、`kodi/player/VideoPlayerVideo`、
+    `kodi/player/VideoPlayer.cpp`、`kodi/bridge/UiPlaybackBridge.cpp`、`ui/screens/PlayerScreen.cpp`。
+
 - **2026-12-26（季详情大卡与区间分组，issue #105）`EpisodeItem` 追加 3 字段（additive）**
   - `IVodApi.h` 的 `EpisodeItem` 追加 `overview`（`overview`）、`watchedSec`（`watched_ts` 秒）、
     `resolutions`（`media_stream.resolutions[]`）：官方 `item_episode_card_large.xml` 的

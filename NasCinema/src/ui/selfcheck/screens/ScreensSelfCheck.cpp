@@ -1258,6 +1258,13 @@ public:
     m_info.state = PlaybackState::Error;
     if (m_observer) m_observer->OnError(httpStatus, "http");
   }
+  // issue #111：模拟播放层选不出渲染器/连续配置失败（-2 + "renderer"）。
+  void FailPlaybackWithRendererUnavailable()
+  {
+    m_log.push_back("error:-2");
+    m_info.state = PlaybackState::Error;
+    if (m_observer) m_observer->OnError(-2, "renderer");
+  }
   // 延迟回写：Info() 是 UI 每帧必调的唯一桥梁入口，用它当「worker 心跳」推进一步，
   // 推满 latency 帧后才真的改状态并回调。这样 UI 在窗口内读到的仍是 Playing ——
   // 与真机上「Pause 投 worker、同帧 Frame 读到旧快照」的窗口一致。
@@ -2620,8 +2627,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.7.2.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.7.2.0"; }
+  // 值与清单当前版本一致（1.7.3.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.7.3.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -7841,6 +7848,87 @@ int main()
     for (int i = 0; i < 4; ++i) Step(host, input);
     host.Nav().FinishTransition();
     Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "#107：410 用例退出回首页");
+  }
+
+  // ---- issue #111：无可用渲染器的错误页（-2）→ 专用文案 +「切换清晰度」打开转码档抽屉 ----
+  {
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    bridge.SetDurationMs(600000);
+    EnterScreen("player", std::move(params));
+    auto* renderProbe = Probe(host);
+    if (renderProbe && renderProbe->DebugState().find("resume=1") != std::string::npos)
+    {
+      host.Focus().SetFocusById("player-resume-close");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+    }
+    bridge.ResetLog();
+    g_playStreams.clear();
+    bridge.FailPlaybackWithRendererUnavailable();
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  renderer error: %s focus=%s\n",
+                renderProbe ? renderProbe->DebugState().c_str() : "(null)",
+                host.Focus().FocusedId().c_str());
+    Check(renderProbe && renderProbe->DebugState().find("err=1") != std::string::npos,
+          "#111：渲染器不可用（-2）进错误页");
+    Check(renderProbe && renderProbe->DebugState().find("无法使用可用渲染器") != std::string::npos,
+          "#111：错误页文案说明渲染器不可用并引导切清晰度/转码档");
+    Check(host.Focus().FocusedId() == "player-error-retry", "#111：错误页默认焦点 = 重试");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"36c-player-error-renderer.png");
+
+    // 「切换清晰度」→ 打开现有分辨率抽屉（错误页不消失，抽屉叠在上面）。
+    host.Focus().SetFocusById("player-error-quality");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-error-quality",
+          "#111：错误页有「切换清晰度」可聚焦按钮");
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  renderer quality open: focus=%s state=%s\n", host.Focus().FocusedId().c_str(),
+                renderProbe ? renderProbe->DebugState().c_str() : "(null)");
+    Check(renderProbe && renderProbe->DebugState().find("err=1") != std::string::npos &&
+              host.Focus().FocusedId().rfind("player-res-", 0) == 0,
+          "#111：错误页打开清晰度抽屉（错误态保留，焦点回到清晰度列表）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"36d-player-error-renderer-quality.png");
+
+    // B 先收抽屉回错误页，而不是直接退出播放页。
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 4; ++i) Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  after quality back: screen=%s focus=%s\n", host.CurrentScreenName(),
+                host.Focus().FocusedId().c_str());
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0 &&
+              host.Focus().FocusedId() == "player-error-retry",
+          "#111：抽屉内 B 返回错误页（不退出播放页）");
+
+    // 再次打开并选 1080 转码档：走现有 play/play 链路，成功后错误页消失、正常起播。
+    host.Focus().SetFocusById("player-error-quality");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 8; ++i) Settle(host, input, drawContext, context.Get(), target);
+    const bool rowFocused = host.Focus().SetFocusById("player-res-row-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  renderer quality rows: rowFocused=%d focus=%s\n", rowFocused ? 1 : 0,
+                host.Focus().FocusedId().c_str());
+    Check(rowFocused, "#111：错误页清晰度抽屉加载出转码档行");
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Settle(host, input, drawContext, context.Get(), target);
+    std::printf("  after renderer transcode switch: %s plays=%zu\n",
+                renderProbe ? renderProbe->DebugState().c_str() : "(null)", g_playStreams.size());
+    Check(!g_playStreams.empty(), "#111：错误页切清晰度走 play/play 建转码会话");
+    Check(renderProbe && renderProbe->DebugState().find("err=0") != std::string::npos,
+          "#111：切换转码档成功后错误页消失并重新起播");
+
+    // 退出回首页（正常播放页的 B 三层）。
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    TapKey(host, input, Key::B);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Check(std::strcmp(host.CurrentScreenName(), "home") == 0, "#111：渲染器错误用例退出回首页");
   }
 
   {

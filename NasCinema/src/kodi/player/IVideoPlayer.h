@@ -18,6 +18,10 @@
 #define VideoPlayer_VIDEO 2
 #define VideoPlayer_SUBTITLE 3
 
+// OnPlayBackError(code) 的扩展错误码（issue #111）：渲染器无法选择/配置持续失败。
+// 与 ui/contracts/IPlaybackBridge.h 的 kPlaybackErrorRendererUnavailable 保持一致。
+inline constexpr int kPlaybackErrorRendererUnavailable = -2;
+
 class CProcessInfo;
 class IDVDStreamPlayer;
 
@@ -127,7 +131,8 @@ public:
   virtual void OnAVChange() {}
   // 带致命原因码的播放错误（additive、带默认实现转发旧回调）：`CVideoPlayer::OnExit` 统一走
   // `OnPlayBackError(code)`——HTTP 4xx 时 code = 状态码（410 = 链接失效、其它 4xx 归 404，见
-  // contracts/Demuxer.h）；非 HTTP 错误 code = 0，只覆盖无参版本时由默认实现转发到 `OnPlayBackError()`。
+  // contracts/Demuxer.h）；渲染器无法配置时 code = kPlaybackErrorRendererUnavailable（-2）；
+  // 其它非 HTTP 错误 code = 0，只覆盖无参版本时由默认实现转发到 `OnPlayBackError()`。
   virtual void OnPlayBackError(int code)
   {
     (void)code;

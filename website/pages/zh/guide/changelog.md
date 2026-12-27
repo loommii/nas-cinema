@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.3.0 {#v1-7-3-0}
+
+*2026-12-27* · [下载 NasCinema-1.7.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.3.0/NasCinema-1.7.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.3.0)
+
+遇到没法直接硬解渲染的片源时，现在会自动换用软件渲染，尽量把画面播出来。
+
+如果所有渲染方式都不可用，播放页也不会再黑屏卡住：会给出明确提示，并可以直接在错误页点「切换清晰度」换个转码档重试。
+
+升级：直接从 1.7.2.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.2.0 {#v1-7-2-0}
 
 *2026-12-27* · [下载 NasCinema-1.7.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.2.0/NasCinema-1.7.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.2.0)

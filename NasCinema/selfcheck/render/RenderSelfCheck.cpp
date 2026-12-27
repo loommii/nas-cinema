@@ -29,6 +29,7 @@
 #include "kodi/render/dx/OutputShader.h"
 #include "kodi/render/dx/RenderContext.h"
 #include "kodi/render/dx/RendererDXVA.h"
+#include "kodi/render/dx/RendererSoftware.h"
 
 #include <d3d11_1.h>
 #include "SelfCheckShaderBytes.h"
@@ -141,29 +142,8 @@ extern "C"
 }
 
 // 自测不需要真的 AVPacket（队列用例不投递 DemuxPacket），但 platform/DemuxPacketUtils.cpp
-// 的 FreeDemuxPacket 会引用 av_packet_alloc/free。这里给两个最小替身，避免把 UWP 版
-// ffmpeg 静态库链进控制台程序（那份库是给 WINAPI_FAMILY_APP 编的）。
-// 同理不链 UWP 版 libavutil，给 DXVA 枚举器用到的几个「名字查询」补桩：
-// 返回 nullptr 时上游会打印 "unknown"，不影响判定逻辑。
-extern "C" const char* av_color_primaries_name(int /*primaries*/)
-{
-  return nullptr;
-}
-
-extern "C" const char* av_color_space_name(int /*space*/)
-{
-  return nullptr;
-}
-
-extern "C" const char* av_color_transfer_name(int /*transfer*/)
-{
-  return nullptr;
-}
-
-extern "C" const char* av_chroma_location_name(int /*location*/)
-{
-  return nullptr;
-}
+// 的 FreeDemuxPacket 会引用 av_packet_alloc/free。这里给两个最小替身；libavutil 已随
+// RendererSoftware 的 libswscale 一起链入（颜色名查询由它提供），不再需要补桩。
 extern "C" AVPacket* av_packet_alloc(void)
 {
   return static_cast<AVPacket*>(std::calloc(1, sizeof(AVPacket)));
@@ -349,6 +329,14 @@ public:
     m_viewport.Width = static_cast<float>(w);
     m_viewport.Height = static_cast<float>(h);
     m_viewport.MaxDepth = 1.0f;
+  }
+
+  // Software 渲染器按 GetBackBuffer().GetFormat() 选中间目标格式（8bit BGRA / 10bit R10）；
+  // 自测里重建一张同格式纹理来模拟真实后缓冲格式。
+  bool SetBackBufferFormat(DXGI_FORMAT format)
+  {
+    m_backBuffer.Release();
+    return m_backBuffer.Create(16, 16, 1, D3D11_USAGE_DEFAULT, format);
   }
 
 private:
@@ -1686,6 +1674,337 @@ void RunDxvaTests(CStubWinSystem& winSystem, ID3D11Device* device, ID3D11DeviceC
   }
 }
 
+// ------------------------------------------------------------------ Software 渲染器（issue #111）
+
+// 模拟 D3D11VA 解码器缓冲：GPU 上 NV12 纹理 + IHardwareVideoBuffer，用来走
+// CRendererSoftware 的 QueueCopyFromGPU → staging Map → swscale 全链路。
+class CTestD3D11VABuffer : public CVideoBuffer, public IHardwareVideoBuffer
+{
+public:
+  CTestD3D11VABuffer(ID3D11Device* device, ID3D11DeviceContext* context, int width, int height)
+    : CVideoBuffer(0)
+  {
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    const size_t ySize = static_cast<size_t>(width) * height;
+    const size_t uvSize = static_cast<size_t>(width) * (height / 2);
+    std::vector<uint8_t> data(ySize + uvSize);
+    for (int y = 0; y < height; y++)
+      for (int x = 0; x < width; x++)
+        data[static_cast<size_t>(y) * width + x] =
+            static_cast<uint8_t>(x * 255 / std::max(1, width - 1));
+    std::fill(data.begin() + ySize, data.end(), static_cast<uint8_t>(128));
+
+    if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, m_texture.GetAddressOf())))
+    {
+      context->UpdateSubresource(m_texture.Get(), 0, nullptr, data.data(), static_cast<UINT>(width),
+                                 0);
+    }
+  }
+
+  bool IsValid() const { return m_texture != nullptr; }
+
+  AVPixelFormat GetFormat() override { return AV_PIX_FMT_D3D11VA_VLD; }
+  HRESULT GetResource(ID3D11Resource** ppResource) override
+  {
+    if (!ppResource)
+      return E_POINTER;
+    return m_texture->QueryInterface(IID_PPV_ARGS(ppResource));
+  }
+  unsigned GetIdx() override { return 0; }
+  DXGI_FORMAT GetDXGIFormat() override { return DXGI_FORMAT_NV12; }
+
+private:
+  ComPtr<ID3D11Texture2D> m_texture;
+};
+
+bool ReadBackTargetBgra(ID3D11Device* device,
+                        ID3D11DeviceContext* context,
+                        CD3DTexture& target,
+                        int width,
+                        int height,
+                        std::vector<uint8_t>& out)
+{
+  D3D11_TEXTURE2D_DESC desc = {};
+  target.GetDesc(&desc);
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+
+  ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
+    return false;
+
+  context->CopyResource(staging.Get(), target.Get());
+  context->Flush();
+
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+    return false;
+
+  out.resize(static_cast<size_t>(width) * height * 4);
+  for (int y = 0; y < height; y++)
+  {
+    const auto* row = static_cast<const uint8_t*>(mapped.pData) +
+                      static_cast<size_t>(y) * mapped.RowPitch;
+    if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+    {
+      const auto* pixels = reinterpret_cast<const uint32_t*>(row);
+      for (int x = 0; x < width; x++)
+      {
+        const uint32_t p = pixels[x];
+        out[(static_cast<size_t>(y) * width + x) * 4 + 0] =
+            static_cast<uint8_t>(((p >> 20) & 0x3FF) >> 2);
+        out[(static_cast<size_t>(y) * width + x) * 4 + 1] =
+            static_cast<uint8_t>(((p >> 10) & 0x3FF) >> 2);
+        out[(static_cast<size_t>(y) * width + x) * 4 + 2] =
+            static_cast<uint8_t>(((p >> 0) & 0x3FF) >> 2);
+        out[(static_cast<size_t>(y) * width + x) * 4 + 3] = 255;
+      }
+    }
+    else
+    {
+      memcpy(out.data() + static_cast<size_t>(y) * width * 4, row,
+             static_cast<size_t>(width) * 4);
+    }
+  }
+  context->Unmap(staging.Get(), 0);
+  return true;
+}
+
+bool RenderWithSoftware(ID3D11Device* device,
+                        ID3D11DeviceContext* context,
+                        CStubWinSystem& winSystem,
+                        int viewW,
+                        int viewH,
+                        const VideoPicture& picture,
+                        bool tenBit,
+                        const CRect& destRect,
+                        std::vector<uint8_t>& out)
+{
+  CVideoSettings settings;
+  settings.m_ToneMapMethod = VS_TONEMAPMETHOD_OFF;
+  settings.m_ToneMapParam = "1.0";
+
+  winSystem.SetOutput(viewW, viewH, 60.0f);
+  const DXGI_FORMAT targetFormat =
+      tenBit ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+  if (!winSystem.SetBackBufferFormat(targetFormat))
+    return false;
+
+  CRendererBase* renderer = CRendererSoftware::Create(settings);
+  if (!renderer)
+    return false;
+
+  bool ok = renderer->Configure(picture, 24.0f, 0);
+  if (ok)
+  {
+    renderer->SetBufferSize(2);
+    renderer->ManageTextures();
+    renderer->AddVideoPicture(picture, 0);
+
+    CD3DTexture target;
+    if (!target.Create(static_cast<UINT>(viewW), static_cast<UINT>(viewH), 1,
+                       D3D11_USAGE_DEFAULT, targetFormat))
+      ok = false;
+
+    if (ok)
+    {
+      {
+        const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        ComPtr<ID3D11RenderTargetView> rtv;
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+        rtvDesc.Format = targetFormat;
+        rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (SUCCEEDED(device->CreateRenderTargetView(target.Get(), &rtvDesc, rtv.GetAddressOf())))
+        {
+          context->ClearRenderTargetView(rtv.Get(), black);
+          ID3D11RenderTargetView* none = nullptr;
+          context->OMSetRenderTargets(1, &none, nullptr);
+        }
+      }
+
+      const CRect view(0.0f, 0.0f, static_cast<float>(viewW), static_cast<float>(viewH));
+      const CRect src(0.0f, 0.0f, static_cast<float>(picture.iWidth),
+                      static_cast<float>(picture.iHeight));
+      renderer->Render(0, -1, target, src, destRect, view, 0);
+      ok = ReadBackTargetBgra(device, context, target, viewW, viewH, out);
+    }
+  }
+  delete renderer;
+  return ok;
+}
+
+void FillSoftwarePicture(VideoPicture& picture, CVideoBuffer& buffer, int width, int height,
+                         int bits)
+{
+  picture.iWidth = static_cast<unsigned>(width);
+  picture.iHeight = static_cast<unsigned>(height);
+  picture.iDisplayWidth = static_cast<unsigned>(width);
+  picture.iDisplayHeight = static_cast<unsigned>(height);
+  picture.videoBuffer = &buffer;
+  picture.pixelFormat = buffer.GetFormat();
+  picture.colorBits = static_cast<unsigned>(bits);
+  picture.color_range = 0;
+  picture.color_primaries = AVCOL_PRI_BT709;
+  picture.color_transfer = AVCOL_TRC_BT709;
+  picture.color_space = AVCOL_SPC_BT709;
+}
+
+void RunSoftwareTests(CStubWinSystem& winSystem, ID3D11Device* device, ID3D11DeviceContext* context)
+{
+  // 1) 权重：软解任意 sws 输入格式 200；D3D11VA 可读回 100；无 videoBuffer 不崩
+  {
+    std::map<RenderMethod, int> weights;
+    CTestVideoBuffer nv12(AV_PIX_FMT_NV12, 16, 16);
+    VideoPicture pic;
+    FillSoftwarePicture(pic, nv12, 16, 16, 8);
+    CRendererSoftware::GetWeight(weights, pic);
+    Check(weights[RENDER_SW] == 200, "Software 权重：NV12 软解帧 = 200",
+          "got=" + std::to_string(weights[RENDER_SW]));
+
+    // 正常 DXVA 路径回归：自测机 DXVA 可用时权重必须仍高于 Software（500/400 > 200），
+    // 即注册 Software 不会抢走正常片源的 DXVA-HD 渲染；DXVA 不可用的机器上 dxva=0，
+    // 此时正好走 Software 兜底。
+    {
+      const int swWeight = weights[RENDER_SW];
+      std::map<RenderMethod, int> dxvaWeights;
+      CRendererDXVA::GetWeight(dxvaWeights, pic);
+      const int dxvaWeight = dxvaWeights[RENDER_DXVA];
+      Check(dxvaWeight == 0 || dxvaWeight > swWeight,
+            "DXVA 权重高于 Software（正常片源保持 DXVA 优先，DXVA 不可用时 dxva=0 走 SW）",
+            "dxva=" + std::to_string(dxvaWeight) + " sw=" + std::to_string(swWeight));
+    }
+
+    weights.clear();
+    CTestVideoBuffer yuv422p10(AV_PIX_FMT_YUV422P10LE, 16, 16);
+    FillSoftwarePicture(pic, yuv422p10, 16, 16, 10);
+    CRendererSoftware::GetWeight(weights, pic);
+    Check(weights[RENDER_SW] == 200, "Software 权重：YUV422P10LE 软解帧 = 200（覆盖非常规格式）",
+          "got=" + std::to_string(weights[RENDER_SW]));
+
+    weights.clear();
+    CTestVideoBuffer yuv444p(AV_PIX_FMT_YUV444P, 16, 16);
+    FillSoftwarePicture(pic, yuv444p, 16, 16, 8);
+    CRendererSoftware::GetWeight(weights, pic);
+    Check(weights[RENDER_SW] == 200, "Software 权重：YUV444P 软解帧 = 200",
+          "got=" + std::to_string(weights[RENDER_SW]));
+
+    weights.clear();
+    VideoPicture empty;
+    CRendererSoftware::GetWeight(weights, empty);
+    Check(weights[RENDER_SW] == 0, "Software 权重：空 videoBuffer 返回 0（不崩）",
+          "got=" + std::to_string(weights[RENDER_SW]));
+
+    // 权重表里保留其他渲染器权重时，下标访问不会意外塞进 0 项
+    CVideoSettings dummySettings;
+    std::unique_ptr<CRendererBase> probe(CRendererSoftware::Create(dummySettings));
+    Check(probe && probe->Supports(VS_SCALINGMETHOD_AUTO) &&
+              probe->Supports(VS_SCALINGMETHOD_LINEAR) &&
+              !probe->Supports(RENDERFEATURE_BRIGHTNESS) &&
+              !probe->Supports(RENDERFEATURE_CONTRAST),
+          "Software 支持 AUTO/LINEAR，不支持亮度/对比度（4 参输出 shader 限制）", "");
+  }
+
+  // 2) 8bit 目标：NV12 软解帧 → BGRA 中间目标 → 输出 shader → BGRA 后缓冲
+  {
+    const int w = 1920;
+    const int h = 1080;
+    CTestVideoBuffer buffer(AV_PIX_FMT_NV12, w, h);
+    buffer.Fill(w, h, 0, false);
+    VideoPicture pic;
+    FillSoftwarePicture(pic, buffer, w, h, 8);
+
+    std::vector<uint8_t> frame;
+    const bool ok = RenderWithSoftware(device, context, winSystem, w, h, pic, false,
+                                       CRect(0.0f, 0.0f, static_cast<float>(w),
+                                             static_cast<float>(h)),
+                                       frame);
+    Check(ok, "Software: NV12 1920x1080 → 8bit BGRA 目标出图", "");
+    if (ok)
+    {
+      Check(MeanLuma(frame) > 1.0, "Software 8bit 输出非黑",
+            "平均亮度 " + std::to_string(MeanLuma(frame)));
+      Check(RowHasContent(frame, w, h / 2), "Software 8bit 画面中间有内容", "");
+      Check(SavePng(L"NasCinema\\selfcheck\\render\\out\\sw-nv12-8bit-1920x1080.png", frame, w, h),
+            "Software 8bit 输出截图已存", "");
+    }
+  }
+
+  // 3) 10bit 目标：P010 软解帧 → R10G10B10A2 中间目标 → 输出 shader → 10bit 后缓冲
+  {
+    const int w = 1920;
+    const int h = 1080;
+    CTestVideoBuffer buffer(AV_PIX_FMT_P010, w, h);
+    buffer.Fill(w, h, 0, false);
+    VideoPicture pic;
+    FillSoftwarePicture(pic, buffer, w, h, 10);
+
+    std::vector<uint8_t> frame;
+    const bool ok = RenderWithSoftware(device, context, winSystem, w, h, pic, true,
+                                       CRect(0.0f, 0.0f, static_cast<float>(w),
+                                             static_cast<float>(h)),
+                                       frame);
+    Check(ok, "Software: P010 1920x1080 → 10bit R10G10B10A2 目标出图（sws→X2BGR10LE）", "");
+    if (ok)
+    {
+      Check(MeanLuma(frame) > 1.0, "Software 10bit 输出非黑",
+            "平均亮度 " + std::to_string(MeanLuma(frame)));
+      Check(RowHasContent(frame, w, h / 2), "Software 10bit 画面中间有内容", "");
+      Check(SavePng(L"NasCinema\\selfcheck\\render\\out\\sw-p010-10bit-1920x1080.png", frame, w, h),
+            "Software 10bit 输出截图已存", "");
+    }
+  }
+
+  // 4) D3D11VA 读回：GPU NV12 纹理 → QueueCopyFromGPU → staging Map → sws → 8bit 目标
+  {
+    const int w = 320;
+    const int h = 180;
+    CTestD3D11VABuffer hw(device, context, w, h);
+    if (!hw.IsValid())
+    {
+      Check(false, "Software: D3D11VA 测试纹理创建", "CreateTexture2D/UpdateSubresource 失败");
+    }
+    else
+    {
+      VideoPicture pic;
+      FillSoftwarePicture(pic, hw, w, h, 8);
+
+      std::map<RenderMethod, int> weights;
+      CRendererSoftware::GetWeight(weights, pic);
+      Check(weights[RENDER_SW] == 100, "Software 权重：D3D11VA(NV12) 读回 = 100",
+            "got=" + std::to_string(weights[RENDER_SW]));
+
+      std::vector<uint8_t> frame;
+      const bool ok = RenderWithSoftware(device, context, winSystem, w, h, pic, false,
+                                         CRect(0.0f, 0.0f, static_cast<float>(w),
+                                               static_cast<float>(h)),
+                                         frame);
+      Check(ok, "Software: D3D11VA NV12 GPU→CPU 读回 → 出图", "");
+      if (ok)
+      {
+        Check(MeanLuma(frame) > 1.0, "Software D3D11VA 读回输出非黑",
+              "平均亮度 " + std::to_string(MeanLuma(frame)));
+        Check(RowHasContent(frame, w, h / 2), "Software D3D11VA 读回画面中间有内容", "");
+        Check(SavePng(L"NasCinema\\selfcheck\\render\\out\\sw-d3d11va-readback.png", frame, w, h),
+              "Software D3D11VA 读回截图已存", "");
+      }
+    }
+  }
+
+  // 恢复 8bit 后缓冲格式，避免影响后续用例（当前无后续依赖，但保持自测隔离）
+  winSystem.SetBackBufferFormat(DXGI_FORMAT_B8G8R8A8_UNORM);
+}
+
 } // namespace
 
 int main()
@@ -1838,6 +2157,9 @@ int main()
 
     std::printf("\n---- 5) 软解上传：奇数宽度色度对齐（issue #109）----\n");
     RunOddWidthUploadTests(device.Get(), context.Get());
+
+    std::printf("\n---- 6) Software 渲染兜底（issue #111）----\n");
+    RunSoftwareTests(winSystem, device.Get(), context.Get());
   }
 
   CServiceBroker::Unregister();
