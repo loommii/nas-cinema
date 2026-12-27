@@ -9,6 +9,7 @@
 #include "ui/screens/detail/DetailText.h"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -139,6 +140,25 @@ inline std::wstring BuildPlayLabelFor(int seasonNumber, int episodeNumber, bool 
   return detail::kUnknownEpisode;
 }
 
+// 官方 1.5.2 `C0835be0.e()` 的 TV 分支（1.5.1 `C2638wb0.e()` 同逻辑）：输入是 `play/info`
+// 按续播解析出的那一集（官方 `C2154qM` 把 `playInfo?.item?.episodeNumber/seasonNumber`
+// 合并进详情 model），不是第一季第一集（issue #113）：
+//   · 集号为空（null：没有 item / 字段缺失 / play/info 失败）→「播放」；
+//   · 多季（`local_number_of_seasons` 缺省或 != 1）且季号非空 → `d()` 季/集六分支；
+//   · 否则 集号 != -1 →「第 N 集」，集号 == -1 →「未知集」。
+// 季号同样可空：多季但服务端没给季号时，官方条件 `seasonNumber != null` 不成立，
+// 退化成只写集号。
+inline std::wstring BuildTvPlayLabel(std::optional<int> seasonNumber,
+                                     std::optional<int> episodeNumber,
+                                     int localNumberOfSeasons)
+{
+  if (!episodeNumber.has_value()) return detail::kPlay;
+  if (localNumberOfSeasons != 1 && seasonNumber.has_value())
+    return BuildSeasonEpisodeLabel(*seasonNumber, *episodeNumber);
+  if (*episodeNumber != -1) return detail::TxtEpisode(*episodeNumber);
+  return detail::kUnknownEpisode;
+}
+
 // 电影详情续播进度条（官方 `Rg0.p0(ItemDetailModel)` 的计算部分）：只算「显不显示、
 // 百分比（截断取整）、剩余秒数」，不碰绘制 —— 官方那边是持三个 View 句柄的命令式 delegate，
 // 这里每帧由 Layout 重新算，不存视图状态。
@@ -188,9 +208,12 @@ inline std::wstring BuildPlayLabel(MediaDetail const& detail)
     return IsResumePlayable(detail.watchedSec, detail.durationSec) ? detail::kResumePlay
                                                                   : detail::kPlay;
   }
-  if (detail.episodeNumber <= 0) return detail::kPlay;
-  return BuildPlayLabelFor(detail.seasonNumber, detail.episodeNumber,
-                           detail.localNumberOfSeasons != 1);
+  // TV：官方集号可空；`MediaDetail` 没有空值语义，`-1`（详情接口缺字段）按 null 处理 →「播放」。
+  // TV 详情页实际用的是 `TvDetailScreen::LoadPlayInfo()` 合并进来的 `play/info.item` 集号。
+  if (detail.episodeNumber == -1) return detail::kPlay;
+  return BuildTvPlayLabel(detail.seasonNumber != -1 ? std::optional<int>(detail.seasonNumber)
+                                                    : std::nullopt,
+                          detail.episodeNumber, detail.localNumberOfSeasons);
 }
 
 } // namespace ui::screens

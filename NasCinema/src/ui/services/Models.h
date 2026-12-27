@@ -106,6 +106,8 @@ struct EpisodeInfo
   int episodeNumber = -1;
   int seasonNumber = -1;
   int duration = 0;
+  int watchedTs = 0;                    // watched_ts（秒）：季页大卡续播进度条
+  std::vector<std::string> resolutions; // media_stream.resolutions[]：卡面清晰度角标
   bool watched = false;
 };
 

@@ -259,6 +259,9 @@ EpisodeInfo MapEpisode(ui::IJsonValue const& object)
   episode.episodeNumber = json::Int(&object, "episode_number", -1);
   episode.seasonNumber = json::Int(&object, "season_number", -1);
   episode.duration = json::Int(&object, "duration");
+  episode.watchedTs = json::Int(&object, "watched_ts");
+  if (auto const* stream = FindOrNull(&object, "media_stream"))
+    if (stream->IsObject()) episode.resolutions = json::StrArray(FindOrNull(stream, "resolutions"));
   episode.watched = FirstFlag(&object, {"is_watched", "watched"});
   return episode;
 }
