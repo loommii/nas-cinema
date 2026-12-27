@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.4.0 {#v1-7-4-0}
+
+*2026-12-27* · [下载 NasCinema-1.7.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.4.0/NasCinema-1.7.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.4.0)
+
+「全部剧集」页顶部现在按每 30 集分段（例如「1 - 30」「31 - 60」），选中分段会直接把列表定位到对应集；焦点落在某一集时，对应分段也会跟着高亮。
+
+之前这里误做成了季切换，现在已改回按集数分段，并默认定位到正在看的那一集。
+
+升级：直接从 1.7.3.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.3.0 {#v1-7-3-0}
 
 *2026-12-27* · [下载 NasCinema-1.7.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.3.0/NasCinema-1.7.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.3.0)

@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.4.0 {#v1-7-4-0}
+
+*2026-12-27* · [Download NasCinema-1.7.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.4.0/NasCinema-1.7.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.4.0)
+
+The "All Episodes" page now groups episodes in blocks of 30 at the top (for example "1 - 30", "31 - 60"). Selecting a block jumps the list to those episodes, and the highlighted block follows the episode you're on.
+
+This replaces the season switcher that previously appeared on that page, and the list opens at the episode you were watching.
+
+Upgrade: install directly from 1.7.3.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.3.0 {#v1-7-3-0}
 
 *2026-12-27* · [Download NasCinema-1.7.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.3.0/NasCinema-1.7.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.3.0)

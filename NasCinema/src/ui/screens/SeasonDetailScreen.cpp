@@ -14,6 +14,7 @@
 #include "ui/screens/AssetView.h"
 #include "ui/screens/CardPaint.h"
 #include "ui/screens/DetailCommon.h"
+#include "ui/screens/EpisodeGroups.h"
 #include "ui/screens/LinearRowScroll.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
@@ -40,70 +41,6 @@ namespace ui::screens
 {
 namespace
 {
-
-struct SeasonEpisodeGroup
-{
-  std::wstring title;
-  std::vector<size_t> order;  // m_episodes 下标
-};
-
-// 官方 `AbstractC0402Pe.a`：正集号按 30 集一段切区间，无集号（null / -1）归「未知集」；
-// 正集号 + 未知集总数 <= 30 时只产出一个 `all` 组（胶囊行隐藏）。
-std::vector<SeasonEpisodeGroup> BuildEpisodeGroups(std::vector<EpisodeItem> const& episodes)
-{
-  std::vector<SeasonEpisodeGroup> groups;
-  std::vector<size_t> positive;
-  std::vector<size_t> unknown;
-  for (size_t i = 0; i < episodes.size(); ++i)
-  {
-    if (episodes[i].index > 0)
-      positive.push_back(i);
-    else if (episodes[i].index < 0)
-      unknown.push_back(i);
-  }
-  std::stable_sort(positive.begin(), positive.end(), [&episodes](size_t a, size_t b) {
-    return episodes[a].index < episodes[b].index;
-  });
-  if (positive.size() + unknown.size() <= 30)
-  {
-    if (episodes.empty()) return groups;
-    SeasonEpisodeGroup all;
-    all.title = L"all";
-    for (size_t i = 0; i < episodes.size(); ++i) all.order.push_back(i);
-    groups.push_back(std::move(all));
-    return groups;
-  }
-  const int maxPos = positive.empty() ? 0 : episodes[positive.back()].index;
-  for (size_t idx : positive)
-  {
-    const int number = episodes[idx].index;
-    const int base = ((number - 1) / 30) * 30;
-    const int start = base + 1;
-    const int end = base + 30;
-    std::wstring label;
-    if (end <= maxPos)
-      label = std::to_wstring(start) + L" - " + std::to_wstring(end);
-    else if (start == maxPos)
-      label = std::to_wstring(start);
-    else
-      label = std::to_wstring(start) + L" - " + std::to_wstring(maxPos);
-    if (groups.empty() || groups.back().title != label)
-    {
-      SeasonEpisodeGroup group;
-      group.title = label;
-      groups.push_back(std::move(group));
-    }
-    groups.back().order.push_back(idx);
-  }
-  if (!unknown.empty())
-  {
-    SeasonEpisodeGroup group;
-    group.title = detail::kUnknownEpisode;
-    group.order = std::move(unknown);
-    groups.push_back(std::move(group));
-  }
-  return groups;
-}
 
 bool IsDownKey(Key key)
 {
@@ -1049,14 +986,15 @@ private:
     FnTv::Log("UI Season 详情：区间组 %s", Narrow(m_groups[static_cast<size_t>(index)].title).c_str());
   }
 
-  // 「全部」胶囊（组数 > 7 时才出现）：跳全部剧集页，季 guid 直达该季剧集。
+  // 「全部」胶囊（组数 > 7 时才出现，官方 `C1989p00`）：把本季 guid、标题与 play_item_guid
+  // 传给全部剧集页；页面按官方口径自己把本季剧集分成 30 集区间组。
   void OpenAllEpisodes()
   {
     ScreenParams params;
     params.guid = m_guid;
     params.title = !m_detail.tvTitle.empty() ? m_detail.tvTitle : m_detail.title;
-    params.extra.push_back({"direct", "1"});
-    params.extra.push_back({"season", m_guid});
+    params.extra.push_back({"play_id", m_detail.playItemGuid});
+    params.extra.push_back({"is_card", m_cardMode ? "1" : "0"});
     Host().Nav().Push("episode-list", std::move(params));
   }
 
@@ -1518,7 +1456,7 @@ private:
   std::string m_guid;
   MediaDetail m_detail;
   std::vector<EpisodeItem> m_episodes;
-  std::vector<SeasonEpisodeGroup> m_groups;
+  std::vector<EpisodeGroup> m_groups;
   int m_activeGroup = 0;
   LinearRowScroll m_episodeRow;
   LinearRowScroll m_castRow;

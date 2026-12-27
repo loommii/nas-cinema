@@ -1614,7 +1614,9 @@ public:
                                  : (season == "test-season-many" ? 35
                                                                  : (season == "test-season-huge"
                                                                         ? 215
-                                                                        : 0)));
+                                                                        : (season == "test-season-unknown"
+                                                                               ? 30
+                                                                               : 0))));
     for (int i = 1; i <= count; ++i)
     {
       EpisodeItem item;
@@ -1627,6 +1629,17 @@ public:
       // issue #105：大卡描述区 / 进度条 / 角标所需字段（每 3 集空一次简介，验证不占位）。
       item.overview = i % 3 == 0 ? std::string() : "这一集的简介用来验证季页大卡的两行截断与排版。";
       item.watchedSec = i == 2 ? 720 : 0;
+      item.resolutions = {"1080p"};
+      episodes.push_back(std::move(item));
+    }
+    // issue #124：>30 集时无集号的条目单独归「未知集」组（官方 `AbstractC0402Pe.a`）。
+    if (season == "test-season-unknown")
+    {
+      EpisodeItem item;
+      item.guid = season + "-ep-unknown";
+      item.title = "未知集条目";
+      item.index = -1;
+      item.durationSec = 1440;
       item.resolutions = {"1080p"};
       episodes.push_back(std::move(item));
     }
@@ -2627,8 +2640,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.7.3.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.7.3.0"; }
+  // 值与清单当前版本一致（1.7.4.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.7.4.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -9170,28 +9183,147 @@ int main()
     LeaveScreen();
   }
 
-  // 全部剧集：季切换 + 集列表 + 已看 + 播放入口。
+  // 全部剧集（issue #124，官方 `EpisodeListActivity` 口径）：单季剧集 + 每 30 集区间胶囊；
+  // 胶囊只做分段定位与选中联动，不过滤网格（官方 `C0387Op.a` / `C1308h3.j`）。
+  auto leaveEpisodes = [&]() {
+    for (int i = 0; i < 2 && std::strcmp(host.CurrentScreenName(), "episode-list") == 0; ++i)
+      LeaveScreen();
+  };
   {
+    // a) <=30 集：官方 `AbstractC0402Pe.a` 仍返回单组（标题字面量 `all`），全量网格 5 张卡。
     ScreenParams params;
-    params.guid = "test-show";
+    params.guid = "test-season-1";
     params.title = "测试剧集";
     EnterScreen("episode-list", std::move(params));
     auto* probe = Probe(host);
-    std::printf("  episodes: %s\n", probe ? probe->DebugState().c_str() : "(null)");
-    Check(probe && probe->DebugState().find("seasons=2") != std::string::npos &&
-              probe->DebugState().find("episodes=5") != std::string::npos,
-          "全部剧集：2 季、首季 5 集");
+    std::printf("  episodes: %s focus=%s\n", probe ? probe->DebugState().c_str() : "(null)",
+                host.Focus().FocusedId().c_str());
+    const std::string state1 = probe ? probe->DebugState() : std::string();
+    Check(state1.find("episodes=5") != std::string::npos &&
+              state1.find("groups=1") != std::string::npos &&
+              state1.find("selected=all") != std::string::npos &&
+              state1.find("cards=5") != std::string::npos,
+          "全部剧集：<=30 集单组 all，全量 5 张卡");
+    Check(host.Focus().FocusedId() == "ep-card-test-season-1-ep1",
+          "全部剧集：无 play_id 时默认聚焦第一集");
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"17-episodes.png");
     CheckFocusTraversal(host, input, drawContext, context.Get(), target, "episodes");
-    host.Focus().SetFocusById("ep-season-test-season-2");
-    Settle(host, input, drawContext, context.Get(), target);
-    PushKey(input, Key::Enter);
+    leaveEpisodes();
+  }
+  {
+    // b) 35 集 + play_id=ep32：定位第 2 组（31 - 35）并聚焦 ep32；胶囊跳转不筛选网格。
+    ScreenParams params;
+    params.guid = "test-season-many";
+    params.title = "测试剧集";
+    params.extra.push_back({"play_id", "test-season-many-ep32"});
+    EnterScreen("episode-list", std::move(params));
     for (int i = 0; i < 4; ++i) Step(host, input);
-    std::printf("  episodes season2: %s\n", probe ? probe->DebugState().c_str() : "(null)");
-    Check(probe && probe->DebugState().find("episodes=3") != std::string::npos,
-          "季切换后加载第 2 季 3 集");
-    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"18-episodes-season2.png");
+    RenderOnly(host, drawContext, context.Get(), target);
+    auto* probe = Probe(host);
+    std::string state = probe ? probe->DebugState() : std::string();
+    std::printf("  episodes many: %s focus=%s\n", state.c_str(), host.Focus().FocusedId().c_str());
+    Check(state.find("episodes=35") != std::string::npos &&
+              state.find("groups=2") != std::string::npos &&
+              state.find("group=1") != std::string::npos &&
+              state.find("selected=31 - 35") != std::string::npos &&
+              state.find("cards=35") != std::string::npos,
+          "全部剧集：35 集分 2 组，play_id 定位 31 - 35 组且网格仍是全量 35 张卡");
+    Check(host.Focus().FocusedId() == "ep-card-test-season-many-ep32",
+          "全部剧集：play_id 命中时初始聚焦该集（官方 C0387Op.b）");
+    // 胶囊选中随焦点变化：聚焦第 1 组胶囊 → 选中切到 1 - 30 并把网格滚回顶部。
+    host.Focus().SetFocusById("ep-group-0");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    state = probe ? probe->DebugState() : std::string();
+    Check(state.find("group=0") != std::string::npos &&
+              state.find("selected=1 - 30") != std::string::npos &&
+              state.find("cards=35") != std::string::npos &&
+              state.find("scroll=0") != std::string::npos,
+          "全部剧集：胶囊跳到第 1 组滚回顶部，网格仍为全量（不筛选）");
+    // 再聚焦第 2 组 → 网格滚到该组第一集所在行。
+    host.Focus().SetFocusById("ep-group-1");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    state = probe ? probe->DebugState() : std::string();
+    const size_t scrollAt = state.find("scroll=");
+    const int scrollValue =
+        scrollAt == std::string::npos ? 0 : std::stoi(state.substr(scrollAt + 7));
+    Check(state.find("group=1") != std::string::npos && scrollValue > 1000,
+          "全部剧集：胶囊跳到第 2 组把网格滚到该组第一集");
+    // 网格内条目获焦 → 胶囊选中同步回该集所属组；B 键先回当前组胶囊而不是退页。
+    host.Focus().SetFocusById("ep-card-test-season-many-ep1");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    state = probe ? probe->DebugState() : std::string();
+    Check(state.find("group=0") != std::string::npos,
+          "全部剧集：网格焦点落回第 1 组时胶囊选中同步（官方 C0387Op.j）");
+    TapKey(host, input, Key::B);
+    Check(std::strcmp(host.CurrentScreenName(), "episode-list") == 0 &&
+              host.Focus().FocusedId() == "ep-group-0",
+          "全部剧集：网格内按 B 先回到当前组胶囊（官方 onKeyDown）");
     LeaveScreen();
+  }
+  {
+    // c) 215 集 = 8 组；30 正集号 + 1 无集号 → 「1 - 30」「未知集」。
+    ScreenParams params;
+    params.guid = "test-season-huge";
+    params.title = "测试剧集";
+    EnterScreen("episode-list", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* probe = Probe(host);
+    const std::string huge = probe ? probe->DebugState() : std::string();
+    std::printf("  episodes huge: %s\n", huge.c_str());
+    Check(huge.find("episodes=215") != std::string::npos &&
+              huge.find("groups=8") != std::string::npos,
+          "全部剧集：215 集按每 30 集切 8 组");
+    // 焦点路由（官方 `EpisodeListRootView.dispatchKeyEvent`）：
+    // 网格首行按上 → 当前组胶囊（不能按几何落到别的组胶囊而误改选中组）；
+    // 胶囊上 → 切换器当前模式图标；切换器下 → 当前组胶囊；胶囊下 → 回到最后聚焦的那一集。
+    host.Focus().SetFocusById("ep-card-test-season-huge-ep4");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId() == "ep-group-0" &&
+              Probe(host)->DebugState().find("group=0") != std::string::npos,
+          "全部剧集：首行按上回当前组胶囊，不误切组（官方 RootView a()）");
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId() == "eplist-vt-card",
+          "全部剧集：胶囊行按上到切换器当前模式图标");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "ep-group-0",
+          "全部剧集：切换器按下回到当前组胶囊");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "ep-card-test-season-huge-ep4",
+          "全部剧集：胶囊按下回最后聚焦的那一集（官方 q）");
+    // 切组后按向下：应落到新组首集，不能因为 m_currentEpisode 还是旧组而跳回旧组。
+    host.Focus().SetFocusById("ep-group-1");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "ep-card-test-season-huge-ep31" &&
+              Probe(host)->DebugState().find("group=1") != std::string::npos,
+          "全部剧集：切组后按下回新组首集，胶囊保持新组");
+    // 长按方向键（Repeat）也必须走页面焦点路由，不能绕过落到几何移动。
+    host.Focus().SetFocusById("ep-group-6");
+    SettleScroll(host, input, drawContext, context.Get(), target);
+    {
+      InputEvent rep;
+      rep.kind = InputKind::Repeat;
+      rep.key = Key::DPadDown;
+      input.Push(rep);
+      Step(host, input);
+    }
+    Check(host.Focus().FocusedId() == "ep-card-test-season-huge-ep181" &&
+              Probe(host)->DebugState().find("group=6") != std::string::npos,
+          "全部剧集：切组后长按方向键（Repeat）按下同样回新组首集");
+    leaveEpisodes();
+    params.guid = "test-season-unknown";
+    params.title = "测试剧集";
+    EnterScreen("episode-list", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    probe = Probe(host);
+    const std::string unknown = probe ? probe->DebugState() : std::string();
+    std::printf("  episodes unknown: %s\n", unknown.c_str());
+    Check(unknown.find("episodes=31") != std::string::npos &&
+              unknown.find("groups=2") != std::string::npos &&
+              unknown.find("未知集") != std::string::npos,
+          "全部剧集：>30 集时无集号条目归「未知集」组");
+    leaveEpisodes();
   }
 
   // 搜索：官方 6×6 字母网格 + 输入框（系统键盘）→ 结果；清空；中文走 IME。
@@ -10056,20 +10188,23 @@ int main()
     }
     LeaveScreen();
     {
-      // 11b) 全部剧集：读账号 view_type=button 回显；切回卡片写 card。
+      // 11b) 全部剧集（issue #124）：读账号 view_type=button 回显；切回卡片写 card。
       resetPrefFixtures();
       g_accountSettings["playlist:setting|"] = "{\"view_type\":\"button\"}";
       ScreenParams params;
-      params.guid = "test-show";
+      params.guid = "test-season-many";
       params.title = "测试剧集";
       EnterScreen("episode-list", std::move(params));
       for (int i = 0; i < 4; ++i) Step(host, input);
       RenderOnly(host, drawContext, context.Get(), target);
       auto* ep = Probe(host);
-      std::printf("  episodes view echo: %s\n", ep ? ep->DebugState().c_str() : "(null)");
+      std::printf("  episodes view echo: %s focus=%s\n",
+                  ep ? ep->DebugState().c_str() : "(null)", host.Focus().FocusedId().c_str());
       Check(ep && hasField(ep->DebugState().c_str(), "view", "button") &&
-                hasField(ep->DebugState().c_str(), "buttons", "5"),
-            "全部剧集：回显 playlist:setting view_type=button（编号模式 5 格）");
+                hasField(ep->DebugState().c_str(), "buttons", "35"),
+            "全部剧集：回显 playlist:setting view_type=button（编号模式 35 格）");
+      Check(host.Focus().FocusedId() == "ep-button-test-season-many-ep1",
+            "全部剧集：编号模式初始聚焦第一集");
       Check(host.Focus().SetFocusById("eplist-vt-card"), "全部剧集：视图切换器可聚焦");
       Settle(host, input, drawContext, context.Get(), target);
       TapKey(host, input, Key::A);
