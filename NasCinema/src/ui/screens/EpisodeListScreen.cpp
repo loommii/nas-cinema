@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// 全部剧集（C# EpisodeListPage）：季切换 + 剧集网格。布局照 EpisodeListPage.xaml：
-// 页头 60sp / 区间胶囊行 / 410×232 卡 + 204 描述区、4 列、间距 40。
+// 全部剧集（官方 `EpisodeListActivity` + `activity_episode_list.xml`）：
+// 单季全量剧集网格 + 顶部每 30 集区间胶囊。胶囊只做分段定位跳转与选中联动，不过滤网格
+// （官方 `C0387Op.a` 始终把整季剧集灌给适配器，`C1308h3.j` case 6 只滚动到该组第一集）。
 #include "ui/framework/Focus.h"
 #include "ui/framework/Navigation.h"
 #include "ui/framework/RenderFrame.h"
@@ -9,14 +10,18 @@
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
 #include "ui/screens/AccountPrefs.h"
+#include "ui/screens/EpisodeGroups.h"
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
 #include "ui/screens/ViewTypeSwitcher.h"
+#include "ui/screens/detail/DetailStyle.h"
 
 #include "Log.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,6 +33,42 @@ namespace ui::screens
 {
 namespace
 {
+
+// activity_episode_list.xml（1dp = 1px）：头部 paddingTop 40；胶囊行 paddingTop 150、bottom 14；
+// 网格 paddingTop 230、左右 80、bottom 100；标题与胶囊行是固定叠层，只有网格滚动。
+constexpr float kSidePad = 80.0f;
+constexpr float kHeaderTop = 40.0f;
+constexpr float kTitleH = 70.0f;           // 60sp 标题行高
+constexpr float kGroupTop = 150.0f;        // rl_episode_group paddingTop
+constexpr float kGroupH = 64.0f;           // item_episode_group 根高
+constexpr float kGroupBottomGap = 14.0f;   // rl_episode_group paddingBottom
+constexpr float kGridTop = 230.0f;         // rl_episode paddingTop
+constexpr float kGridBottom = 100.0f;      // rl_episode paddingBottom
+constexpr float kFixedBandBottom = kGroupTop + kGroupH + kGroupBottomGap;
+// item_episode_group.xml + C0335Mp / C0968d40：胶囊 56 高、28sp、左右 padding 28、圆角 12；
+// 首项 marginStart 80（叠在 rl_episode_group 的 paddingLeft 80 上），项间距 28。
+constexpr float kCapsuleH = 56.0f;
+constexpr float kCapsulePadH = 28.0f;
+constexpr float kCapsuleRadius = 12.0f;
+constexpr float kCapsuleGap = 28.0f;
+constexpr float kCapsuleFirstMargin = 80.0f;
+
+bool IsDownKey(Key key)
+{
+  return key == Key::DPadDown || key == Key::LeftThumbDown || key == Key::Down;
+}
+bool IsUpKey(Key key)
+{
+  return key == Key::DPadUp || key == Key::LeftThumbUp || key == Key::Up;
+}
+bool IsLeftKey(Key key)
+{
+  return key == Key::DPadLeft || key == Key::LeftThumbLeft || key == Key::Left;
+}
+bool IsRightKey(Key key)
+{
+  return key == Key::DPadRight || key == Key::LeftThumbRight || key == Key::Right;
+}
 
 class EpisodeListScreen final : public Screen, public ScreenProbe
 {
@@ -42,35 +83,30 @@ public:
     ++m_epoch;
     m_guid = params.guid;
     m_title = params.title.empty() ? "全部剧集" : params.title;
-    m_selectedSeason = params.Get("season");
-    m_direct = params.Get("direct") == "1";
-    m_seasons.clear();
+    m_playId = params.Get("play_id");
+    m_groups.clear();
     m_episodes.clear();
-    m_seasonRects.clear();
+    m_episodeGroup.clear();
+    m_guidToIndex.clear();
+    m_groupRects.clear();
     m_episodeRects.clear();
     m_episodeButtonRects.clear();
+    m_activeGroup = 0;
+    m_groupStripOffset = 0.0f;
+    m_pendingFocusGuid.clear();
     m_error.clear();
     m_loading = true;
     m_page = ScrollablePage{};
     m_lastFocus.clear();
     m_clock = 0.0;
-    // 官方 `EpisodeListActivity`：`isCard` 默认 true，并读 `playlist:setting` 的 view_type 回显
-    // （`C1310h4` case 4 写回）。与季详情同一基准表。
-    m_cardMode = true;
+    // 官方 `EpisodeListActivity.z()`：`isCard` 来自入口（季页当前视图模式），随后
+    // `C1310h4` case 4 异步回显 `playlist:setting` 的 view_type。
+    m_cardMode = params.Get("is_card") != "0";
     m_prefSeq = 0;
     m_viewTypeLayout = {};
     LoadPlaylistPreference(ctx);
-    if (m_direct)
-    {
-      // 季页「全部」入口（官网 `tv_all_episode`）：季 guid 直接当剧集容器，不先取季列表。
-      if (m_selectedSeason.empty()) m_selectedSeason = m_guid;
-      LoadEpisodes(ctx, m_guid);
-    }
-    else
-    {
-      LoadSeasons(ctx);
-    }
-    FnTv::Log("UI 剧集：进入 %s%s", m_title.c_str(), m_direct ? "（直达季）" : "");
+    LoadEpisodes(ctx);
+    FnTv::Log("UI 剧集：进入 %s（%s）", m_title.c_str(), m_guid.c_str());
   }
 
   void OnLeave(ScreenContext& ctx) override
@@ -85,53 +121,151 @@ public:
   {
     m_clock += dtSeconds;
     m_page.Begin(dtSeconds, Metrics());
+    SyncGroupFromFocus();
     EnsureFocusedVisible();
   }
 
+  // 官方 `EpisodeListRootView.dispatchKeyEvent`：头部 / 胶囊行 / 网格首行之间的焦点路由
+  // 由页面接管（按几何找最近会把首行按上落点变成别的组胶囊，进而误改选中组）。
   bool OnInput(ScreenContext&, InputEvent const& ev) override
   {
+    if (ev.kind == InputKind::KeyDown || ev.kind == InputKind::Repeat)
+    {
+      const std::string& focused = Host().Focus().FocusedId();
+      const bool up = IsUpKey(ev.key);
+      const bool down = IsDownKey(ev.key);
+      const int episodeIndex = EpisodeIndexFromFocusId(focused);
+      if (episodeIndex >= 0)
+      {
+        // 网格首行按上 → 聚焦当前组胶囊（官方 `a()`，不改选中组）。
+        const int cols = m_cardMode ? 4 : 15;
+        if (up && episodeIndex < cols && !m_groups.empty())
+        {
+          Host().Focus().SetFocusById("ep-group-" + std::to_string(m_activeGroup));
+          return true;
+        }
+      }
+      else if (focused.rfind("ep-group-", 0) == 0)
+      {
+        // 胶囊行：上 → 当前模式的切换器图标；下 → 回到最后聚焦的那一集（官方 q）。
+        if (up)
+        {
+          Host().Focus().SetFocusById(m_cardMode ? viewtype::CardId("eplist-vt-")
+                                                 : viewtype::ButtonId("eplist-vt-"));
+          return true;
+        }
+        if (down)
+        {
+          if (m_currentEpisode >= 0 && m_currentEpisode < static_cast<int>(m_episodes.size()))
+            Host().Focus().SetFocusById((m_cardMode ? "ep-card-" : "ep-button-") +
+                                        m_episodes[static_cast<size_t>(m_currentEpisode)].guid);
+          return true;
+        }
+      }
+      else if (focused == viewtype::CardId("eplist-vt-") ||
+               focused == viewtype::ButtonId("eplist-vt-"))
+      {
+        // 切换器图标：超出一对图标的方向与上键都消费掉（官方 `ic_card`/`ic_button` 分支）；
+        // 下 → 当前组胶囊。
+        const bool cardIcon = focused == viewtype::CardId("eplist-vt-");
+        if (up || (cardIcon && IsLeftKey(ev.key)) || (!cardIcon && IsRightKey(ev.key)))
+          return true;
+        if (down)
+        {
+          if (!m_groups.empty())
+            Host().Focus().SetFocusById("ep-group-" + std::to_string(m_activeGroup));
+          return true;
+        }
+      }
+    }
     return m_page.OnDirection(ev, Host().Focus());
+  }
+
+  // 官方 `EpisodeListActivity.onKeyDown(KEYCODE_BACK)`：焦点在剧集网格里时先回当前组胶囊；
+  // 否则退出页面（返回 false 交给宿主 Pop）。
+  bool OnBack(ScreenContext&) override
+  {
+    const std::string& focused = Host().Focus().FocusedId();
+    const bool inGrid = focused.rfind("ep-card-", 0) == 0 || focused.rfind("ep-button-", 0) == 0;
+    if (!inGrid) return false;
+    if (m_activeGroup < 0 || m_activeGroup >= static_cast<int>(m_groups.size())) return false;
+    Host().Focus().SetFocusById("ep-group-" + std::to_string(m_activeGroup));
+    return true;
   }
 
   void Layout(ScreenContext&, TextMetrics& tm, Size) override
   {
-    m_seasonRects.clear();
+    m_groupRects.clear();
     m_episodeRects.clear();
     m_episodeButtonRects.clear();
     m_viewTypeLayout = {};
-    float y = m_page.ContentTop();
-    // 官方 `activity_episode_list.xml`：页头行 60sp 标题（0.5 权重）+ 右侧 ViewTypeSwitcher，
-    // 上下 padding 40 / 左右 80。标题行高 = 切换器容器 56；我们标题行按 40..96（文字 70 高）。
-    m_titleRect = Rect{80.0f, y, 1500.0f, 70.0f};
+
+    // 头部行（固定）：60sp 标题 + 右侧 ViewTypeSwitcher。
+    m_titleRect = Rect{kSidePad, kHeaderTop, 1500.0f, kTitleH};
     {
-      const Point origin{kDesignWidth - 80.0f - viewtype::kContainerW, y};
+      const Point origin{kDesignWidth - kSidePad - viewtype::kContainerW, kHeaderTop};
       m_viewTypeLayout = viewtype::ComputeLayout(origin);
       viewtype::RegisterFocus(Host().Focus(), m_viewTypeLayout, "eplist-vt-",
                               [this](bool cardMode) { SelectViewMode(cardMode); });
     }
 
-    y += 110.0f;
-    TextStyle pill = Text(28.0f, style::textTitle);
-    float x = 80.0f;
-    for (size_t i = 0; i < m_seasons.size(); ++i)
+    // 区间胶囊行（固定）：官方 RecyclerView 横向滚动，首项 marginStart 80 + paddingLeft 80。
+    const TextStyle capsuleStyle =
+        Text(detail::tokens::episodeCapsuleFont, style::textDesc, 400.0f, HAlign::Center,
+             VAlign::Middle, Overflow::Clip);
+    std::vector<float> rawX(m_groups.size(), 0.0f);
+    std::vector<float> widths(m_groups.size(), 0.0f);
+    float cursor = kSidePad + kCapsuleFirstMargin;
+    for (size_t i = 0; i < m_groups.size(); ++i)
     {
-      const float width = tm.MeasureText(Wide(m_seasons[i].title), pill).w + 56.0f;
-      const Rect rect{x, y, width, 56.0f};
-      m_seasonRects.push_back(rect);
-      const std::string season = m_seasons[i].guid;
-      Host().Focus().Add("ep-season-" + season, rect, true,
-                         [this, season]() { SelectSeason(season); }, {}, 12.0f);
-      x += width + 28.0f;
+      widths[i] = tm.MeasureText(m_groups[i].title, capsuleStyle).w + kCapsulePadH * 2.0f;
+      rawX[i] = cursor;
+      cursor += widths[i] + kCapsuleGap;
     }
-    y += 56.0f + 24.0f;
+    const float contentRight = cursor > 0.0f ? cursor - kCapsuleGap : 0.0f;
+    const float maxOffset = std::max(0.0f, contentRight + kSidePad - kDesignWidth);
+    int anchor = -1;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+      if (Host().Focus().IsFocused("ep-group-" + std::to_string(i)))
+      {
+        anchor = static_cast<int>(i);
+        break;
+      }
+    }
+    if (anchor < 0 && m_activeGroup >= 0 && m_activeGroup < static_cast<int>(m_groups.size()))
+      anchor = m_activeGroup;
+    if (anchor >= 0)
+    {
+      const size_t a = static_cast<size_t>(anchor);
+      const float rightEdge = kDesignWidth - kSidePad;
+      if (rawX[a] + widths[a] - m_groupStripOffset > rightEdge)
+        m_groupStripOffset = rawX[a] + widths[a] - rightEdge;
+      if (rawX[a] - m_groupStripOffset < kSidePad) m_groupStripOffset = rawX[a] - kSidePad;
+    }
+    m_groupStripOffset = std::clamp(m_groupStripOffset, 0.0f, maxOffset);
+    const float capsuleY = kGroupTop + (kGroupH - kCapsuleH) * 0.5f;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+      const Rect rect{rawX[i] - m_groupStripOffset, capsuleY, widths[i], kCapsuleH};
+      m_groupRects.push_back(rect);
+      const int index = static_cast<int>(i);
+      Host().Focus().Add("ep-group-" + std::to_string(index), rect, true, []() {},
+                         [this, index](bool focused) {
+                           if (focused) SelectGroup(index);
+                         },
+                         -1.0f, "ep-groups");
+    }
 
+    // 剧集网格（滚动）：滚动区顶部 = paddingTop 230，底部留白 100。
+    float y = m_page.ContentTop();
     if (m_cardMode)
     {
       for (size_t i = 0; i < m_episodes.size(); ++i)
       {
         const int col = static_cast<int>(i % 4);
         const int row = static_cast<int>(i / 4);
-        const Rect rect{80.0f + col * (size::episodeCardW + 40.0f),
+        const Rect rect{kSidePad + col * (size::episodeCardW + 40.0f),
                         y + row * (size::episodeCardH + 96.0f + 40.0f), size::episodeCardW,
                         size::episodeCardH + 96.0f};
         m_episodeRects.push_back(rect);
@@ -152,12 +286,12 @@ public:
       constexpr float cellH = 64.0f;
       constexpr float gap = 18.0f;
       const float cellW =
-          (kDesignWidth - 80.0f * 2.0f - static_cast<float>(cols - 1) * gap) / static_cast<float>(cols);
+          (kDesignWidth - kSidePad * 2.0f - static_cast<float>(cols - 1) * gap) / static_cast<float>(cols);
       for (size_t i = 0; i < m_episodes.size(); ++i)
       {
         const int col = static_cast<int>(i % cols);
         const int row = static_cast<int>(i / cols);
-        const Rect rect{80.0f + static_cast<float>(col) * (cellW + gap),
+        const Rect rect{kSidePad + static_cast<float>(col) * (cellW + gap),
                         y + static_cast<float>(row) * (cellH + gap), cellW, cellH};
         m_episodeButtonRects.push_back(rect);
         const EpisodeItem& episode = m_episodes[i];
@@ -170,12 +304,19 @@ public:
         y += static_cast<float>(rows) * (cellH + gap);
       }
     }
-    m_stateArea = Rect{80.0f, m_page.ContentTop() + 260.0f, 1760.0f, 400.0f};
-    m_retryRect = Rect{860.0f, m_page.ContentTop() + 520.0f, 200.0f, 64.0f};
+    m_stateArea = Rect{kSidePad, kGridTop + 40.0f, kDesignWidth - kSidePad * 2.0f, 400.0f};
+    m_retryRect = Rect{860.0f, kGridTop + 300.0f, 200.0f, 64.0f};
     if (!m_error.empty())
       Host().Focus().Add("ep-retry", m_retryRect, true, [this]() { Retry(); }, {}, 32.0f);
     m_page.Mark(y);
     m_page.End();
+
+    // 官方 `c0387Op.a(v, isCard, true, true)`：数据就绪后聚焦并滚到当前/续播集。
+    if (!m_pendingFocusGuid.empty())
+    {
+      Host().Focus().SetFocusById((m_cardMode ? "ep-card-" : "ep-button-") + m_pendingFocusGuid);
+      m_pendingFocusGuid.clear();
+    }
   }
 
   void Render(ScreenContext&, RenderFrame& rf) override
@@ -184,30 +325,7 @@ public:
     // 官方 `activity_episode_list.xml` 内容区是 `bg_content_0`。
     dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent0);
     m_page.PushClip(rf);
-    TextStyle title = Text(60.0f, style::textTitle);
-    dc.DrawText(Wide(m_title), m_titleRect, title);
-
-    for (size_t i = 0; i < m_seasonRects.size() && i < m_seasons.size(); ++i)
-    {
-      const bool selected = m_seasons[i].guid == m_selectedSeason;
-      const bool focused = Host().Focus().IsFocused("ep-season-" + m_seasons[i].guid);
-      dc.FillRoundedRect(m_seasonRects[i], 12.0f,
-                         selected ? style::bgTabFocus
-                                  : (focused ? style::fillFill3 : style::fillFill2));
-      TextStyle text = Text(28.0f, selected ? style::textTitleFix : style::textTitle, 400.0f,
-                            HAlign::Center, VAlign::Middle);
-      dc.DrawText(Wide(m_seasons[i].title), m_seasonRects[i], text);
-    }
-
-    if (!m_viewTypeLayout.card.IsEmpty())
-    {
-      const Point origin{m_viewTypeLayout.card.x - viewtype::kContainerPad,
-                         m_viewTypeLayout.card.y - viewtype::kContainerPad};
-      viewtype::DrawContainer(dc, origin);
-      viewtype::Draw(dc, m_viewTypeLayout, m_cardMode,
-                     Host().Focus().IsFocused(viewtype::CardId("eplist-vt-")),
-                     Host().Focus().IsFocused(viewtype::ButtonId("eplist-vt-")));
-    }
+    // 网格先画（可滚到固定叠层底下）；头部与胶囊行的背景后画，盖住滚上来的网格。
     if (m_cardMode)
     {
       for (size_t i = 0; i < m_episodeRects.size() && i < m_episodes.size(); ++i)
@@ -217,6 +335,35 @@ public:
     {
       for (size_t i = 0; i < m_episodeButtonRects.size() && i < m_episodes.size(); ++i)
         DrawEpisodeButton(dc, m_episodes[i], m_episodeButtonRects[i]);
+    }
+    dc.FillRect(Rect{0, 0, kDesignWidth, kFixedBandBottom}, style::bgContent0);
+
+    // 区间胶囊（官方 item_episode_group + C0335Mp）：未聚焦选中 = fill_fill_2 底 + 品牌蓝字；
+    // 聚焦 = 白底深字；默认 = fill_fill_2 底 + text_desc。
+    const TextStyle capsuleStyle =
+        Text(detail::tokens::episodeCapsuleFont, style::textDesc, 400.0f, HAlign::Center,
+             VAlign::Middle, Overflow::Clip);
+    for (size_t i = 0; i < m_groupRects.size() && i < m_groups.size(); ++i)
+    {
+      const bool focused = Host().Focus().IsFocused("ep-group-" + std::to_string(i));
+      const bool active = static_cast<int>(i) == m_activeGroup;
+      dc.FillRoundedRect(m_groupRects[i], kCapsuleRadius, focused ? style::textTitle : style::fillFill2);
+      TextStyle text = capsuleStyle;
+      text.color = focused ? detail::tokens::capsuleFocusedText
+                           : (active ? detail::tokens::capsuleSelectedText : style::textDesc);
+      dc.DrawText(m_groups[i].title, m_groupRects[i], text);
+    }
+
+    TextStyle title = Text(60.0f, style::textTitle);
+    dc.DrawText(Wide(m_title), m_titleRect, title);
+    if (!m_viewTypeLayout.card.IsEmpty())
+    {
+      const Point origin{m_viewTypeLayout.card.x - viewtype::kContainerPad,
+                         m_viewTypeLayout.card.y - viewtype::kContainerPad};
+      viewtype::DrawContainer(dc, origin);
+      viewtype::Draw(dc, m_viewTypeLayout, m_cardMode,
+                     Host().Focus().IsFocused(viewtype::CardId("eplist-vt-")),
+                     Host().Focus().IsFocused(viewtype::ButtonId("eplist-vt-")));
     }
 
     if (!m_error.empty())
@@ -237,9 +384,23 @@ public:
 
   std::string DebugState() const override
   {
-    return "title=" + m_title + " seasons=" + std::to_string(m_seasons.size()) +
-           " episodes=" + std::to_string(m_episodes.size()) +
-           " selected=" + m_selectedSeason + " error=" + (m_error.empty() ? "0" : "1") +
+    std::string titles;
+    for (size_t i = 0; i < m_groups.size(); ++i)
+    {
+      if (i > 0) titles += "|";
+      titles += Narrow(m_groups[i].title);
+    }
+    return "title=" + m_title + " seasons=0 episodes=" + std::to_string(m_episodes.size()) +
+           " groups=" + std::to_string(m_groups.size()) +
+           " group=" + std::to_string(m_activeGroup) +
+           " selected=" + (m_groups.empty() ? std::string()
+                                            : Narrow(m_groups[static_cast<size_t>(std::clamp(
+                                                  m_activeGroup, 0,
+                                                  static_cast<int>(m_groups.size()) - 1))].title)) +
+           " cards=" + std::to_string(m_episodeRects.size()) +
+           " scroll=" + std::to_string(static_cast<int>(std::lround(m_page.scroll.offset))) +
+           " titles=" + titles +
+           " error=" + (m_error.empty() ? "0" : "1") +
            " view=" + (m_cardMode ? std::string("card") : std::string("button")) +
            " buttons=" + std::to_string(m_episodeButtonRects.size());
   }
@@ -248,11 +409,39 @@ private:
   static PageScrollMetrics Metrics()
   {
     PageScrollMetrics metrics;
-    metrics.padTop = 40.0f;
-    metrics.padBottom = 40.0f;
+    metrics.padTop = kGridTop;
+    metrics.padBottom = kGridBottom;
     metrics.viewportInset = 0.0f;
     metrics.focusFraction = 0.30f;
     return metrics;
+  }
+
+  static std::string EpisodeGuidFromFocusId(std::string const& focused)
+  {
+    if (focused.rfind("ep-card-", 0) == 0) return focused.substr(8);
+    if (focused.rfind("ep-button-", 0) == 0) return focused.substr(10);
+    return {};
+  }
+
+  int EpisodeIndexFromFocusId(std::string const& focused) const
+  {
+    const std::string guid = EpisodeGuidFromFocusId(focused);
+    if (guid.empty()) return -1;
+    auto it = m_guidToIndex.find(guid);
+    return it == m_guidToIndex.end() ? -1 : it->second;
+  }
+
+  // 官方 `C0387Op.j`：网格里的剧集获焦时，把顶部胶囊选中同步到该集所属组。
+  void SyncGroupFromFocus()
+  {
+    const std::string& focused = Host().Focus().FocusedId();
+    if (focused.empty() || focused == m_lastFocus) return;
+    const int index = EpisodeIndexFromFocusId(focused);
+    if (index >= 0 && index < static_cast<int>(m_episodeGroup.size()))
+    {
+      m_activeGroup = m_episodeGroup[static_cast<size_t>(index)];
+      m_currentEpisode = index;
+    }
   }
 
   void EnsureFocusedVisible()
@@ -260,6 +449,8 @@ private:
     const std::string& focused = Host().Focus().FocusedId();
     if (focused.empty() || focused == m_lastFocus) return;
     m_lastFocus = focused;
+    // 头部与胶囊行是固定叠层，不参与页面滚动；只有网格里的剧集需要露出。
+    if (EpisodeIndexFromFocusId(focused) < 0) return;
     for (auto const& entry : Host().Focus().Entries())
     {
       if (entry.id != focused) continue;
@@ -269,63 +460,36 @@ private:
     }
   }
 
-  void LoadSeasons(ScreenContext& ctx)
+  float GridRowTop(size_t episodeIndex) const
   {
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string guid = m_guid;
-    ctx.vod.GetSeasonsAsync(guid, [this, queue, token, epoch, guid](ApiResult result,
-                                                                   std::vector<MediaCard> seasons) {
-      queue->Post(0, [this, token, epoch, guid, result, seasons = std::move(seasons)]() {
-        if (!token->alive || epoch != m_epoch) return;
-        m_loading = false;
-        if (!result.transportOk)
-        {
-          m_error = "连不上服务器";
-          return;
-        }
-        if (result.code != 0)
-        {
-          m_error = "读取季失败（code=" + std::to_string(result.code) + "）";
-          return;
-        }
-        m_seasons = std::move(seasons);
-        if (!m_seasons.empty())
-        {
-          bool found = false;
-          for (auto const& season : m_seasons)
-            if (season.guid == m_selectedSeason) found = true;
-          if (!found) m_selectedSeason = m_seasons.front().guid;
-          LoadEpisodes(Host().Context(), m_selectedSeason);
-        }
-        else
-        {
-          // 单集/无季的条目：直接把 guid 当季取一次。
-          LoadEpisodes(Host().Context(), m_guid);
-        }
-      });
-    });
+    if (m_cardMode)
+      return static_cast<float>(episodeIndex / 4) * (size::episodeCardH + 96.0f + 40.0f);
+    return static_cast<float>(episodeIndex / 15) * (64.0f + 18.0f);
   }
 
-  void SelectSeason(std::string const& season)
+  // 官方 `C1308h3.j` case 6：胶囊选中随焦点变化，并把网格滚到该组第一集（不抢焦点）。
+  void SelectGroup(int index)
   {
-    if (season.empty() || season == m_selectedSeason) return;
-    m_selectedSeason = season;
-    m_episodes.clear();
-    LoadEpisodes(Host().Context(), season);
+    if (index < 0 || index >= static_cast<int>(m_groups.size()) || index == m_activeGroup) return;
+    m_activeGroup = index;
+    const auto& order = m_groups[static_cast<size_t>(index)].order;
+    if (order.empty()) return;
+    // 切换组后「最后聚焦集」跟着落到该组首集，否则胶囊按下会跳回旧组并回退胶囊/网格。
+    m_currentEpisode = static_cast<int>(order.front());
+    // 滚到该组第一集贴网格顶（屏幕坐标 230 处），对应偏移就是它的行顶。
+    m_page.scroll.SetTarget(GridRowTop(order.front()));
   }
 
-  void LoadEpisodes(ScreenContext& ctx, std::string const& season)
+  void LoadEpisodes(ScreenContext& ctx)
   {
     m_loading = true;
     auto token = m_token;
     const unsigned epoch = m_epoch;
     MessageQueue* queue = &Host().Messages();
-    ctx.vod.GetEpisodesAsync(season, [this, queue, token, epoch, season](ApiResult result,
-                                                                        std::vector<EpisodeItem> eps) {
-      queue->Post(0, [this, token, epoch, season, result, eps = std::move(eps)]() {
-        if (!token->alive || epoch != m_epoch || season != m_selectedSeason) return;
+    ctx.vod.GetEpisodesAsync(m_guid, [this, queue, token, epoch](ApiResult result,
+                                                                 std::vector<EpisodeItem> eps) {
+      queue->Post(0, [this, token, epoch, result, eps = std::move(eps)]() {
+        if (!token->alive || epoch != m_epoch) return;
         m_loading = false;
         if (!result.transportOk)
         {
@@ -338,7 +502,21 @@ private:
           return;
         }
         m_episodes = std::move(eps);
-        FnTv::Log("UI 剧集：季 %s -> %zu 集", season.c_str(), m_episodes.size());
+        m_groups = BuildEpisodeGroups(m_episodes);
+        m_episodeGroup.assign(m_episodes.size(), 0);
+        for (size_t g = 0; g < m_groups.size(); ++g)
+          for (size_t idx : m_groups[g].order)
+            if (idx < m_episodeGroup.size()) m_episodeGroup[idx] = static_cast<int>(g);
+        m_guidToIndex.clear();
+        for (size_t i = 0; i < m_episodes.size(); ++i)
+          m_guidToIndex[m_episodes[i].guid] = static_cast<int>(i);
+        const EpisodePosition pos = FindEpisodePosition(m_groups, m_episodes, m_playId);
+        m_activeGroup = m_groups.empty() ? 0 : static_cast<int>(pos.group);
+        m_currentEpisode = pos.episode < m_episodes.size() ? static_cast<int>(pos.episode) : 0;
+        m_page.scroll.SetOffset(0.0f);
+        if (pos.episode < m_episodes.size()) m_pendingFocusGuid = m_episodes[pos.episode].guid;
+        FnTv::Log("UI 剧集：季 %s -> %zu 集 %zu 组，定位组 %d 集 %zu", m_guid.c_str(),
+                  m_episodes.size(), m_groups.size(), m_activeGroup, pos.episode);
       });
     });
   }
@@ -347,7 +525,7 @@ private:
   {
     m_error.clear();
     m_loading = true;
-    LoadEpisodes(Host().Context(), m_selectedSeason.empty() ? m_guid : m_selectedSeason);
+    LoadEpisodes(Host().Context());
   }
 
   void EnsurePoster(std::string const& url)
@@ -392,7 +570,12 @@ private:
                                          bool hasValue) {
           queue->Post(0, [this, token, epoch, seq, pref, hasValue]() {
             if (!token->alive || epoch != m_epoch || seq != m_prefSeq || !hasValue) return;
-            m_cardMode = services::accountsettings::Normalized(pref.viewType) != "button";
+            const bool cardMode = services::accountsettings::Normalized(pref.viewType) != "button";
+            if (cardMode == m_cardMode) return;
+            m_cardMode = cardMode;
+            // 官方回调只重灌适配器，不改选中组；若当前焦点落在剧集上，切到新模式的同一条目。
+            const std::string guid = EpisodeGuidFromFocusId(Host().Focus().FocusedId());
+            if (!guid.empty()) m_pendingFocusGuid = guid;
           });
         });
   }
@@ -470,10 +653,15 @@ private:
   unsigned m_epoch = 0;
   std::string m_guid;
   std::string m_title;
-  std::string m_selectedSeason;
-  std::vector<MediaCard> m_seasons;
+  std::string m_playId;
+  std::vector<EpisodeGroup> m_groups;
+  int m_activeGroup = 0;
+  int m_currentEpisode = 0;  // 最后聚焦的剧集下标（官方 rootView.setEpisodeIndex 的 q）
+  float m_groupStripOffset = 0.0f;
   std::vector<EpisodeItem> m_episodes;
-  std::vector<Rect> m_seasonRects;
+  std::vector<int> m_episodeGroup;
+  std::map<std::string, int> m_guidToIndex;
+  std::vector<Rect> m_groupRects;
   std::vector<Rect> m_episodeRects;
   std::vector<Rect> m_episodeButtonRects;
   bool m_cardMode = true;
@@ -484,9 +672,9 @@ private:
   Rect m_titleRect{};
   Rect m_stateArea{};
   Rect m_retryRect{};
+  std::string m_pendingFocusGuid;
   std::string m_error;
   bool m_loading = true;
-  bool m_direct = false;
   ScrollablePage m_page;
   std::string m_lastFocus;
   double m_clock = 0.0;
