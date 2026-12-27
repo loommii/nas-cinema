@@ -3,9 +3,8 @@
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h，归类 b。
 //
 // 补丁（相对上游）：
-//   1. 删 filter graph 分支（m_pFilterGraph/FilterOpen/FilterProcess/SetFilters）
-//      与 CDVDVideoPPFFmpeg（m_postProc）。代价是 <1080p 的软件去隔行缺失，
-//      当前可接受；硬解路径本来就不走 filter。
+//   1. 保留 filter graph 分支（去隔行 bwdif / 旋转 transpose、vflip/hflip）；
+//      删 CDVDVideoPPFFmpeg（m_postProc）—— 默认关闭、与软解滤镜无关，不移植。
 //   2. CDVDVideoCodec/ICallbackHWAccel 由契约 contracts/VideoCodec.h 提供，本头不重复声明。
 //   3. CDVDCodecOptions 在 codec/DVDCodecs.h（上游在 DVDCodecs.h，同位置）。
 //   4. 软解缓冲（CVideoBufferFFmpeg）与池（CVideoBufferPoolFFmpeg）的声明放在本头里：
@@ -27,6 +26,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 }
@@ -126,6 +126,12 @@ protected:
   void Dispose();
   static enum AVPixelFormat GetFormat(struct AVCodecContext* avctx, const AVPixelFormat* fmt);
 
+  int FilterOpen(const std::string& filters, bool scale);
+  void FilterClose();
+  // signalEof 只在解码器真正排空后置位：DRAIN 期间顶层也会调本函数取滤镜输出，
+  // 那时提前给 buffersrc 送 NULL 会让后续解码帧被拒收（上游把两件事都绑在 DRAIN 上）
+  CDVDVideoCodec::VCReturn FilterProcess(AVFrame* frame, bool signalEof = false);
+  void SetFilters();
   void UpdateName();
   bool SetPictureParams(VideoPicture* pVideoPicture);
   void SetHardware(IHardwareDecoder* hardware);
@@ -134,6 +140,16 @@ protected:
   AVFrame* m_pDecodedFrame = nullptr;
   AVCodecContext* m_pCodecContext = nullptr;
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
+
+  // 软解滤镜图（对应上游 DVDVideoCodecFFmpeg.h:67-73）：去隔行/旋转/格式转换
+  std::string m_filters;
+  std::string m_filters_next;
+  AVFilterGraph* m_pFilterGraph = nullptr;
+  AVFilterContext* m_pFilterIn = nullptr;
+  AVFilterContext* m_pFilterOut = nullptr;
+  AVFrame* m_pFilterFrame = nullptr;
+  bool m_filterEof = false;
+  int m_iOrientation = 0;
 
   bool m_eof = false;
 

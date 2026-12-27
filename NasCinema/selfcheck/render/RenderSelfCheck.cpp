@@ -1281,6 +1281,282 @@ bool RenderWithDxva(ID3D11Device* device,
   return ok;
 }
 
+// 软解上传的奇数宽度色度对齐（issue #109）：直接构造 CRendererDXVA 的缓冲并回读纹理。
+// 8bit（YUV420P / NV12）与 10bit（YUV420P10 / P010）各一组，宽度取奇数 65。
+class COddWidthBuffer : public CVideoBuffer
+{
+public:
+  COddWidthBuffer(AVPixelFormat format, int lumaStride, int chromaStride, int height, bool planar)
+    : CVideoBuffer(0), m_format(format)
+  {
+    m_y.resize(static_cast<size_t>(lumaStride) * height);
+    m_uv.resize(static_cast<size_t>(chromaStride) * (height >> 1));
+    m_planes[0] = m_y.data();
+    m_planes[1] = m_uv.data();
+    m_strides[0] = lumaStride;
+    m_strides[1] = chromaStride;
+    if (planar)
+    {
+      m_v.resize(static_cast<size_t>(chromaStride) * (height >> 1));
+      m_planes[2] = m_v.data();
+      m_strides[2] = chromaStride;
+    }
+  }
+
+  AVPixelFormat GetFormat() override { return m_format; }
+  void GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES]) override
+  {
+    for (int i = 0; i < YuvImage::MAX_PLANES; i++)
+      planes[i] = m_planes[i];
+  }
+  void GetStrides(int (&strides)[YuvImage::MAX_PLANES]) override
+  {
+    for (int i = 0; i < YuvImage::MAX_PLANES; i++)
+      strides[i] = m_strides[i];
+  }
+
+  std::vector<uint8_t> m_y;
+  std::vector<uint8_t> m_uv;
+  std::vector<uint8_t> m_v;
+
+private:
+  AVPixelFormat m_format;
+  uint8_t* m_planes[YuvImage::MAX_PLANES] = {};
+  int m_strides[YuvImage::MAX_PLANES] = {};
+};
+
+bool ReadBackTexture(ID3D11Device* device,
+                     ID3D11DeviceContext* context,
+                     ID3D11Resource* resource,
+                     std::vector<uint8_t>& data,
+                     UINT& rowPitch,
+                     UINT& height)
+{
+  ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(resource->QueryInterface(IID_PPV_ARGS(texture.GetAddressOf()))))
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = {};
+  texture->GetDesc(&desc);
+  height = desc.Height;
+
+  D3D11_TEXTURE2D_DESC stagingDesc = desc;
+  stagingDesc.Usage = D3D11_USAGE_STAGING;
+  stagingDesc.BindFlags = 0;
+  stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  stagingDesc.MiscFlags = 0;
+
+  ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())))
+    return false;
+
+  context->CopyResource(staging.Get(), texture.Get());
+  context->Flush();
+
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+    return false;
+
+  rowPitch = mapped.RowPitch;
+  // NV12/P010 等半平面格式的色度平面紧跟在亮度平面之后，回读要带上额外的 1/2 高度
+  const UINT totalRows = height + (height >> 1);
+  data.resize(static_cast<size_t>(rowPitch) * totalRows);
+  memcpy(data.data(), mapped.pData, data.size());
+  context->Unmap(staging.Get(), 0);
+  return true;
+}
+
+void RunOddWidthUploadTests(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+  const int width = 65;
+  const int height = 33;
+  const int chromaWidth = (width + 1) >> 1; // 33
+  const int chromaHeight = height >> 1;     // 16
+
+  // 8bit：YUV420P（平面 U/V → NV12）与 NV12（半平面拷贝）
+  for (int variant = 0; variant < 2; variant++)
+  {
+    const bool planar = variant == 0;
+    const AVPixelFormat format = planar ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
+    const char* name = planar ? "奇数宽度 8bit YUV420P 平面→NV12" : "奇数宽度 8bit NV12 半平面";
+    const int lumaStride = width;
+    const int chromaStride = planar ? chromaWidth : chromaWidth * 2;
+    COddWidthBuffer buffer(format, lumaStride, chromaStride, height, planar);
+
+    for (int y = 0; y < height; y++)
+      for (int x = 0; x < width; x++)
+        buffer.m_y[static_cast<size_t>(y) * lumaStride + x] = static_cast<uint8_t>((x + y) & 0xFF);
+
+    for (int y = 0; y < chromaHeight; y++)
+    {
+      uint8_t* row = buffer.m_uv.data() + static_cast<size_t>(y) * chromaStride;
+      if (planar)
+      {
+        for (int x = 0; x < chromaWidth; x++)
+        {
+          row[x] = 0x11;
+          buffer.m_v[static_cast<size_t>(y) * chromaStride + x] = 0x22;
+        }
+        // 最右一列色度放哨兵值：漏拷时读回不会是这两个字节
+        row[chromaWidth - 1] = 0xAB;
+        buffer.m_v[static_cast<size_t>(y) * chromaStride + chromaWidth - 1] = 0xCD;
+      }
+      else
+      {
+        for (int x = 0; x < chromaWidth; x++)
+        {
+          row[x * 2] = 0x11;
+          row[x * 2 + 1] = 0x22;
+        }
+        row[(chromaWidth - 1) * 2] = 0xAB;
+        row[(chromaWidth - 1) * 2 + 1] = 0xCD;
+      }
+    }
+
+    VideoPicture picture;
+    picture.videoBuffer = &buffer;
+    picture.iWidth = width;
+    picture.iHeight = height;
+    picture.iDisplayWidth = width;
+    picture.iDisplayHeight = height;
+    picture.colorBits = 8;
+    picture.color_primaries = AVCOL_PRI_BT709;
+    picture.color_transfer = AVCOL_TRC_BT709;
+    picture.color_space = AVCOL_SPC_BT709;
+
+    CRendererDXVA::CRenderBufferImpl renderBuffer(format, width, height);
+    renderBuffer.AppendPicture(picture);
+    const bool uploaded = renderBuffer.UploadBuffer();
+
+    std::vector<uint8_t> data;
+    UINT rowPitch = 0;
+    UINT texHeight = 0;
+    ComPtr<ID3D11Resource> resource;
+    unsigned index = 0;
+    const bool readOk = uploaded && SUCCEEDED(renderBuffer.GetResource(resource.GetAddressOf(), &index)) &&
+                        ReadBackTexture(device, context, resource.Get(), data, rowPitch, texHeight);
+
+    bool chromaOk = false;
+    std::string detail;
+    if (readOk)
+    {
+      const size_t uvOffset = static_cast<size_t>(texHeight) * rowPitch;
+      const size_t lastPair = uvOffset + static_cast<size_t>((chromaWidth - 1) * 2);
+      chromaOk = data[lastPair] == 0xAB && data[lastPair + 1] == 0xCD;
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "lastPair=(%02X,%02X) expect=(AB,CD)", data[lastPair],
+                    data[lastPair + 1]);
+      detail = buf;
+    }
+    else
+    {
+      detail = uploaded ? "纹理回读失败" : "UploadBuffer 失败";
+    }
+
+    Check(chromaOk, name, detail);
+    renderBuffer.ReleasePicture();
+  }
+
+  // 10bit：YUV420P10（平面 U/V → P010，样本左移 6）与 P010（半平面拷贝）
+  for (int variant = 0; variant < 2; variant++)
+  {
+    const bool planar = variant == 0;
+    const AVPixelFormat format = planar ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_P010;
+    const char* name = planar ? "奇数宽度 10bit YUV420P10 平面→P010" : "奇数宽度 10bit P010 半平面";
+    const int lumaStride = width * 2;
+    const int chromaStride = planar ? chromaWidth * 2 : chromaWidth * 4;
+    COddWidthBuffer buffer(format, lumaStride, chromaStride, height, planar);
+
+    for (int y = 0; y < height; y++)
+    {
+      auto* row = reinterpret_cast<uint16_t*>(buffer.m_y.data() + static_cast<size_t>(y) * lumaStride);
+      for (int x = 0; x < width; x++)
+        row[x] = static_cast<uint16_t>((x + y) & 0x3FF);
+    }
+
+    const uint16_t uBase = 0x155;
+    const uint16_t vBase = 0x0AA;
+    const uint16_t uLast = 0x2AA;
+    const uint16_t vLast = 0x1FF;
+    for (int y = 0; y < chromaHeight; y++)
+    {
+      auto* row = reinterpret_cast<uint16_t*>(buffer.m_uv.data() + static_cast<size_t>(y) * chromaStride);
+      auto* vrow = planar ? reinterpret_cast<uint16_t*>(buffer.m_v.data() +
+                                                        static_cast<size_t>(y) * chromaStride)
+                          : nullptr;
+      if (planar)
+      {
+        for (int x = 0; x < chromaWidth; x++)
+        {
+          row[x] = uBase;
+          vrow[x] = vBase;
+        }
+        row[chromaWidth - 1] = uLast;
+        vrow[chromaWidth - 1] = vLast;
+      }
+      else
+      {
+        for (int x = 0; x < chromaWidth; x++)
+        {
+          row[x * 2] = uBase;
+          row[x * 2 + 1] = vBase;
+        }
+        row[(chromaWidth - 1) * 2] = uLast;
+        row[(chromaWidth - 1) * 2 + 1] = vLast;
+      }
+    }
+
+    VideoPicture picture;
+    picture.videoBuffer = &buffer;
+    picture.iWidth = width;
+    picture.iHeight = height;
+    picture.iDisplayWidth = width;
+    picture.iDisplayHeight = height;
+    picture.colorBits = 10;
+    picture.color_primaries = AVCOL_PRI_BT709;
+    picture.color_transfer = AVCOL_TRC_BT709;
+    picture.color_space = AVCOL_SPC_BT709;
+
+    CRendererDXVA::CRenderBufferImpl renderBuffer(format, width, height);
+    renderBuffer.AppendPicture(picture);
+    const bool uploaded = renderBuffer.UploadBuffer();
+
+    std::vector<uint8_t> data;
+    UINT rowPitch = 0;
+    UINT texHeight = 0;
+    ComPtr<ID3D11Resource> resource;
+    unsigned index = 0;
+    const bool readOk = uploaded && SUCCEEDED(renderBuffer.GetResource(resource.GetAddressOf(), &index)) &&
+                        ReadBackTexture(device, context, resource.Get(), data, rowPitch, texHeight);
+
+    // 平面路径经过 <<6 左对齐；P010 半平面由解码器保证已经左对齐，拷贝不改变样本值
+    const uint16_t expectU = planar ? static_cast<uint16_t>(uLast << 6) : uLast;
+    const uint16_t expectV = planar ? static_cast<uint16_t>(vLast << 6) : vLast;
+
+    bool chromaOk = false;
+    std::string detail;
+    if (readOk)
+    {
+      const size_t uvOffset = static_cast<size_t>(texHeight) * rowPitch;
+      const size_t lastPair = uvOffset + static_cast<size_t>((chromaWidth - 1) * 2) * 2;
+      const auto gotU = *reinterpret_cast<const uint16_t*>(data.data() + lastPair);
+      const auto gotV = *reinterpret_cast<const uint16_t*>(data.data() + lastPair + 2);
+      chromaOk = gotU == expectU && gotV == expectV;
+      char buf[200];
+      std::snprintf(buf, sizeof(buf), "lastPair=(%04X,%04X) expect=(%04X,%04X)", gotU, gotV, expectU,
+                    expectV);
+      detail = buf;
+    }
+    else
+    {
+      detail = uploaded ? "纹理回读失败" : "UploadBuffer 失败";
+    }
+
+    Check(chromaOk, name, detail);
+    renderBuffer.ReleasePicture();
+  }
+}
+
 void RunDxvaTests(CStubWinSystem& winSystem, ID3D11Device* device, ID3D11DeviceContext* context)
 {
   // 16:9 SDR：NV12 3840x2160 → 2560x1440，两帧内容不同 → 哈希必须不同
@@ -1559,6 +1835,9 @@ int main()
   {
     std::printf("\n---- 4) DXVA-HD 出图 + HDR10→SDR 色调映射 ----\n");
     RunDxvaTests(winSystem, device.Get(), context.Get());
+
+    std::printf("\n---- 5) 软解上传：奇数宽度色度对齐（issue #109）----\n");
+    RunOddWidthUploadTests(device.Get(), context.Get());
   }
 
   CServiceBroker::Unregister();

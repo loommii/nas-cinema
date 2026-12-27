@@ -61,6 +61,7 @@ public:
 
   // 反交织方法的可选集：NONE 恒可用，其余由渲染器上报（Kodi ProcessInfo.cpp:247-291）
   virtual EINTERLACEMETHOD GetFallbackDeintMethod();
+  virtual void SetSwDeinterlacingMethods();
   void UpdateDeinterlacingMethods(std::list<EINTERLACEMETHOD>& methods);
   bool Supports(EINTERLACEMETHOD method) const;
   void SetDeinterlacingMethodDefault(EINTERLACEMETHOD method);
