@@ -15,9 +15,8 @@
 
 class CRendererDXVA : public CRendererBase
 {
-  class CRenderBufferImpl;
-
 public:
+  class CRenderBufferImpl;
   ~CRendererDXVA() override = default;
 
   CRenderInfo GetRenderInfo() override;

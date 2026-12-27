@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.2.0 {#v1-7-2-0}
+
+*2026-12-27* · [Download NasCinema-1.7.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.2.0/NasCinema-1.7.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.2.0)
+
+Software decoding now handles interlaced video properly — 1080i and other interlaced sources no longer show combing when using Software decoding.
+
+Also fixed: software decoding some videos with an odd width could leave the rightmost column of colour off.
+
+Upgrade: install directly from 1.7.1.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.1.0 {#v1-7-1-0}
 
 *2026-12-26* · [Download NasCinema-1.7.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.1.0/NasCinema-1.7.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.1.0)

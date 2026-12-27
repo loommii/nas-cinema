@@ -128,6 +128,8 @@ void CropSource(CRect& src, CRect& dst, const CRect& target, UINT rotation)
 // 样本只有低 10 位有效，直接放进 P010 纹理会被 VideoProcessor 当成 <<6 后的值，
 // 结果亮度/色度只剩最低几位 —— 画面变绿且几乎不动（issue #103 软解实机现象）。
 // 对应上游 memcpy_aligned(bpp != 0 && bpp != 16) 的 xmm << (16 - bpp)。
+// width 是「样本/字节数」：8bit 按字节，10/16bit 按 16bit 样本；行拷贝长度同时受源/目标
+// stride 约束，避免奇数宽度色度行在窄 stride 上越界（issue #109）。
 void CopyPlane(const uint8_t* src,
                int srcStride,
                unsigned height,
@@ -136,18 +138,27 @@ void CopyPlane(const uint8_t* src,
                int dstStride,
                uint8_t bpp = 8)
 {
-  const size_t bytes = bpp == 8 ? width : static_cast<size_t>(width) * 2;
   if (bpp == 10)
   {
+    size_t samples = width;
+    if (srcStride > 0)
+      samples = std::min(samples, static_cast<size_t>(srcStride) / 2);
+    if (dstStride > 0)
+      samples = std::min(samples, static_cast<size_t>(dstStride) / 2);
     for (unsigned y = 0; y < height; y++)
     {
       const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * srcStride);
       uint16_t* d = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(y) * dstStride);
-      for (unsigned x = 0; x < width; x++)
+      for (size_t x = 0; x < samples; x++)
         d[x] = static_cast<uint16_t>(s[x] << 6);
     }
     return;
   }
+  size_t bytes = bpp == 8 ? width : static_cast<size_t>(width) * 2;
+  if (srcStride > 0)
+    bytes = std::min(bytes, static_cast<size_t>(srcStride));
+  if (dstStride > 0)
+    bytes = std::min(bytes, static_cast<size_t>(dstStride));
   for (unsigned y = 0; y < height; y++)
     memcpy(dst + static_cast<size_t>(y) * dstStride, src + static_cast<size_t>(y) * srcStride, bytes);
 }
@@ -162,8 +173,16 @@ void ConvertYuv420PlanarToNV12(const uint8_t* const (&src)[3],
                                uint8_t bpp)
 {
   const unsigned chromaHeight = height >> 1;
-  const unsigned chromaWidth = width >> 1;
+  // 奇数宽度按向上取整：Kodi 的 chroma_width = (width + 1) >> 1（memcpy_sse2.h:174、:254），
+  // 用 width >> 1 会漏掉最右一列色度（issue #109）。
+  size_t chromaWidth = (width + 1) >> 1;
   const size_t bytesPerSample = bpp == 8 ? 1 : 2;
+  if (srcStride[1] > 0)
+    chromaWidth = std::min(chromaWidth, static_cast<size_t>(srcStride[1]) / bytesPerSample);
+  if (srcStride[2] > 0)
+    chromaWidth = std::min(chromaWidth, static_cast<size_t>(srcStride[2]) / bytesPerSample);
+  if (dstStride > 0)
+    chromaWidth = std::min(chromaWidth, static_cast<size_t>(dstStride) / (2 * bytesPerSample));
 
   for (unsigned y = 0; y < chromaHeight; y++)
   {
@@ -173,7 +192,7 @@ void ConvertYuv420PlanarToNV12(const uint8_t* const (&src)[3],
 
     if (bytesPerSample == 1)
     {
-      for (unsigned x = 0; x < chromaWidth; x++)
+      for (size_t x = 0; x < chromaWidth; x++)
       {
         out[x * 2] = u[x];
         out[x * 2 + 1] = v[x];
@@ -185,7 +204,7 @@ void ConvertYuv420PlanarToNV12(const uint8_t* const (&src)[3],
       const uint16_t* v16 = reinterpret_cast<const uint16_t*>(v);
       uint16_t* out16 = reinterpret_cast<uint16_t*>(out);
       const uint8_t shift = bpp == 10 ? 6 : 0; // P010 左对齐；上游 convert_yuv420_p01x_chrome 同
-      for (unsigned x = 0; x < chromaWidth; x++)
+      for (size_t x = 0; x < chromaWidth; x++)
       {
         out16[x * 2] = static_cast<uint16_t>(u16[x] << shift);
         out16[x * 2 + 1] = static_cast<uint16_t>(v16[x] << shift);
@@ -674,8 +693,11 @@ bool CRendererDXVA::CRenderBufferImpl::UploadToTexture()
       bufferFormat == AV_PIX_FMT_P016)
   {
     const uint8_t bpp = bufferFormat == AV_PIX_FMT_NV12 ? 8 : 16;
+    // 半平面色度每行有 ceil(width/2) 个 UV 对，每对 2 个样本；按 width 拷贝在奇数宽度下
+    // 会漏掉最后一对（issue #109）。
+    const unsigned chromaWidth = (width + 1) >> 1;
     CopyPlane(src[0], srcStride[0], height, width, dst[0], dstStride[0], bpp);
-    CopyPlane(src[1], srcStride[1], height >> 1, width, dst[1], dstStride[1], bpp);
+    CopyPlane(src[1], srcStride[1], height >> 1, chromaWidth * 2, dst[1], dstStride[1], bpp);
   }
   else if (bufferFormat == AV_PIX_FMT_YUV420P)
   {

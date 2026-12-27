@@ -47,7 +47,6 @@ try {
     'NasCinema\src\kodi\player\overlay\DVDOverlayContainer.cpp',
     'NasCinema\src\kodi\player\subtitles\DVDSubtitlesLibass.cpp',
     'NasCinema\src\kodi\player\subtitles\SubtitlesAdapter.cpp',
-    'NasCinema\src\kodi\player\subtitles\DVDSubtitleTagSami.cpp',
     'NasCinema\src\kodi\buffer\VideoBuffer.cpp',
     'NasCinema\src\kodi\buffer\VideoPicture.cpp',
     'NasCinema\src\kodi\render\dx\D3DResource.cpp',

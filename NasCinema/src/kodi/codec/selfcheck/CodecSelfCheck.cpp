@@ -226,11 +226,14 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
   // m_iLastKeyframe 在每次 AddData 里 +1，起播门槛是「距上一个关键帧的包数」
   // 与 6000000/diffPTS 的比较（DVDVideoCodecFFmpeg.cpp:862-878）——
   // 一次塞进几十个包会让这个计数虚高，起播判定与真实播放时不一致。
+  // AddData 返回 false 是「解码器要先把已解码的帧取走」的背压信号（EAGAIN）。
+  // 播放线程会把这包 SendMessageBack 重投；自测必须同样保留重试，不能丢包。
+  DemuxPacket* pendingVideo = nullptr;
   while (!eof && ++guard < kMaxIterations)
   {
     if (!draining)
     {
-      DemuxPacket* packet = demuxer.Read();
+      DemuxPacket* packet = pendingVideo ? pendingVideo : demuxer.Read();
       if (!packet)
       {
         codec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
@@ -238,20 +241,31 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
       }
       else if (packet->iSize == 0 && packet->iStreamId < 0)
       {
+        if (pendingVideo == packet)
+          pendingVideo = nullptr;
         CDVDDemuxUtils::FreeDemuxPacket(packet);
         codec->SetCodecControl(DVD_CODEC_CTRL_DRAIN);
         draining = true;
       }
-      else
+      else if (packet->iStreamId == videoStream->uniqueId)
       {
-        if (packet->iStreamId == videoStream->uniqueId)
+        const bool accepted = codec->AddData(*packet);
+        if (accepted)
         {
           stats.videoPackets++;
-          const bool accepted = codec->AddData(*packet);
           if (verbose && stats.videoPackets <= 3)
-            std::printf("[INFO] AddData #%d size=%d accepted=%d\n", stats.videoPackets,
-                        packet->iSize, accepted ? 1 : 0);
+            std::printf("[INFO] AddData #%d size=%d accepted=1\n", stats.videoPackets,
+                        packet->iSize);
+          CDVDDemuxUtils::FreeDemuxPacket(packet);
+          pendingVideo = nullptr;
         }
+        else
+        {
+          pendingVideo = packet;
+        }
+      }
+      else
+      {
         CDVDDemuxUtils::FreeDemuxPacket(packet);
       }
     }
@@ -366,6 +380,8 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
         break;
     }
   }
+  if (pendingVideo)
+    CDVDDemuxUtils::FreeDemuxPacket(pendingVideo);
 
   const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - startTime)
@@ -373,8 +389,12 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
 
   // ---------------------------------------------------------------- 结果
   const int fpsDen = video->iFpsScale > 0 ? video->iFpsScale : 1;
-  const int expectedFrames =
+  int expectedFrames =
       static_cast<int>(static_cast<int64_t>(demuxer.GetStreamLength()) * video->iFpsRate / fpsDen / 1000);
+  // bwdif mode=1 是 send_field（每场一帧）：交织片源软解去隔行后帧数翻倍（25i → 50p）
+  const std::string deintMethod = processInfo->GetVideoDeintMethod();
+  if (deintMethod.rfind("bwdif=1", 0) == 0)
+    expectedFrames *= 2;
 
   std::printf("\n[RESULT] videoPackets=%d framesOutput=%d droppedByFlag=%d interlaced=%d\n",
               stats.videoPackets, stats.framesOutput, stats.framesDroppedByFlag,
@@ -386,6 +406,8 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
               stats.hdrType);
   std::printf("[RESULT] pts: first=%.0f last=%.0f span=%.3f s\n", stats.firstPts, stats.lastPts,
               stats.lastPts > 0 ? (stats.lastPts - stats.firstPts) / DVD_TIME_BASE : 0.0);
+  std::printf("[RESULT] interlaced=%d deintMethod=%s\n", processInfo->GetVideoInterlaced() ? 1 : 0,
+              deintMethod.c_str());
   std::printf("[RESULT] decodeMs=%lld\n", static_cast<long long>(elapsedMs));
 
   std::printf("[RESULT] pool samples (every %d frames):", kSampleInterval);
@@ -442,6 +464,13 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
   // 判据 4：几何（显示宽高比不能为 0，否则渲染侧 CalcDestRect 会除零）
   Check(stats.width > 0 && stats.height > 0 && stats.displayWidth > 0 && stats.displayHeight > 0,
         "picture geometry populated");
+
+  // 判据 5：软解交织片源必须进 bwdif 滤镜（issue #110）
+  if (forceSoftware && processInfo->GetVideoInterlaced())
+  {
+    Check(deintMethod.rfind("bwdif", 0) == 0,
+          "software deinterlace filter active for interlaced source", "deintMethod=" + deintMethod);
+  }
   } // end of video section (videoStream != nullptr)
 
   // ---------------------------------------------------------------- 音频解码

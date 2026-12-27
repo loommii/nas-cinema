@@ -12,6 +12,7 @@
 #include "kodi/platform/CriticalSection.h"
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/ServiceBroker.h"
+#include "kodi/platform/StringUtils.h"
 #include "kodi/player/ProcessInfo.h"
 
 #include <algorithm>
@@ -20,9 +21,25 @@
 #include <deque>
 
 extern "C" {
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 }
+
+namespace
+{
+// 对应上游 DVDVideoCodecFFmpeg.cpp:56-63 的 EFilterFlags
+enum EFilterFlags
+{
+  FILTER_NONE = 0x0,
+  FILTER_DEINTERLACE_BWDIF = 0x1,
+  FILTER_DEINTERLACE_ANY = 0xf,
+  FILTER_DEINTERLACE_FLAGGED = 0x10,
+  FILTER_DEINTERLACE_HALFED = 0x20,
+  FILTER_ROTATE = 0x40,
+};
+} // namespace
 
 // ---------------------------------------------------------------- 软解缓冲池
 // 对应 DVDVideoCodecFFmpeg.cpp:69-181 的 CVideoBufferFFmpeg / CVideoBufferPoolFFmpeg。
@@ -216,6 +233,7 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
     const AVPixelFormat defaultFmt = avcodec_default_get_format(avctx, fmt);
     pixFmtName = av_get_pix_fmt_name(defaultFmt);
     ctx->m_processInfo.SetVideoPixelFormat(pixFmtName ? pixFmtName : "");
+    ctx->m_processInfo.SetSwDeinterlacingMethods();
     return defaultFmt;
   }
 
@@ -291,6 +309,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
 {
   av_frame_free(&m_pFrame);
   av_frame_free(&m_pDecodedFrame);
+  av_frame_free(&m_pFilterFrame);
   avcodec_free_context(&m_pCodecContext);
 
   if (m_pHardware)
@@ -298,6 +317,233 @@ void CDVDVideoCodecFFmpeg::Dispose()
     m_pHardware->Release();
     m_pHardware = nullptr;
   }
+
+  FilterClose();
+}
+
+// 对应 DVDVideoCodecFFmpeg.cpp:485-539
+void CDVDVideoCodecFFmpeg::SetFilters()
+{
+  // 让解码器侧做去隔行（软解路径；硬解不走 filter）
+  EINTERLACEMETHOD mInt =
+      static_cast<EINTERLACEMETHOD>(m_processInfo.GetVideoSettings().m_InterlaceMethod);
+
+  if (!m_processInfo.Supports(mInt))
+    mInt = m_processInfo.GetFallbackDeintMethod();
+
+  unsigned int filters = 0;
+
+  if (mInt != VS_INTERLACEMETHOD_NONE && m_interlaced)
+  {
+    if (mInt == VS_INTERLACEMETHOD_DEINTERLACE)
+      filters = FILTER_DEINTERLACE_ANY;
+    else if (mInt == VS_INTERLACEMETHOD_DEINTERLACE_HALF)
+      filters = FILTER_DEINTERLACE_ANY | FILTER_DEINTERLACE_HALFED;
+
+    if (filters)
+      filters |= FILTER_DEINTERLACE_FLAGGED;
+  }
+
+  if (m_codecControlFlags & DVD_CODEC_CTRL_ROTATE)
+    filters |= FILTER_ROTATE;
+
+  m_filters_next.clear();
+
+  if (filters & FILTER_ROTATE)
+  {
+    switch (m_iOrientation)
+    {
+      case 90:
+        m_filters_next += "transpose=1";
+        break;
+      case 180:
+        m_filters_next += "vflip,hflip";
+        break;
+      case 270:
+        m_filters_next += "transpose=2";
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (filters & FILTER_DEINTERLACE_BWDIF)
+  {
+    if (filters & FILTER_DEINTERLACE_HALFED)
+      m_filters_next = "bwdif=0:-1";
+    else
+      m_filters_next = "bwdif=1:-1";
+
+    if (filters & FILTER_DEINTERLACE_FLAGGED)
+      m_filters_next += ":1";
+  }
+}
+
+// 对应 DVDVideoCodecFFmpeg.cpp:1165-1278
+int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
+{
+  int result;
+
+  if (m_pFilterGraph)
+    FilterClose();
+
+  if (filters.empty() && !scale)
+    return 0;
+
+  if (m_pHardware)
+  {
+    CLog::Log(LOGWARNING, "CDVDVideoCodecFFmpeg::FilterOpen - skipped opening filters on hardware decode");
+    return 0;
+  }
+
+  if (!(m_pFilterGraph = avfilter_graph_alloc()))
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - unable to alloc filter graph");
+    return -1;
+  }
+
+  const AVFilter* srcFilter = avfilter_get_by_name("buffer");
+  const AVFilter* outFilter = avfilter_get_by_name("buffersink");
+
+  std::string args = StringUtils::Format(
+      "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}", m_pCodecContext->width,
+      m_pCodecContext->height, m_pCodecContext->pix_fmt,
+      m_pCodecContext->time_base.num ? m_pCodecContext->time_base.num : 1,
+      m_pCodecContext->time_base.num ? m_pCodecContext->time_base.den : 1,
+      m_pCodecContext->sample_aspect_ratio.num != 0 ? m_pCodecContext->sample_aspect_ratio.num : 1,
+      m_pCodecContext->sample_aspect_ratio.num != 0 ? m_pCodecContext->sample_aspect_ratio.den : 1);
+
+  if ((result = avfilter_graph_create_filter(&m_pFilterIn, srcFilter, "src", args.c_str(), NULL,
+                                             m_pFilterGraph)) < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_create_filter: src");
+    return result;
+  }
+
+  if ((result = avfilter_graph_create_filter(&m_pFilterOut, outFilter, "out", NULL, NULL,
+                                             m_pFilterGraph)) < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_create_filter: out");
+    return result;
+  }
+  if ((result = av_opt_set_int_list(m_pFilterOut, "pix_fmts", &m_formats[0], AV_PIX_FMT_NONE,
+                                    AV_OPT_SEARCH_CHILDREN)) < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - failed settings pix formats");
+    return result;
+  }
+
+  if (!filters.empty())
+  {
+    AVFilterInOut* outputs = avfilter_inout_alloc();
+    AVFilterInOut* inputs = avfilter_inout_alloc();
+
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = m_pFilterIn;
+    outputs->pad_idx = 0;
+    outputs->next = nullptr;
+
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = m_pFilterOut;
+    inputs->pad_idx = 0;
+    inputs->next = nullptr;
+
+    result = avfilter_graph_parse_ptr(m_pFilterGraph, m_filters.c_str(), &inputs, &outputs, NULL);
+    avfilter_inout_free(&outputs);
+    avfilter_inout_free(&inputs);
+
+    if (result < 0)
+    {
+      CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_parse");
+      return result;
+    }
+
+    if (filters.compare(0, 5, "bwdif") == 0)
+      m_processInfo.SetVideoDeintMethod(filters);
+    else
+      m_processInfo.SetVideoDeintMethod("none");
+  }
+  else
+  {
+    if ((result = avfilter_link(m_pFilterIn, 0, m_pFilterOut, 0)) < 0)
+    {
+      CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_link");
+      return result;
+    }
+
+    m_processInfo.SetVideoDeintMethod("none");
+  }
+
+  if ((result = avfilter_graph_config(m_pFilterGraph, nullptr)) < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_config");
+    return result;
+  }
+
+  if (CLog::IsLogLevelLogged(LOGDEBUG))
+  {
+    char* graphDump = avfilter_graph_dump(m_pFilterGraph, nullptr);
+    if (graphDump)
+    {
+      CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::FilterOpen - Final filter graph:\n{}", graphDump);
+      av_freep(&graphDump);
+    }
+  }
+
+  m_filterEof = false;
+  return result;
+}
+
+// 对应 DVDVideoCodecFFmpeg.cpp:1280-1291
+void CDVDVideoCodecFFmpeg::FilterClose()
+{
+  if (m_pFilterGraph)
+  {
+    CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::FilterClose - Freeing filter graph");
+    avfilter_graph_free(&m_pFilterGraph);
+
+    // 随 avfilter_graph_free 一起释放
+    m_pFilterIn = nullptr;
+    m_pFilterOut = nullptr;
+  }
+}
+
+// 对应 DVDVideoCodecFFmpeg.cpp:1293-1328（补丁：signalEof 与 DRAIN 解耦，见头文件）
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FilterProcess(AVFrame* frame, bool signalEof)
+{
+  int result;
+
+  if (frame || signalEof)
+  {
+    result = av_buffersrc_add_frame(m_pFilterIn, frame);
+    if (result < 0)
+    {
+      CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterProcess - av_buffersrc_add_frame");
+      return CDVDVideoCodec::VC_ERROR;
+    }
+  }
+
+  result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrame);
+
+  if (result == AVERROR(EAGAIN))
+    return CDVDVideoCodec::VC_BUFFER;
+  else if (result == AVERROR_EOF)
+  {
+    result = av_buffersink_get_frame(m_pFilterOut, m_pFilterFrame);
+    m_filterEof = true;
+    if (result < 0)
+      return CDVDVideoCodec::VC_BUFFER;
+  }
+  else if (result < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterProcess - av_buffersink_get_frame");
+    return CDVDVideoCodec::VC_ERROR;
+  }
+
+  av_frame_unref(m_pFrame);
+  av_frame_move_ref(m_pFrame, m_pFilterFrame);
+
+  return CDVDVideoCodec::VC_PICTURE;
 }
 
 // 对应 DVDVideoCodecFFmpeg.cpp:344-484
@@ -308,9 +554,12 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, const CDVDCodecOptions& o
 
   const AVCodec* pCodec = nullptr;
 
+  m_iOrientation = hints.orientation;
+
   m_formats.clear();
   m_formats = m_processInfo.GetPixFormats();
   m_formats.push_back(AV_PIX_FMT_NONE); // ffmpeg 要一个 AV_PIX_FMT_NONE 结尾的清单
+  m_processInfo.SetSwDeinterlacingMethods();
   m_processInfo.SetVideoInterlaced(false);
 
   // AV1 的 libdav1d 是独立解码器，avcodec_find_decoder 会先找到它；
@@ -405,6 +654,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, const CDVDCodecOptions& o
   m_pFrame = av_frame_alloc();
   m_pDecodedFrame = av_frame_alloc();
   if (!m_pFrame || !m_pDecodedFrame)
+  {
+    av_frame_free(&m_pFrame);
+    av_frame_free(&m_pDecodedFrame);
+    avcodec_free_context(&m_pCodecContext);
+    return false;
+  }
+
+  m_pFilterFrame = av_frame_alloc();
+  if (!m_pFilterFrame)
   {
     av_frame_free(&m_pFrame);
     av_frame_free(&m_pDecodedFrame);
@@ -550,6 +808,19 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (ret != CDVDVideoCodec::VC_BUFFER)
       return ret;
   }
+  else if (m_pFilterGraph && !m_filterEof)
+  {
+    // 滤镜图里还有上一帧攒下的输出（bwdif 会延迟出帧）；这里只取输出，不关闭输入
+    const CDVDVideoCodec::VCReturn ret = FilterProcess(nullptr, false);
+    if (ret == CDVDVideoCodec::VC_PICTURE)
+    {
+      if (!SetPictureParams(pVideoPicture))
+        return CDVDVideoCodec::VC_ERROR;
+      return CDVDVideoCodec::VC_PICTURE;
+    }
+    if (ret != CDVDVideoCodec::VC_BUFFER)
+      return ret;
+  }
 
   // 排空：送一个空包让解码器吐出缓冲里的帧（上游 :678-692）
   if (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN)
@@ -603,6 +874,20 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
           return CDVDVideoCodec::VC_PICTURE;
         return CDVDVideoCodec::VC_ERROR;
       }
+    }
+    else if (m_pFilterGraph && !m_filterEof)
+    {
+      // 解码器已 EOF，关闭滤镜输入并把图里的剩余帧排空
+      const int filterRet = FilterProcess(nullptr, true);
+      if (filterRet == CDVDVideoCodec::VC_PICTURE)
+      {
+        if (!SetPictureParams(pVideoPicture))
+          return CDVDVideoCodec::VC_ERROR;
+        return CDVDVideoCodec::VC_PICTURE;
+      }
+      m_eof = true;
+      CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::GetPicture - eof filter");
+      return CDVDVideoCodec::VC_EOF;
     }
     m_eof = true;
     CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::GetPicture - eof");
@@ -708,9 +993,47 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     return hwRet;
   }
 
-  // 软解：直接把解码帧交给 SetPictureParams（不做 filter/scale）
-  av_frame_unref(m_pFrame);
-  av_frame_move_ref(m_pFrame, m_pDecodedFrame);
+  // 软解：先过滤镜图（去隔行 / 旋转 / 格式转换），上游 :850-899
+  SetFilters();
+
+  const bool need_scale = std::find(m_formats.begin(), m_formats.end(),
+                                    m_pCodecContext->pix_fmt) == m_formats.end();
+
+  bool need_reopen = false;
+  if (m_filters != m_filters_next)
+    need_reopen = true;
+
+  if (!m_filters_next.empty() && m_filterEof)
+    need_reopen = true;
+
+  if (m_pFilterIn)
+  {
+    if (m_pFilterIn->outputs[0]->format != m_pCodecContext->pix_fmt ||
+        m_pFilterIn->outputs[0]->w != m_pCodecContext->width ||
+        m_pFilterIn->outputs[0]->h != m_pCodecContext->height)
+      need_reopen = true;
+  }
+
+  // 滤镜参数或输入尺寸/格式变了就重建滤镜图
+  if (need_reopen || (need_scale && m_pFilterGraph == nullptr))
+  {
+    m_filters = m_filters_next;
+
+    if (FilterOpen(m_filters, need_scale) < 0)
+      FilterClose();
+  }
+
+  if (m_pFilterGraph && !m_filterEof)
+  {
+    const CDVDVideoCodec::VCReturn filterRet = FilterProcess(m_pDecodedFrame, false);
+    if (filterRet != CDVDVideoCodec::VC_PICTURE)
+      return CDVDVideoCodec::VC_NONE;
+  }
+  else
+  {
+    av_frame_unref(m_pFrame);
+    av_frame_move_ref(m_pFrame, m_pDecodedFrame);
+  }
 
   if (!SetPictureParams(pVideoPicture))
     return CDVDVideoCodec::VC_ERROR;
@@ -775,6 +1098,8 @@ void CDVDVideoCodecFFmpeg::Reset()
   if (m_pHardware)
     m_pHardware->Reset();
 
+  m_filters = "";
+  FilterClose();
   m_dropCtrl.Reset(false);
 }
 

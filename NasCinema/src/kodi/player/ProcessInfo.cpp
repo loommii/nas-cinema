@@ -144,8 +144,22 @@ bool CProcessInfo::GetVideoInterlaced()
 
 EINTERLACEMETHOD CProcessInfo::GetFallbackDeintMethod()
 {
-  // Windows/Xbox 上硬解可用的回退是 DXVA_AUTO（Kodi ProcessInfoWin10.cpp:29-32 给的是 AUTO）
-  return EINTERLACEMETHOD::VS_INTERLACEMETHOD_AUTO;
+  // 软件解码的滤镜路径（DVDVideoCodecFFmpeg::SetFilters）只认 DEINTERLACE / DEINTERLACE_HALF；
+  // 返回 Win10 的 AUTO 会让默认设置下软解交织片源直接跳过 bwdif。取 Kodi ProcessInfo 基类
+  // 默认值 DEINTERLACE（ProcessInfo.cpp:242-245）。
+  return EINTERLACEMETHOD::VS_INTERLACEMETHOD_DEINTERLACE;
+}
+
+void CProcessInfo::SetSwDeinterlacingMethods()
+{
+  // Kodi ProcessInfo.cpp:247-256：软解滤镜可用的方法集
+  std::list<EINTERLACEMETHOD> methods;
+  methods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE);
+  methods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_DEINTERLACE);
+  methods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_DEINTERLACE_HALF);
+
+  UpdateDeinterlacingMethods(methods);
+  SetDeinterlacingMethodDefault(EINTERLACEMETHOD::VS_INTERLACEMETHOD_DEINTERLACE);
 }
 
 void CProcessInfo::UpdateDeinterlacingMethods(std::list<EINTERLACEMETHOD>& methods)
@@ -187,6 +201,11 @@ EINTERLACEMETHOD CProcessInfo::GetDeinterlacingMethodDefault() const
 std::vector<AVPixelFormat> CProcessInfo::GetPixFormats()
 {
   std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+
+  // Kodi ProcessInfo.cpp:304-313：没有显式设置时回退到渲染器能吃的格式清单
+  // （滤镜图的 buffersink 输出格式也靠这份清单约束）
+  if (m_pixFormats.empty())
+    return GetRenderFormats();
   return m_pixFormats;
 }
 

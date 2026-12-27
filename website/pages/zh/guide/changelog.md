@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.2.0 {#v1-7-2-0}
+
+*2026-12-27* · [下载 NasCinema-1.7.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.2.0/NasCinema-1.7.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.2.0)
+
+软解播放现在能正确处理交织片源了，1080i 等隔行扫描的视频在软解档下画面不再出现梳齿。
+
+另外修好了软解播放部分奇数宽度视频时画面最右侧一列偏色的问题。
+
+升级：直接从 1.7.1.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.1.0 {#v1-7-1-0}
 
 *2026-12-26* · [下载 NasCinema-1.7.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.1.0/NasCinema-1.7.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.1.0)
