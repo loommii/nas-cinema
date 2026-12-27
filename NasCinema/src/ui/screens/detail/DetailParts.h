@@ -179,7 +179,7 @@ struct ActionButtonLayout
 };
 
 inline ActionButtonLayout LayoutActionButtons(TextMetrics& tm, float x, float y,
-                                              std::wstring const& label)
+                                              std::wstring const& label, bool showFavorite = true)
 {
   const TextStyle text = Text(tokens::buttonFont, style::textTitle, style::weightBold);
   const float labelW = tm.MeasureText(label, text).w;
@@ -188,6 +188,13 @@ inline ActionButtonLayout LayoutActionButtons(TextMetrics& tm, float x, float y,
 
   ActionButtonLayout out;
   out.play = Rect{x, y, playW, tokens::buttonHeight};
+  if (!showFavorite)
+  {
+    out.fav = Rect{};
+    out.watched = Rect{out.play.Right() + tokens::buttonGap, y, tokens::buttonHeight,
+                       tokens::buttonHeight};
+    return out;
+  }
   out.fav = Rect{out.play.Right() + tokens::buttonGap, y, tokens::buttonHeight,
                  tokens::buttonHeight};
   out.watched = Rect{out.fav.Right() + tokens::buttonGap, y, tokens::buttonHeight,
@@ -197,7 +204,8 @@ inline ActionButtonLayout LayoutActionButtons(TextMetrics& tm, float x, float y,
 
 inline void DrawActionButtons(IDrawContext& dc, FocusManager& focus,
                               ActionButtonIds const& ids, ActionButtonLayout const& rects,
-                              std::wstring const& label, bool favorite, bool watched)
+                              std::wstring const& label, bool favorite, bool watched,
+                              bool showFavorite = true)
 {
   // 播放：白胶囊（聚焦）/ #B2525459，图标 40dp + 文案 40dp（官方是一整个 IconView 文本）。
   {
@@ -222,7 +230,9 @@ inline void DrawActionButtons(IDrawContext& dc, FocusManager& focus,
                 playText);
   }
 
-  // 收藏：心形（已收藏为红，官方 `error_default`）。
+  // 收藏：心形（已收藏为红，官方 `error_default`）。季页官方隐藏收藏按钮
+  // （`C1417i20.V` 把 ic_collect 置 GONE），只有「播放 + 已看」两枚。
+  if (showFavorite)
   {
     const bool focused = focus.IsFocused(ids.fav);
     FocusZoomScope zoom(dc, focus, ids.fav, rects.fav);

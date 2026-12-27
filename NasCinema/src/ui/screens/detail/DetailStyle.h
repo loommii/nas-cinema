@@ -21,6 +21,12 @@ inline constexpr float pagePadTv = 104.0f;      // TeleplayRootView padding 104d
 inline constexpr float pagePadMovie = 80.0f;
 inline constexpr float pagePadSeason = 96.0f;
 inline constexpr float seasonScrollPadBottom = 100.0f;  // ScrollView 自身的 paddingBottom（不属于内容区）
+// 官方 view_media_detail_info.xml：tv_sub_title 32sp、layout_marginTop 8、maxLines 1；
+// introduce_view layout_marginTop 8（无元信息时高度 0，但 margin 仍占位）。
+inline constexpr float seasonSubtitleTop = 8.0f;
+inline constexpr float seasonSubtitleFont = 32.0f;
+inline constexpr float seasonSubtitleH = 44.0f;         // 32sp 行盒
+inline constexpr float introduceTopGap = 8.0f;
 inline constexpr float bottomInsetTv = 104.0f;          // 同 pagePadTv（四边 104）
 inline constexpr float bottomInsetMovie = pagePadMovie;
 // 剧集页：`fragment_season.xml:4` 的 ScrollView 同时写了 paddingBottom=100 与 clipToPadding=false，
@@ -135,6 +141,65 @@ inline constexpr float progressRowBottom = 12.0f;  // ll_progress layout_marginB
 // 文字色 text_prose #CCFFFFFF 复用 `color::textProse`。
 inline constexpr Color progressTrack = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x59);
 inline constexpr Color progressFill = Color::FromBytes(0x33, 0x74, 0xDB);
+
+// ---- 季页剧集区（fragment_season.xml / item_episode_group.xml / item_episode_card_large.xml）----
+inline constexpr float seasonSidePad = 80.0f;         // fragment_season 内容左右 padding / rl_episode padding
+inline constexpr float episodeStripTop = 26.0f;       // LinearLayout paddingTop 26
+inline constexpr float episodeStripH = 64.0f;         // item_episode_group 根高 64
+inline constexpr float episodeCapsuleH = 56.0f;       // tv_view 高 56
+inline constexpr float episodeCapsulePadH = 28.0f;    // paddingLeft/Right 28
+inline constexpr float episodeCapsuleFont = 28.0f;    // textSize 28sp
+inline constexpr float seasonSelectFont = 28.0f;      // tv_select_text textSize 28sp
+inline constexpr float episodeCapsuleRadius = 12.0f;  // shape_12_corners_*
+inline constexpr float episodeCapsuleGap = 14.0f;     // 区间胶囊间距（C0968d40(…,14,…)）
+inline constexpr float allEpisodeMargin = 28.0f;      // view_type_switcher marginStart 28（「全部」在它左）
+// 选中态文字色 `fn_text_brand`（#FF0066FF）；聚焦态用 `text_prose_fix` #CC101114。
+inline constexpr Color capsuleSelectedText = Color::FromBytes(0x00, 0x66, 0xFF);
+inline constexpr Color capsuleFocusedText = Color::FromBytes(0x10, 0x11, 0x14, 0xCC);
+inline constexpr float episodeListTop = 34.0f;        // rl_episode marginTop 34
+inline constexpr float episodeCardW = 544.0f;         // item_episode_card_large
+inline constexpr float episodeCardPosterH = 308.0f;
+inline constexpr float episodeCardGap = 40.0f;        // C0968d40(40, …)
+inline constexpr float episodeCardRadius = 16.0f;     // iv_poster corner_radius 16
+inline constexpr float episodeCardFocusBorder = 4.0f; // NiceImageView 聚焦边框 4dp
+inline constexpr float episodeCardShadowH = 93.0f;    // bg_shadow 高 93
+inline constexpr float episodeDescTop = 16.0f;        // ll_down_card marginTop 16
+inline constexpr float episodeDescPadH = 16.0f;       // paddingLeft/Right 16
+inline constexpr float episodeDescPadV = 8.0f;        // paddingTop/Bottom 8
+inline constexpr float episodeDescRadius = 12.0f;     // bg_episode_card_desc_selector 圆角 12
+inline constexpr float episodeTitleFont = 32.0f;      // tv_title 32sp
+inline constexpr float episodeOverviewFont = 26.0f;   // tv_overview 26sp
+inline constexpr float episodeOverviewTop = 8.0f;     // tv_overview marginTop 8
+inline constexpr int episodeOverviewMaxLines = 2;     // tv_overview maxLines 2
+inline constexpr float episodeTimeFont = 24.0f;       // tv_time 24sp
+inline constexpr float episodeTimeTop = 16.0f;        // tv_time marginTop 16
+inline constexpr float episodeResH = 44.0f;           // ll_resolutions 图标高 44
+inline constexpr float episodeResPadH = 16.0f;        // ll_resolutions paddingLeft/Right 16
+inline constexpr float episodeResGap = 12.0f;         // 图标 marginStart 12
+inline constexpr int episodeResMax = 3;               // F0(n0(resolutions), 3)
+inline constexpr float episodeResBottomGap = 10.0f;   // ll_resolutions marginBottom 10（到 pb_episode 顶）
+inline constexpr float episodeWatchIcon = 36.0f;      // ic_watch textSize 36dp
+inline constexpr float episodeWatchStart = 16.0f;     // ic_watch marginStart 16
+inline constexpr float episodeProgressH = 6.0f;       // pb_episode 高 6
+inline constexpr float episodeProgressPadH = 16.0f;   // pb_episode 左右 margin 16
+inline constexpr float episodeProgressBottom = 12.0f; // pb_episode marginBottom 12
+inline constexpr float episodeProgressRadius = 10.0f; // custom_progress_drawable corners 10
+inline constexpr float episodeSubFocusScale = 1.04f;  // O4.a(view, 1.04f)
+
+// ---- 季页演职人员（fragment_season.xml tv_members/rl_members + item_actor.xml + Rg0.W）----
+inline constexpr float castTitleTop = 70.0f;          // tv_members marginTop 70
+inline constexpr float castTitleFont = 32.0f;         // textSize 32sp
+inline constexpr float castTitleH = 44.0f;            // 32sp 行盒
+inline constexpr float castListTop = 24.0f;           // rl_members marginTop 24
+inline constexpr float castCardW = 200.0f;            // item_actor width 200
+inline constexpr float castAvatarSize = 200.0f;       // iv_actor 200×200
+inline constexpr float castAvatarRadius = 100.0f;     // riv_radius 200/2
+inline constexpr float castNameTop = 20.0f;           // tv_actor_name marginTop 20
+inline constexpr float castNameFont = 28.0f;          // textSize 28sp
+inline constexpr float castRoleTop = 4.0f;            // tv_actor_role marginTop 4
+inline constexpr float castRoleFont = 24.0f;          // textSize 24sp
+inline constexpr float castItemGap = 50.0f;           // Rg0.W 项间距 50
+inline constexpr float castFocusBorder = 4.0f;        // b(): 聚焦圆弧描边 4
 
 } // namespace tokens
 

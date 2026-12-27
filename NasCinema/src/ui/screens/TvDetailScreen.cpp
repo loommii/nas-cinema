@@ -2,9 +2,10 @@
 // TV 详情（官方 `FragmentTeleplay` + `fragment_teleplay.xml`）：
 // 公共层（官方 `T9` / `T9.X`：信息块、按钮、背景、简介弹窗、加载 / 错误 / 收藏 / 已看）在
 // DetailShared.h；本文件只写电视节目差异段：104 内边距、共 N 季、6 列季卡网格、播放按钮文案
-// 取第一集集号。
+// 取 `play/info` 解析出的那一集（官方 `C2154qM` 合并 `playInfo?.item?.episodeNumber/seasonNumber`
+// → `C0835be0.e()`，issue #113）。
 // 与电影详情的边界：这里不请求 `person/list`、`stream/list`、`episode/list`；
-// 播放交给 `/play/info` 用 TV guid 解析第一集（官方 `Yh0.x` 同路径）。
+// 播放交给 `/play/info` 用 TV guid 解析续播那一集（官方 `C2419tL.v` 同路径）。
 #include "ui/framework/Focus.h"
 #include "ui/framework/Navigation.h"
 #include "ui/framework/ScrollablePage.h"
@@ -24,6 +25,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -49,6 +51,7 @@ public:
     m_seasonRequests.clear();
     m_seasonRects.clear();
     m_seasonCountRect = Rect{};
+    m_playInfoSeq = 0;
     FnTv::Log("UI TV 详情：进入 %s", m_shared.guid.c_str());
   }
 
@@ -60,6 +63,9 @@ public:
     m_shared.OnResume(ctx);
     for (auto& season : m_seasons)
       season.watched = ctx.watched.Resolve(season.guid, season.watched);
+    // 官方 `U9.Y()` 每次 onResume 都重跑 `MediaViewModel.i()`（play/info + item 详情）：
+    // 看完第 4 集回来，play/info 已推进到下一集，按钮文案跟着更新（issue #113）。
+    if (!m_shared.detail.guid.empty()) LoadPlayInfo();
   }
 
   void Frame(ScreenContext&, double dtSeconds) override { m_shared.Frame(dtSeconds, Metrics()); }
@@ -153,7 +159,8 @@ public:
   {
     return m_shared.StateText() + " seasons=" + std::to_string(m_seasons.size()) +
            " localSeasons=" + std::to_string(m_shared.detail.localNumberOfSeasons) +
-           " episodes=0 error=" + (m_shared.error.empty() ? "0" : "1");
+           " episodes=0 playLabel=" + Narrow(PlayLabel()) +
+           " error=" + (m_shared.error.empty() ? "0" : "1");
   }
 
   bool OnBack(ScreenContext&) override { return m_shared.HandleBack(); }
@@ -184,9 +191,13 @@ private:
                                                     : m_shared.detail.numberOfSeasons;
   }
 
-  // 详情回调（公共层拿到 `item/{guid}` 后调用）：电视节目只接季列表（官方 `FragmentTeleplay`
-  // 不请求 `person/list`、`stream/list`）。
-  void OnDetailLoaded(ScreenContext&) { LoadSeasons(); }
+  // 详情回调（公共层拿到 `item/{guid}` 后调用）：电视节目只接季列表与 `play/info`
+  // （官方 `FragmentTeleplay` 不请求 `person/list`、`stream/list`、`episode/list`）。
+  void OnDetailLoaded(ScreenContext&)
+  {
+    LoadSeasons();
+    LoadPlayInfo();
+  }
 
   void LoadSeasons()
   {
@@ -206,43 +217,40 @@ private:
             m_seasons = std::move(seasons);
             for (auto const& season : m_seasons) RequestSeasonPoster(season.posterUrl);
             FnTv::Log("UI TV 详情：季 %zu", m_seasons.size());
-            LoadPlayLabel();
           });
         });
   }
 
-  // 官方 `C2638wb0.e()` 的输入是当前那一集：默认取第一季 + 该季第一集。
-  // 剧集级条目的 `season_number/episode_number` 服务端恒为 0/0，直接用就永远拼出
-  // 「特别篇 第 1 集」（所有剧一样），所以这里补一次 episode/list 拿真实集号。
-  void LoadPlayLabel()
+  // 官方 `C2154qM`（`MediaViewModel.i()`）：`play/info` 与 `item/{guid}` 并发，TV 分支把
+  // `playInfo?.item?.episodeNumber/seasonNumber` 写进详情 model，再交给 `C0835be0.e()` 拼
+  // 播放按钮文案 —— 文案就是服务端按续播解析出的「点一下就播的那一集」。
+  // 旧实现改请求 `episode/list` 固定取第一季第一集，有续播时按钮永远显示「第 1 集」（issue #113）。
+  void LoadPlayInfo()
   {
-    if (m_seasons.empty())
-    {
-      m_playLabel = detail::kPlay;
-      return;
-    }
     auto token = m_shared.token;
     const unsigned epoch = m_shared.epoch;
     MessageQueue* queue = &Host().Messages();
     const std::string guid = m_shared.guid;
-    const int seasonNumber = m_seasons.front().seasonNumber;
-    const std::string seasonGuid = m_seasons.front().guid;
-    const bool multiSeason = m_shared.detail.localNumberOfSeasons != 1;
-    Host().Context().vod.GetEpisodesAsync(
-        seasonGuid, [this, queue, token, epoch, guid, seasonNumber, multiSeason](
-                        ApiResult result, std::vector<EpisodeItem> episodes) {
-          queue->Post(0, [this, token, epoch, guid, seasonNumber, multiSeason, result,
-                          episodes = std::move(episodes)]() {
+    const unsigned seq = ++m_playInfoSeq;
+    ui::PlayInfoRequest request;
+    request.itemGuid = guid;  // 其余 4 个 guid 留空：官方 `C2419tL.v` 同口径，让服务端按续播解析
+    Host().Context().vod.GetPlayUrlAsync(
+        request, [this, queue, token, epoch, guid, seq](ApiResult result, PlayUrl play) {
+          queue->Post(0, [this, token, epoch, guid, seq, result, play = std::move(play)]() {
             if (!token->alive || epoch != m_shared.epoch || guid != m_shared.guid) return;
-            if (!result.transportOk || result.code != 0)
-            {
-              m_playLabel = detail::kPlay;
-              return;
-            }
-            const int episodeNumber = (!episodes.empty() && episodes.front().index > 0)
-                                          ? episodes.front().index
-                                          : -1;
-            m_playLabel = BuildPlayLabelFor(seasonNumber, episodeNumber, multiSeason);
+            if (seq != m_playInfoSeq) return;  // 更旧的回包（OnResume 连发）
+            // 官方 TV 分支：集号/季号取 `playInfo?.item?.*`（可空）。play/info 失败或没有
+            // item → 两者 null → `C0835be0.e()` 末尾兜底「播放」。
+            const bool ok = result.transportOk && result.code == 0;
+            std::optional<int> episode;
+            std::optional<int> season;
+            if (ok && play.hasEpisodeNumber) episode = play.episodeNumber;
+            if (ok && play.hasSeasonNumber) season = play.seasonNumber;
+            m_playLabel = BuildTvPlayLabel(season, episode, m_shared.detail.localNumberOfSeasons);
+            FnTv::Log("UI TV 详情：play/info 解析 季=%s 集=%s → 播放按钮「%s」",
+                      season ? std::to_string(*season).c_str() : "null",
+                      episode ? std::to_string(*episode).c_str() : "null",
+                      Narrow(m_playLabel).c_str());
           });
         });
   }
@@ -302,11 +310,12 @@ private:
 
   detail::DetailShared m_shared;
   std::vector<MediaCard> m_seasons;
-  std::wstring m_playLabel;   // 官方 `C2638wb0.e()`：第一季 + 该季第一集的季/集文案
+  std::wstring m_playLabel;   // 官方 `C0835be0.e()`：`play/info` 解析出的季/集 → 按钮文案
   std::map<std::string, std::shared_ptr<IBitmap>> m_seasonPosters;
   std::set<std::string> m_seasonRequests;
   std::vector<Rect> m_seasonRects;
   Rect m_seasonCountRect{};
+  unsigned m_playInfoSeq = 0;  // `play/info` 请求序号：丢弃 OnResume 连发时的旧回包
 };
 
 UI_REGISTER_SCREEN("detail-tv", TvDetailScreen, false);

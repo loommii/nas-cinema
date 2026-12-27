@@ -36,6 +36,11 @@ void FFmpegLogCallback(void* /*avcl*/, int level, const char* fmt, va_list vl)
 {
   if (!fmt)
     return;
+  // 自定义回调不走 av_vlog 的默认级别过滤（`level > av_log_level` 只在 av_log_default_callback
+  // 里），这里必须自己按 av_log_get_level() 限级。否则 AV_LOG_TRACE 的逐 sample 表项
+  // （mov 的 stts/ctts 动辄几万行）会在 debug 级别下把解封装拖过 30 s 打开超时。
+  if (level > av_log_get_level())
+    return;
   // 先量长度再格式化：av_log 的 format 不支持我们的 Format.h 规格，
   // 只能用 vsnprintf 走一遍（ffmpeg 用 %s/%d/%lld/%d64 这类 C 风格）。
   va_list copy;
@@ -64,8 +69,9 @@ void InstallFFmpegLogBridge()
 {
   if (g_installed.exchange(true))
     return;
-  // AV_LOG_DEBUG：hls 的段级日志都在这一档；CLog 自己的级别门控会再过滤一次
-  // （默认 INFO 级别下，调试期要看的段级线索需要 dev-loglevel.txt 开 debug）。
+  // AV_LOG_DEBUG：hls 的段级日志都在这一档；回调入口会按 av_log_get_level() 过滤，
+  // CLog 自己的级别门控会再过滤一次（默认 INFO 级别下，调试期要看的段级线索需要
+  // dev-loglevel.txt 开 debug）。
   // 不降到 VERBOSE：hls 的 `Opening '...' for reading`、探测候选格式这些都在 VERBOSE，
   // 是 t110 定位「主清单读完后静默 30 秒」的关键证据，必须保留在 DEBUG 档可达。
   av_log_set_level(AV_LOG_DEBUG);

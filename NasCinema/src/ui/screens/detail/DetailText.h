@@ -24,6 +24,9 @@ inline constexpr wchar_t kToastWatchedFail[] = L"标记失败";      // 官方�
 inline constexpr wchar_t kSpecialChapter[] = L"特别篇";          // strings.special_chapters
 inline constexpr wchar_t kUnknownSeason[] = L"未知季";           // strings.unknown_season
 inline constexpr wchar_t kUnknown[] = L"未知";                   // strings.unknown
+inline constexpr wchar_t kCastMembers[] = L"演职人员";           // strings.cast_members
+inline constexpr wchar_t kAllEpisodes[] = L"全部";               // strings.all
+inline constexpr wchar_t kSelectEpisodes[] = L"选集";           // strings.select_episodes
 
 // ---- 错误态（对应 T9 的 MultipleStatusView 文案）----
 inline constexpr wchar_t kErrorOffline[] = L"连不上服务器";
@@ -44,6 +47,38 @@ inline std::wstring TxtSeasonNumber(int season)  // strings.which_season「第 %
 inline std::wstring TxtEpisode(int episode)  // strings.which_episode「第 %s 集」
 {
   return L"第 " + std::to_wstring(episode) + L" 集";
+}
+
+// 官方 `EpisodeCardViewCore.A` 的 which_episode 分支：标题为空时用集号标签（可为「未知集」）拼。
+inline std::wstring TxtWhichEpisode(std::wstring const& label)
+{
+  return L"第 " + label + L" 集";
+}
+
+// 官方 `EpisodeItemModel.time(hour, minute, second)`：季页大卡时长文本。
+// <1h 给「M 分钟[ S 秒]」，>=1h 给「H 小时[ M 分钟]」（>=1h 不显示秒），0 给空串。
+inline std::wstring TxtEpisodeTime(int seconds)
+{
+  if (seconds <= 0) return {};
+  const int h = seconds / 3600;
+  const int m = (seconds % 3600) / 60;
+  const int s = seconds % 60;
+  std::wstring out;
+  if (h > 0)
+  {
+    out += std::to_wstring(h) + L" 小时";
+    if (m > 0) out += L" " + std::to_wstring(m) + L" 分钟";
+  }
+  else if (m > 0)
+  {
+    out += std::to_wstring(m) + L" 分钟";
+    if (s > 0) out += L" " + std::to_wstring(s) + L" 秒";
+  }
+  else if (s > 0)
+  {
+    out += std::to_wstring(s) + L" 秒";
+  }
+  return out;
 }
 
 inline std::wstring TxtSeasonEpisode(int season, int episode)  // C2638wb0.e() 多季分支

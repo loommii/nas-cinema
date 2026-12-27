@@ -6637,7 +6637,9 @@ public:
       playType = L"网盘直连播放";
     else
       playType = L"直接播放";
-    if (m_mediaInfoValid)
+    // 会话就绪（AVStarted）前解码器尚未创建：此时 ProcessInfo 是 ResetVideoCodecInfo 的默认
+    // hwDecode=false，不能把它当成软解显示（解封装失败时会一直停在这个默认值）。
+    if (m_mediaInfoValid && m_mediaReady)
       playType += m_mediaInfo.hwDecode ? L"（客户端硬解码）" : L"（客户端软解码）";
     m_infoPlayTypeDrawn = playType;
 
@@ -7434,7 +7436,21 @@ public:
         return;
       }
       // 播放层报告首组流已同步：起播加载转圈的条件去掉 `!m_mediaReady` 这一半。
+      const bool wasReady = m_mediaReady;
       m_mediaReady = true;
+      // issue #119：就绪前 1 Hz 快照可能已记下解码器未创建时的默认 hwDecode=false；就绪
+      // 瞬间先作废旧快照，再立即取一次实际解码器快照，避免短暂误显示「客户端软解码」。
+      if (!wasReady)
+      {
+        m_mediaInfoValid = false;
+        PlaybackMediaInfo media;
+        if (Host().Context().playback.MediaInfo(media))
+        {
+          m_mediaInfo = std::move(media);
+          m_mediaInfoValid = true;
+          m_infoTickAt = m_nowSeconds;
+        }
+      }
       FnTv::Log("UI 播放：播放会话已可安全开字幕 sid=%llu（%s）",
                 static_cast<unsigned long long>(sessionId), m_subtitle.DebugString().c_str());
       PumpSubtitleActions();

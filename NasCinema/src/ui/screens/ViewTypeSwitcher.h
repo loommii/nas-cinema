@@ -90,12 +90,15 @@ inline std::string ButtonId(std::string_view prefix) { return std::string(prefix
 // 注册两枚图标到焦点表：激活调 onSelect(cardMode)，并且方向键在左/右时在两枚之间互切。
 // 注意：官方只有按 A 才切模式（`icCard/icButton.setOnClickListener`），左/右是焦点移动
 // （`SeasonDetailRootView` 的 `s`/`r`）；这里只负责移动焦点，不改变模式。
+// row 非空时把两枚图标并入调用方指定的横向行（季页区间胶囊 + 切换器同一行，官方
+// `nextFocusRight=view_type_switcher`）。
 inline void RegisterFocus(FocusManager& focus, Layout const& layout, std::string_view prefix,
-                          std::function<void(bool)> onSelect)
+                          std::function<void(bool)> onSelect, std::string row = {})
 {
   // 以 `card` 字段起始的切换前缀名：调用方传 `"detail-vt-"`，得到 `detail-vt-card/button`。
-  focus.Add(CardId(prefix), layout.card, true, [onSelect]() { onSelect(true); }, {}, -1.0f);
-  focus.Add(ButtonId(prefix), layout.button, true, [onSelect]() { onSelect(false); }, {}, -1.0f);
+  focus.Add(CardId(prefix), layout.card, true, [onSelect]() { onSelect(true); }, {}, -1.0f, row);
+  focus.Add(ButtonId(prefix), layout.button, true, [onSelect]() { onSelect(false); }, {}, -1.0f,
+            row);
 }
 
 } // namespace viewtype

@@ -288,6 +288,10 @@ struct EpisodeItem
   // t93 追加：选集卡海报（C# `EpisodeListPage` 的剧照/海报；为空时屏画占位）。
   // 完整 URL，交给 IPosterLoader 取图，不要当资源名传给 IAssetLoader。
   std::string posterUrl;
+  // issue #105 追加：季页大卡的描述区与角标/进度条（官方 `EpisodeItemModel` 同字段）。
+  std::string overview;               // `overview`（空则不画简介块）
+  int watchedSec = 0;                 // `watched_ts`（秒）
+  std::vector<std::string> resolutions; // `media_stream.resolutions[]`
 };
 
 struct PersonInfo
@@ -504,6 +508,11 @@ struct PlayUrl
   int episodeNumber = -1;  // `item.episode_number`（-1 = 未知集）
   int seasonNumber = -1;   // `item.season_number`（-1 = 未知季，0 = 特别篇）
   int numberOfSeasons = 0; // `item.number_of_seasons`：>1 才在上一行加季前缀
+  // issue #113：官方 `PlayInfoModel.item` 是可空对象、集号/季号是可空 `Integer`，要区分
+  // 「字段缺失 / 没有 item」（null）与「明确的 -1（未知集/未知季）」。TV 详情页按钮文案
+  // （`C0835be0.e()`）靠它决定 null →「播放」、-1 →「未知集」；播放页仍读上面的整型值。
+  bool hasEpisodeNumber = false;
+  bool hasSeasonNumber = false;
 };
 
 // t109 追加：清晰度档位（`POST /v/api/v1/play/quality` 的一行，官方 `PlayQualityModel` 的子集）。

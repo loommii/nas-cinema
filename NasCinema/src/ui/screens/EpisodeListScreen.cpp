@@ -4,6 +4,8 @@
 #include "ui/framework/Focus.h"
 #include "ui/framework/Navigation.h"
 #include "ui/framework/RenderFrame.h"
+#include "ui/framework/ScrollablePage.h"
+#include "ui/framework/ScrollModel.h"
 #include "ui/framework/ScreenRegistry.h"
 #include "ui/framework/Style.h"
 #include "ui/screens/AccountPrefs.h"
@@ -41,6 +43,7 @@ public:
     m_guid = params.guid;
     m_title = params.title.empty() ? "全部剧集" : params.title;
     m_selectedSeason = params.Get("season");
+    m_direct = params.Get("direct") == "1";
     m_seasons.clear();
     m_episodes.clear();
     m_seasonRects.clear();
@@ -48,14 +51,26 @@ public:
     m_episodeButtonRects.clear();
     m_error.clear();
     m_loading = true;
+    m_page = ScrollablePage{};
+    m_lastFocus.clear();
+    m_clock = 0.0;
     // 官方 `EpisodeListActivity`：`isCard` 默认 true，并读 `playlist:setting` 的 view_type 回显
     // （`C1310h4` case 4 写回）。与季详情同一基准表。
     m_cardMode = true;
     m_prefSeq = 0;
     m_viewTypeLayout = {};
     LoadPlaylistPreference(ctx);
-    LoadSeasons(ctx);
-    FnTv::Log("UI 剧集：进入 %s", m_title.c_str());
+    if (m_direct)
+    {
+      // 季页「全部」入口（官网 `tv_all_episode`）：季 guid 直接当剧集容器，不先取季列表。
+      if (m_selectedSeason.empty()) m_selectedSeason = m_guid;
+      LoadEpisodes(ctx, m_guid);
+    }
+    else
+    {
+      LoadSeasons(ctx);
+    }
+    FnTv::Log("UI 剧集：进入 %s%s", m_title.c_str(), m_direct ? "（直达季）" : "");
   }
 
   void OnLeave(ScreenContext& ctx) override
@@ -66,7 +81,17 @@ public:
     ++m_prefSeq;
   }
 
-  void Frame(ScreenContext&, double) override {}
+  void Frame(ScreenContext&, double dtSeconds) override
+  {
+    m_clock += dtSeconds;
+    m_page.Begin(dtSeconds, Metrics());
+    EnsureFocusedVisible();
+  }
+
+  bool OnInput(ScreenContext&, InputEvent const& ev) override
+  {
+    return m_page.OnDirection(ev, Host().Focus());
+  }
 
   void Layout(ScreenContext&, TextMetrics& tm, Size) override
   {
@@ -74,17 +99,18 @@ public:
     m_episodeRects.clear();
     m_episodeButtonRects.clear();
     m_viewTypeLayout = {};
+    float y = m_page.ContentTop();
     // 官方 `activity_episode_list.xml`：页头行 60sp 标题（0.5 权重）+ 右侧 ViewTypeSwitcher，
     // 上下 padding 40 / 左右 80。标题行高 = 切换器容器 56；我们标题行按 40..96（文字 70 高）。
-    m_titleRect = Rect{80.0f, 40.0f, 1500.0f, 70.0f};
+    m_titleRect = Rect{80.0f, y, 1500.0f, 70.0f};
     {
-      const Point origin{kDesignWidth - 80.0f - viewtype::kContainerW, 40.0f};
+      const Point origin{kDesignWidth - 80.0f - viewtype::kContainerW, y};
       m_viewTypeLayout = viewtype::ComputeLayout(origin);
       viewtype::RegisterFocus(Host().Focus(), m_viewTypeLayout, "eplist-vt-",
                               [this](bool cardMode) { SelectViewMode(cardMode); });
     }
 
-    float y = 150.0f;
+    y += 110.0f;
     TextStyle pill = Text(28.0f, style::textTitle);
     float x = 80.0f;
     for (size_t i = 0; i < m_seasons.size(); ++i)
@@ -113,6 +139,11 @@ public:
         Host().Focus().Add("ep-card-" + episode.guid, rect, true,
                            [this, i]() { PlayEpisode(static_cast<int>(i)); }, {}, 16.0f);
       }
+      if (!m_episodes.empty())
+      {
+        const int rows = (static_cast<int>(m_episodes.size()) + 3) / 4;
+        y += static_cast<float>(rows) * (size::episodeCardH + 96.0f + 40.0f);
+      }
     }
     else
     {
@@ -133,11 +164,18 @@ public:
         Host().Focus().Add("ep-button-" + episode.guid, rect, true,
                            [this, i]() { PlayEpisode(static_cast<int>(i)); }, {}, 10.0f);
       }
+      if (!m_episodes.empty())
+      {
+        const int rows = (static_cast<int>(m_episodes.size()) + cols - 1) / cols;
+        y += static_cast<float>(rows) * (cellH + gap);
+      }
     }
-    m_stateArea = Rect{80.0f, 300.0f, 1760.0f, 400.0f};
+    m_stateArea = Rect{80.0f, m_page.ContentTop() + 260.0f, 1760.0f, 400.0f};
+    m_retryRect = Rect{860.0f, m_page.ContentTop() + 520.0f, 200.0f, 64.0f};
     if (!m_error.empty())
-      Host().Focus().Add("ep-retry", Rect{860.0f, 560.0f, 200.0f, 64.0f}, true,
-                         [this]() { Retry(); }, {}, 32.0f);
+      Host().Focus().Add("ep-retry", m_retryRect, true, [this]() { Retry(); }, {}, 32.0f);
+    m_page.Mark(y);
+    m_page.End();
   }
 
   void Render(ScreenContext&, RenderFrame& rf) override
@@ -145,6 +183,7 @@ public:
     IDrawContext& dc = rf.Draw();
     // 官方 `activity_episode_list.xml` 内容区是 `bg_content_0`。
     dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, style::bgContent0);
+    m_page.PushClip(rf);
     TextStyle title = Text(60.0f, style::textTitle);
     dc.DrawText(Wide(m_title), m_titleRect, title);
 
@@ -183,8 +222,7 @@ public:
     if (!m_error.empty())
     {
       DrawStateMessage(dc, m_stateArea, Wide(m_error), L"按 A 重试", true);
-      DrawPill(dc, Rect{860.0f, 560.0f, 200.0f, 64.0f}, L"重试",
-               Host().Focus().IsFocused("ep-retry"), false, 28.0f);
+      DrawPill(dc, m_retryRect, L"重试", Host().Focus().IsFocused("ep-retry"), false, 28.0f);
     }
     else if (m_episodes.empty() && !m_loading)
     {
@@ -194,6 +232,7 @@ public:
     {
       DrawStateMessage(dc, m_stateArea, L"正在加载…", L"", false);
     }
+    m_page.PopClip(rf);
   }
 
   std::string DebugState() const override
@@ -206,6 +245,30 @@ public:
   }
 
 private:
+  static PageScrollMetrics Metrics()
+  {
+    PageScrollMetrics metrics;
+    metrics.padTop = 40.0f;
+    metrics.padBottom = 40.0f;
+    metrics.viewportInset = 0.0f;
+    metrics.focusFraction = 0.30f;
+    return metrics;
+  }
+
+  void EnsureFocusedVisible()
+  {
+    const std::string& focused = Host().Focus().FocusedId();
+    if (focused.empty() || focused == m_lastFocus) return;
+    m_lastFocus = focused;
+    for (auto const& entry : Host().Focus().Entries())
+    {
+      if (entry.id != focused) continue;
+      m_page.EnsureVisible(entry.rect.y + m_page.scroll.offset,
+                           entry.rect.Bottom() + m_page.scroll.offset);
+      break;
+    }
+  }
+
   void LoadSeasons(ScreenContext& ctx)
   {
     auto token = m_token;
@@ -420,8 +483,13 @@ private:
   std::set<std::string> m_posterRequests;
   Rect m_titleRect{};
   Rect m_stateArea{};
+  Rect m_retryRect{};
   std::string m_error;
   bool m_loading = true;
+  bool m_direct = false;
+  ScrollablePage m_page;
+  std::string m_lastFocus;
+  double m_clock = 0.0;
 };
 
 UI_REGISTER_SCREEN("episode-list", EpisodeListScreen, false);

@@ -4,6 +4,18 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.1.0 {#v1-7-1-0}
+
+*2026-12-26* · [下载 NasCinema-1.7.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.1.0/NasCinema-1.7.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.1.0)
+
+这版重做了季详情页，看起来和用起来都更顺手了。
+
+剧集换成了横向排列的大卡片，每张卡片下面会显示本集标题、简介、时长和清晰度，看过的剧集有标记，看到一半的会显示进度条。集数多的时候会按每 30 集一组显示区间标签，超过 7 组还会多出「全部」入口；页面底部新增了演职人员一栏，按 A 可以进入人物页。标题会显示剧名和季数，背景换成整部剧的模糊封面，收藏按钮不再出现在季详情页。
+
+另外修好了几个问题：季详情页的播放按钮现在显示哪一集就播哪一集，之前有续播进度时按钮写着续播集、按下却从第一集开始；电视节目详情页的播放按钮现在会跟随续播进度显示对应集数，不再一律显示「第 1 集」；打开 MP4 时偶尔会在加载约 30 秒后提示打开失败的问题也修好了，播放信息面板也不会在刚开始播放时短暂误显示成软解。
+
+升级：直接从 1.7.0.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.0.0 {#v1-7-0-0}
 
 *2026-12-26* · [下载 NasCinema-1.7.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.0.0/NasCinema-1.7.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.0.0)

@@ -4,6 +4,18 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.1.0 {#v1-7-1-0}
+
+*2026-12-26* · [Download NasCinema-1.7.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.1.0/NasCinema-1.7.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.1.0)
+
+Season pages have been reworked and are easier to browse now.
+
+Episodes are shown as large cards in a horizontal row, with the episode title, description, length and quality below each card. Watched episodes are marked, and partly watched ones show a progress bar. When a season has many episodes, range tabs appear in groups of 30, and an "All" entry appears when there are more than 7 groups. A cast row has been added at the bottom — press A on a person to open their page. The page title now shows the show name and season number, the background uses the show's blurred backdrop, and the favorite button is no longer shown on season pages.
+
+Also fixed: the Play button on a season page now starts the episode it shows — previously it could show a resume episode but start from episode 1; the Play button on TV show pages now reflects the resume episode instead of always showing "Episode 1"; opening an MP4 could take about 30 seconds and then fail; and the playback info panel no longer briefly shows software decoding right after playback starts.
+
+Upgrade: install directly from 1.7.0.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.0.0 {#v1-7-0-0}
 
 *2026-12-26* · [Download NasCinema-1.7.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.0.0/NasCinema-1.7.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.0.0)

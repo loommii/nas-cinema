@@ -3,6 +3,13 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-26（季详情大卡与区间分组，issue #105）`EpisodeItem` 追加 3 字段（additive）**
+  - `IVodApi.h` 的 `EpisodeItem` 追加 `overview`（`overview`）、`watchedSec`（`watched_ts` 秒）、
+    `resolutions`（`media_stream.resolutions[]`）：官方 `item_episode_card_large.xml` 的
+    描述区、续播进度条与 1080 角标都用同一条 `episode/list` 回包的这三个字段。
+  - 实现方：`ui/services/ModelMapper.cpp`（`MapEpisode` 解析 watched_ts 与 media_stream.resolutions）、
+    `ui/services/VodApi.cpp`（`GetEpisodesAsync` 透传）；自测桩按需填充，旧调用方不受影响。
+
 - **2026-12-25（播放页解码方式硬解/软解，issue #103）`IPlaybackBridge::SetDecodingMode(bool)` 追加（纯虚）**
   - `IPlaybackBridge.h` 新增 `SetDecodingMode(bool forceSoftware)`：false = 硬解（默认），true = 软解。
     桥只记会话设置，`OpenFile` 时放进 `CPlayerOptions::forceSoftwareDecode`，由

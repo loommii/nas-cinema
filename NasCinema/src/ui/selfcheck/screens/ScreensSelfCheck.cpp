@@ -46,6 +46,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -1286,6 +1287,13 @@ public:
   }
   // issue #99 review：整数帧率夹具（FmtFps 去尾零后不能留下 "25."）。
   void SetMediaFps(float fps) { m_media.fps = fps; }
+  // issue #119：手动设定旧快照的 hwDecode（模拟就绪前 1 Hz 快照读到的默认/上一会话档位）。
+  void SetMediaHwDecodeForTest(bool hw)
+  {
+    m_media.hwDecode = hw;
+    m_media.videoDecoder = hw ? "d3d11va" : "ff-hevc";
+    m_mediaDecodePending = false;
+  }
   void RenderVideo() override
   {
     if (m_info.state == PlaybackState::Playing || m_info.state == PlaybackState::Paused) ++m_renders;
@@ -1572,6 +1580,8 @@ public:
     if (season) detail.parentBackdropUrl = "stub://poster/parent-backdrop";
     detail.watchedSec = g_detailWatchedSec;
     detail.durationSec = g_detailDurationSec;
+    // issue #105 夹具：35 集季（两组）当前播放集落在第二组，用来验证区间分组与初始定位。
+    if (guid == "test-season-many") detail.playItemGuid = "test-season-many-ep32";
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(detail));
   }
   void GetSeasonsAsync(std::string const& guid, CardsCallback cb) override
@@ -1590,7 +1600,14 @@ public:
   {
     ++g_episodeCalls;
     std::vector<EpisodeItem> episodes;
-    const int count = season == "test-season-2" ? 3 : (season == "test-season-1" ? 5 : 0);
+    const int count = season == "test-season-2"
+                          ? 3
+                          : (season == "test-season-1"
+                                 ? 5
+                                 : (season == "test-season-many" ? 35
+                                                                 : (season == "test-season-huge"
+                                                                        ? 215
+                                                                        : 0)));
     for (int i = 1; i <= count; ++i)
     {
       EpisodeItem item;
@@ -1600,6 +1617,10 @@ public:
       item.durationSec = 1440;
       item.watched = i == 1;
       item.posterUrl = "stub://still/" + item.guid;
+      // issue #105：大卡描述区 / 进度条 / 角标所需字段（每 3 集空一次简介，验证不占位）。
+      item.overview = i % 3 == 0 ? std::string() : "这一集的简介用来验证季页大卡的两行截断与排版。";
+      item.watchedSec = i == 2 ? 720 : 0;
+      item.resolutions = {"1080p"};
       episodes.push_back(std::move(item));
     }
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(episodes));
@@ -1685,6 +1706,21 @@ public:
     url.durationSec = 8700;
     url.type = "Movie";
     url.itemTitle = "测试影片";
+    // issue #113：TV 详情的 play/info 回包 = 服务端按续播解析出的那一集（官方 `C2154qM`
+    // 把 `item.episode_number/season_number` 合并进详情 model 当按钮文案来源）。
+    // 桩固定给第 1 季第 4 集，验证按钮不再固定显示「第 1 集」。
+    if (guid == "test-show")
+    {
+      url.type = "Episode";
+      url.tvTitle = "测试剧集";
+      url.itemTitle = "测试剧集 4";
+      url.parentGuid = "test-season-1";
+      url.episodeNumber = 4;
+      url.seasonNumber = 1;
+      url.hasEpisodeNumber = true;
+      url.hasSeasonNumber = true;
+      url.numberOfSeasons = 2;
+    }
     // 片头/片尾跳过（play_config）：只在用例显式设置时带上，默认不影响既有断言。
     if (g_playConfigStub.skipOpening >= 0 || g_playConfigStub.skipEnding >= 0)
     {
@@ -1987,10 +2023,24 @@ public:
     }
     deliver();
   }
-  void GetActorListAsync(std::string const&, PersonsCallback cb) override
+  void GetActorListAsync(std::string const& guid, PersonsCallback cb) override
   {
     ++g_actorCalls;
-    if (cb) cb(ApiResult{true, 0, {}, false}, {});
+    std::vector<PersonInfo> persons;
+    // issue #105：季详情演职人员横排夹具（电影/其他条目的既有断言仍看空列表）。
+    if (guid.rfind("test-season", 0) == 0)
+    {
+      for (int i = 1; i <= 8; ++i)
+      {
+        PersonInfo person;
+        person.guid = "actor-" + std::to_string(i);
+        person.name = "演员" + std::to_string(i);
+        person.role = "饰 角色" + std::to_string(i);
+        person.avatarUrl = "stub://avatar/actor-" + std::to_string(i);
+        persons.push_back(std::move(person));
+      }
+    }
+    if (cb) cb(ApiResult{true, 0, {}, false}, std::move(persons));
   }
   void GetMediaStreamsAsync(std::string const& guid, StreamsCallback cb) override
   {
@@ -2570,8 +2620,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.7.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.7.0.0"; }
+  // 值与清单当前版本一致（1.7.1.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.7.1.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -2781,6 +2831,19 @@ int main()
     label.localNumberOfSeasons = 1;
     Check(screens::BuildPlayLabel(label) == ui::screens::BuildPlayLabelFor(1, 3, false),
           "主按钮文案：TV 仍只走集号文案，不受已看与进度影响");
+    // issue #113：官方 `C0835be0.e()` TV 分支的输入是 `play/info.item` 的季/集号（可空）。
+    Check(screens::BuildTvPlayLabel(std::nullopt, std::nullopt, 1) == ui::screens::detail::kPlay,
+          "#113 TV 按钮文案：play/info 没给集号（null）→ 播放");
+    Check(screens::BuildTvPlayLabel(1, 4, 1) == ui::screens::detail::TxtEpisode(4),
+          "#113 TV 按钮文案：单季第 4 集 →「第 4 集」");
+    Check(screens::BuildTvPlayLabel(2, 4, 2) == screens::BuildSeasonEpisodeLabel(2, 4),
+          "#113 TV 按钮文案：多季带季号 → 第 X 季 第 Y 集");
+    Check(screens::BuildTvPlayLabel(std::nullopt, 4, 2) == ui::screens::detail::TxtEpisode(4),
+          "#113 TV 按钮文案：多季但季号为空 → 退化成只写集号");
+    Check(screens::BuildTvPlayLabel(1, -1, 1) == ui::screens::detail::kUnknownEpisode,
+          "#113 TV 按钮文案：集号 -1 → 未知集");
+    Check(screens::BuildTvPlayLabel(0, 2, 2) == screens::BuildSeasonEpisodeLabel(0, 2),
+          "#113 TV 按钮文案：特别篇（季号 0）→ 特别篇 第 N 集");
 
     auto badges = screens::ReadCardBadgeStyle(host.Context());
     Check(badges.score && badges.watched && badges.resolution, "卡片开关：默认全开");
@@ -3498,13 +3561,18 @@ int main()
     std::printf("  tv detail: %s\n", tvProbe ? tvProbe->DebugState().c_str() : "(null)");
     Check(tvProbe && tvProbe->DebugState().find("type=TV") != std::string::npos &&
               tvProbe->DebugState().find("seasons=2") != std::string::npos &&
-              tvProbe->DebugState().find("episodes=0") != std::string::npos,
-          "TV 详情：只展示季，不展示剧集");
-    // 剧集请求恰好 1 次：TV 详情的「播放」按钮文案要取当前季第一集的真实集号
-    // （`LoadPlayLabel` 的注释），但不会把剧集灌进本页列表（`episodes=0`）。
-    Check(g_detailCalls == 1 && g_seasonCalls == 1 && g_episodeCalls == 1 &&
-              g_actorCalls == 0 && g_streamCalls == 0,
-          "TV 详情请求：item + season + 播放按钮取集号，无 actor/stream/剧集列表");
+              tvProbe->DebugState().find("episodes=0") != std::string::npos &&
+              tvProbe->DebugState().find("playLabel=" +
+                                         ui::screens::Narrow(
+                                             ui::screens::detail::TxtSeasonEpisode(1, 4))) !=
+                  std::string::npos,
+          "#113 TV 详情：只展示季，不展示剧集；按钮文案取 play/info 解析出的那一集");
+    // 请求口径（官方 `C2938z90.Y()` + `C2154qM`）：item + season/list + play/info；
+    // 不请求 episode/list（旧实现为拼按钮文案多发了一次）、无 actor/stream。
+    Check(g_detailCalls == 1 && g_seasonCalls == 1 && g_episodeCalls == 0 &&
+              g_actorCalls == 0 && g_streamCalls == 0 &&
+              g_lastPlayInfoRequest.itemGuid == "test-show",
+          "#113 TV 详情请求：item + season + play/info（不再调 episode/list），无 actor/stream");
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"08c-detail-tv.png");
     PushKey(input, Key::B);
     Step(host, input);
@@ -4471,6 +4539,61 @@ int main()
           "加载转圈：复位到就绪会话（loading=0）");
   }
 
+  // ---- issue #119：会话就绪瞬间不得沿用就绪前快照误显示「客户端软解码」----
+  {
+    std::string savedPanelPref;
+    const bool hadPanelPref = services.Storage().GetString("player_info_panel", savedPanelPref);
+    services.Storage().SetString("player_info_panel", "1");
+    for (int guard = 0; guard < 4 && std::strcmp(host.CurrentScreenName(), "player") == 0; ++guard)
+    {
+      TapKey(host, input, Key::B);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+    }
+    bridge.SetDecodingMode(false);
+    bridge.SetHardDecodeAvailable(true);
+    bridge.SetMediaHwDecodeForTest(false);  // 就绪前快照读到的旧档位 = 软解
+    bridge.SetDeferAVStarted(true);
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 8; ++i) Step(host, input);
+    auto* staleProbe = Probe(host);
+    Check(std::strcmp(host.CurrentScreenName(), "player") == 0,
+          "issue119 前置：重新进入播放页（延迟 AVStarted）");
+    // 面板可见；推进超过 1 秒，让 1 Hz 快照在未就绪窗口内先记下 hwDecode=false。
+    for (int i = 0; i < 70; ++i) Step(host, input, 0.02);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(staleProbe && staleProbe->DebugState().find("info=1") != std::string::npos &&
+              staleProbe->DebugState().find("mediaready=0") != std::string::npos &&
+              staleProbe->DebugState().find("客户端软解码") == std::string::npos,
+          "issue119：未就绪窗口内快照已取到旧档位，但面板不显示解码后缀");
+    // 就绪瞬间（无解码切换 pending）：必须立刻刷新为实际硬解，不得沿用旧软解快照。
+    bridge.FireAVStarted();
+    Settle(host, input, drawContext, context.Get(), target);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(staleProbe &&
+              staleProbe->DebugState().find("infopt=直接播放（客户端硬解码）") !=
+                  std::string::npos &&
+              staleProbe->DebugState().find("客户端软解码") == std::string::npos,
+          "issue119：会话就绪瞬间按实际解码器刷新快照（不沿用就绪前旧快照）");
+    // 复位：退出重进（AVStarted 即时），恢复面板偏好原值。
+    for (int guard = 0; guard < 4 && std::strcmp(host.CurrentScreenName(), "player") == 0; ++guard)
+    {
+      TapKey(host, input, Key::B);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+    }
+    bridge.SetDeferAVStarted(false);
+    if (hadPanelPref) services.Storage().SetString("player_info_panel", savedPanelPref);
+    else services.Storage().Remove("player_info_panel");
+    host.Focus().SetFocusById("detail-play");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    playerProbe = Probe(host);
+  }
+
   // ---- 分区：系统暂停只管「暂停」，回前台不自动恢复 ----
   {
     const int bgPauseBefore = bridge.BackgroundPauseCalls();
@@ -4726,6 +4849,21 @@ int main()
   Check(host.Focus().FocusedId() == "player-set-3",
         "关浮层后焦点落最近可用项（解码方式）");
 
+  // issue #112：播放信息面板的「客户端硬/软解码」后缀只在会话就绪（AVStarted）后显示。
+  // 先确认就绪时按实际解码器显示硬解码，再在下面延迟 AVStarted 的窗口里确认未就绪不显示。
+  host.Focus().SetFocusById("player-set-2");
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::DPadRight);
+  Settle(host, input, drawContext, context.Get(), target);
+  TapKey(host, input, Key::Enter);
+  Settle(host, input, drawContext, context.Get(), target);
+  RenderOnly(host, drawContext, context.Get(), target);
+  Check(playerProbe && playerProbe->DebugState().find("infopt=直接播放（客户端硬解码）") !=
+                         std::string::npos,
+        "issue112：播放信息就绪后按实际解码器显示（客户端硬解码）");
+  host.Focus().SetFocusById("player-set-3");
+  Settle(host, input, drawContext, context.Get(), target);
+
   // 解码方式（issue #103）：第 4 项可聚焦，硬解/软解可切换且保进度重开；
   // 选硬解回落软解时按实际值回填并回左列，偏好保持原档位。
   Check(host.Focus().FocusedId() == "player-set-3", "解码方式：电影设置页第 4 项可聚焦");
@@ -4757,6 +4895,14 @@ int main()
           "解码方式：AVStarted 前保持切换中、偏好未落盘");
     Check(!host.ToastVisible() || host.CurrentToast() != L"切换为软解失败",
           "解码方式：就绪前不误判「切换为软解失败」");
+    // issue #112：AVStarted 前解码器尚未创建，面板不得把默认 hwDecode=false 拼成「客户端软解码」。
+    RenderOnly(host, drawContext, context.Get(), target);
+    const std::string notReady = playerProbe->DebugState();
+    Check(notReady.find("info=1") != std::string::npos &&
+              notReady.find("infopt=直接播放") != std::string::npos &&
+              notReady.find("（客户端硬解码）") == std::string::npos &&
+              notReady.find("（客户端软解码）") == std::string::npos,
+          "issue112：会话未就绪时播放信息不显示客户端解码后缀");
     // 就绪回执（AVStarted）到达后才按新解码器判档位。
     bridge.FireAVStarted();
     Settle(host, input, drawContext, context.Get(), target);
@@ -4769,6 +4915,17 @@ int main()
     std::string storedDecode;
     services.Storage().GetString("player_decode_test-movie", storedDecode);
     Check(storedDecode == "1", "解码方式：按视频 guid 落盘 player_decode_test-movie=1");
+    // issue #112：就绪后 1 Hz 快照刷新，再按新解码器显示「客户端软解码」；B 只关浮层（复位）。
+    for (int i = 0; i < 60; ++i) Step(host, input, 0.02);
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("infopt=直接播放（客户端软解码）") != std::string::npos,
+          "issue112：会话就绪后按实际解码器显示（客户端软解码）");
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+    RenderOnly(host, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("info=0") != std::string::npos,
+          "issue112：B 关闭播放信息面板（用例复位）");
   }
   // 后续用例走即时 AVStarted（与旧夹具一致）；延迟窗口只在本段验证。
   bridge.SetDeferAVStarted(false);
@@ -9969,6 +10126,127 @@ int main()
             "季详情：迟到的 playlist:setting 回显不覆盖手动切换（仍为编号）");
     }
     LeaveScreen();
+    // 14) issue #105：季页区间胶囊 + 横排大卡（描述区 / 角标 / 进度条 / 两段焦点）+ 演职人员横排。
+    resetPrefFixtures();
+    prefsLeft();
+    {
+      // 前面用例把本地兜底写成了 button；这里显式回显 card，验证卡片模式下的横排大卡。
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"card\"}";
+      ScreenParams params;
+      params.guid = "test-season-many";
+      params.title = "第 1 季";
+      EnterScreen("detail-season", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* sp = Probe(host);
+      std::printf("  season105 groups: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+      // 35 集按官方 AbstractC0402Pe.a 切成 2 组（1-30 / 31-35）；playItemGuid=ep32 → 默认组 2、5 张卡。
+      Check(sp && hasField(sp->DebugState().c_str(), "groups", "2") &&
+                hasField(sp->DebugState().c_str(), "group", "1") &&
+                hasField(sp->DebugState().c_str(), "cards", "5") &&
+                hasField(sp->DebugState().c_str(), "actors", "8") &&
+                hasField(sp->DebugState().c_str(), "castcards", "8"),
+            "issue105：35 集切成 2 组（1-30 / 31-35），初始定位到当前播放集所在第 2 组，演职人员 8 人");
+      // 切到第 1 组（1-30，30 张卡）。
+      host.Focus().SetFocusById("detail-ep-group-0");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(sp && hasField(sp->DebugState().c_str(), "group", "0") &&
+                hasField(sp->DebugState().c_str(), "cards", "30"),
+            "issue105：点区间胶囊切到第 1 组（30 张横排大卡）");
+      // 聚焦第 6 集：横排相机按官方 ListViewLM.L0 把聚焦卡摆到视口中心（目标偏移 2312）。
+      host.Focus().SetFocusById("detail-ep-test-season-many-ep6");
+      SettleScroll(host, input, drawContext, context.Get(), target);
+      {
+        const std::string st = sp ? sp->DebugState() : std::string();
+        const int row = std::atoi(field(st.c_str(), "row").c_str());
+        Check(std::abs(row - 2312) <= 1,
+              "issue105：横排相机把聚焦卡摆到视口中心（row≈2312）");
+      }
+      RenderPng(host, drawContext, device.Get(), context.Get(), target,
+                L"08n-detail-season-episode-card.png");
+      // 左/右在本行内移动，聚焦卡换到下一集（第 7 集 → 偏移 2896）。
+      TapKey(host, input, Key::DPadRight);
+      SettleScroll(host, input, drawContext, context.Get(), target);
+      {
+        const std::string st = sp ? sp->DebugState() : std::string();
+        const int row = std::atoi(field(st.c_str(), "row").c_str());
+        Check(host.Focus().FocusedId() == "detail-ep-test-season-many-ep7" &&
+                  std::abs(row - 2896) <= 1,
+              "issue105：DPadRight 在横排内移到下一集并滚动（row≈2896）");
+      }
+      // 两段焦点：海报聚焦时 DPadDown 先切到描述区（焦点 id 不变），再按才进演职人员行。
+      TapKey(host, input, Key::DPadDown);
+      Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(sp && hasField(sp->DebugState().c_str(), "sub", "desc") &&
+                host.Focus().FocusedId() == "detail-ep-test-season-many-ep7",
+            "issue105：DPadDown 把卡片子焦点从海报切到描述区（不离开卡片）");
+      RenderPng(host, drawContext, device.Get(), context.Get(), target,
+                L"08o-detail-season-episode-desc-focus.png");
+      TapKey(host, input, Key::DPadDown);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(host.Focus().FocusedId().rfind("detail-actor-", 0) == 0,
+            "issue105：描述区再按 DPadDown 进入演职人员横排");
+      // 演职人员 A → 人物页；B 返回季页。
+      host.Focus().SetFocusById("detail-actor-actor-2");
+      SettleScroll(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(std::strcmp(host.CurrentScreenName(), "person") == 0,
+            "issue105：演职人员聚焦白圈 + A 进人物页");
+      LeaveScreen();
+    }
+    // 「全部」胶囊只在组数 > 7 时出现（215 集 = 8 组）。
+    {
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"card\"}";
+      ScreenParams params;
+      params.guid = "test-season-huge";
+      params.title = "第 1 季";
+      EnterScreen("detail-season", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* sp = Probe(host);
+      std::printf("  season105 all: %s\n", sp ? sp->DebugState().c_str() : "(null)");
+      Check(sp && hasField(sp->DebugState().c_str(), "groups", "8") &&
+                host.Focus().SetFocusById("detail-ep-all"),
+            "issue105：组数 > 7 时出现「全部」胶囊（8 组）");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+      Check(std::strcmp(host.CurrentScreenName(), "episode-list") == 0,
+            "issue105：「全部」胶囊进全部剧集页（季 guid 直达模式）");
+      ResetToHome();
+    }
+    // issue #120：季页播放按钮文案与动作同口径——按 play_item_guid 定位当前集（ep32），不是第一集。
+    {
+      g_accountSettings["playlist:setting|"] = "{\"view_type\":\"card\"}";
+      ScreenParams params;
+      params.guid = "test-season-many";
+      params.title = "第 1 季";
+      EnterScreen("detail-season", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      Check(host.Focus().SetFocusById("detail-play"), "issue120：季详情播放按钮可聚焦");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 5; ++i) Step(host, input);
+      host.Nav().FinishTransition();
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* pp = Probe(host);
+      std::printf("  issue120 season play: screen=%s %s\n", host.CurrentScreenName(),
+                  pp ? pp->DebugState().c_str() : "(null)");
+      Check(std::strcmp(host.CurrentScreenName(), "player") == 0 && pp &&
+                pp->DebugState().find("guid=test-season-many-ep32") != std::string::npos,
+            "issue120：季详情播放按钮按 play_item_guid 播当前集（ep32）");
+      ResetToHome();
+    }
     resetPrefFixtures();
     prefsLeft();
     bridge.SetDurationMs(3600000);

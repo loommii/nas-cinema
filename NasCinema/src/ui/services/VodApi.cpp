@@ -952,7 +952,26 @@ void VodApiImpl::GetItemDetailAsync(std::string const& guid, DetailCallback cb)
     detail.canPlay = item.canPlay;
     detail.playError = item.playError;
     MapGenreNames(detail.genres);
-    cb(ToUiResult(response), std::move(detail));
+    const ui::ApiResult uiResult = ToUiResult(response);
+    // 官方 `C2154qM`：季条目详情拿到后，若自身没带 `parentBackdrops`，再用 `parent_guid`
+    // 拉父剧集详情，把父剧集的 `backdrops` 当季详情底图（`C1417i20.f0` 取 `getBackdrops()`）。
+    // 服务端季条目通常不返回 parentBackdrops，缺了这一步季详情只剩渐变底。
+    if (detail.type == "Season" && detail.parentBackdropUrl.empty() && !item.parentGuid.empty())
+    {
+      const std::string parentGuid = item.parentGuid;
+      SendGet("/v/api/v1/item/" + UrlEncode(parentGuid),
+              [baseUrl, cb, uiResult, detail = std::move(detail)](ApiResult parent) mutable {
+                if (parent.Ok() && parent.Data())
+                {
+                  const MediaItem parentItem = MapMediaItem(*parent.Data());
+                  detail.parentBackdropUrl =
+                      BuildPosterUrl(baseUrl, parentItem.backdrops, kBackdropWidth);
+                }
+                cb(uiResult, std::move(detail));
+              });
+      return;
+    }
+    cb(uiResult, std::move(detail));
   });
 }
 
@@ -1166,6 +1185,9 @@ void VodApiImpl::GetEpisodesAsync(std::string const& seasonGuid, EpisodesCallbac
                 item.durationSec = episode.duration;
                 item.watched = episode.watched;
                 item.posterUrl = BuildPosterUrl(baseUrl, episode.poster, kCardPosterWidth);
+                item.overview = episode.overview;
+                item.watchedSec = episode.watchedTs;
+                item.resolutions = episode.resolutions;
                 episodes.push_back(std::move(item));
               }
             }
@@ -1291,6 +1313,12 @@ void VodApiImpl::GetPlayUrlAsync(ui::PlayInfoRequest const& request, PlayUrlCall
                play.episodeNumber = json::Int(item, "episode_number", -1);
                play.seasonNumber = json::Int(item, "season_number", -1);
                play.numberOfSeasons = json::Int(item, "number_of_seasons");
+               // 官方 `PlayInfoModel` 用可空 `Integer`：字段缺失/为 null 与明确 -1 要分开
+               // （issue #113，TV 详情按钮文案 null →「播放」、-1 →「未知集」）。
+               auto const* episodeField = item->Find("episode_number");
+               auto const* seasonField = item->Find("season_number");
+               play.hasEpisodeNumber = episodeField != nullptr && !episodeField->IsNull();
+               play.hasSeasonNumber = seasonField != nullptr && !seasonField->IsNull();
              }
              // 片头/片尾跳过（`PlayConfig.java` 的 `skip_opening` / `skip_ending`，单位秒）。
              if (auto const* pc = data->Find("play_config"))
