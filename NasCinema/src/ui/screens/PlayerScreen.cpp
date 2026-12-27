@@ -311,11 +311,16 @@ public:
     // 「新实例自带默认值」只在 Replace 那条路上成立。
     m_endFocusPending = false;
     m_errorFocusDone = false;
+    m_errorChooseQuality = false;
+    m_errorQualityFocusPending = false;
     m_siblings.clear();
     m_url.clear();
     m_headers.clear();
     m_state = PlaybackState::Opening;
     m_error.clear();
+    m_errorFocusDone = false;
+    m_errorChooseQuality = false;
+    m_errorQualityFocusPending = false;
     m_lastErrorCode = 0;
     m_retryResumeQuality = -1;
     m_retryResumeMs = 0;
@@ -2354,6 +2359,19 @@ public:
     }
     if (!m_error.empty())
     {
+      if (m_errorChooseQuality)
+      {
+        if (m_drawerH > 0.5f)
+        {
+          LayoutDrawer();
+          if (m_errorQualityFocusPending)
+          {
+            m_errorQualityFocusPending = false;
+            Host().Focus().SetFocusById("player-res-tile-0");
+          }
+        }
+        return;
+      }
       if (!m_errorFocusDone)
       {
         m_errorFocusDone = true;
@@ -5344,21 +5362,43 @@ public:
 
 
   // 错误页按钮：官方 `dialog_player_error.xml` 的 `tv_retry`（「重试」）与 `tv_exit`（「退出」），
-  // 80 高、minWidth 184、圆角 16、间距 32。
+  // 80 高、minWidth 184、圆角 16、间距 32。渲染器不可用（issue #111）时追加「切换清晰度」，
+  // 打开现有清晰度抽屉让用户改选转码档。
   void LayoutErrorPage()
   {
     // 竖直链：图标 300..580、文案 620 起（最多两行 ≈ 90）、按钮 marginTop 80 → 790。
     const float btnY = 790.0f;
     const float gap = 32.0f;  // 官方 `view_space` 宽 32dp
-    const float totalW = 184.0f * 2.0f + gap;
-    const float x = (kDesignWidth - totalW) * 0.5f;
-    m_errorRetryRect = Rect{x, btnY, 184.0f, 80.0f};
-    m_errorExitRect = Rect{x + 184.0f + gap, btnY, 184.0f, 80.0f};
+    const bool rendererError = m_lastErrorCode == kPlaybackErrorRendererUnavailable;
+    const int count = rendererError ? 3 : 2;
+    const float widths[3] = {184.0f, 280.0f, 184.0f};
+    float totalW = 0.0f;
+    for (int i = 0; i < count; ++i) totalW += widths[i] + (i > 0 ? gap : 0.0f);
+    float x = (kDesignWidth - totalW) * 0.5f;
+    m_errorRetryRect = Rect{x, btnY, widths[0], 80.0f};
     Host().Focus().Add("player-error-retry", m_errorRetryRect, true,
                        [this]() { RetryPlayback(); }, {}, -1.0f);
+    x += widths[0] + gap;
+    if (rendererError)
+    {
+      m_errorQualityRect = Rect{x, btnY, widths[1], 80.0f};
+      Host().Focus().Add("player-error-quality", m_errorQualityRect, true,
+                         [this]() { OpenRendererErrorQuality(); }, {}, -1.0f);
+      x += widths[1] + gap;
+    }
+    m_errorExitRect = Rect{x, btnY, widths[2], 80.0f};
     Host().Focus().Add("player-error-exit", m_errorExitRect, true,
                        [this]() { CloseAndPop(); }, {}, -1.0f);
+  }
 
+  // 错误页「切换清晰度」（issue #111）：保留错误态与文案，把现有清晰度抽屉叠在错误页上；
+  // 选中转码档后走现有切档/重开链路，成功后 PrepareReopen 清掉错误页。
+  void OpenRendererErrorQuality()
+  {
+    m_errorChooseQuality = true;
+    m_errorQualityFocusPending = true;
+    OpenDrawer(TabPage::Resolution);
+    FnTv::Log("UI 播放：渲染器不可用错误页 → 打开清晰度/转码档选择");
   }
 
   // 结束页三个按钮：官方 `dialog_play_end.xml` 的「下个视频 / 重新播放 / 退出播放」，
@@ -5428,6 +5468,23 @@ public:
     }
     if (!m_error.empty())
     {
+      if (m_errorChooseQuality)
+      {
+        // 错误页上叠清晰度抽屉：整页底 + 顶部提示 + 底部抽屉。
+        dc.FillRect(Rect{0, 0, kDesignWidth, kDesignHeight}, Color::FromBytes(0x15, 0x17, 0x1A));
+        TextStyle title = Text(40.0f, style::textTitle, style::weightBold, HAlign::Center,
+                               VAlign::Middle);
+        dc.DrawText(L"选择清晰度（转码档）", Rect{0.0f, 120.0f, kDesignWidth, 64.0f}, title);
+        if (m_drawerH > 0.5f)
+        {
+          dc.FillRect(Rect{0.0f, kDrawerBottom - m_drawerH, kDesignWidth, m_drawerH},
+                      kDrawerBg);
+          dc.PushClip(Rect{0.0f, kDrawerBottom - m_drawerH, kDesignWidth, m_drawerH});
+          RenderDrawer(dc, rf);
+          dc.PopClip();
+        }
+        return;
+      }
       RenderErrorPage(dc);
       return;
     }
@@ -5656,6 +5713,9 @@ public:
     playeroverlay::DrawErrorPage(dc, icon, Wide(m_error));
     DrawPill(dc, m_errorRetryRect, L"重试", Host().Focus().IsFocused("player-error-retry"),
              false, 32.0f);
+    if (m_lastErrorCode == kPlaybackErrorRendererUnavailable)
+      DrawPill(dc, m_errorQualityRect, L"切换清晰度",
+               Host().Focus().IsFocused("player-error-quality"), false, 32.0f);
     DrawPill(dc, m_errorExitRect, L"退出", Host().Focus().IsFocused("player-error-exit"),
              false, 32.0f);
   }
@@ -7192,9 +7252,18 @@ public:
       CloseAndPop();
       return true;
     }
-    // 错误页：B 退页（官方错误页的「退出」按钮同一动作）。
+    // 错误页：B 退页（官方错误页的「退出」按钮同一动作）。若正在错误页上选清晰度，
+    // B 先收起抽屉并回到错误页。
     if (!m_error.empty())
     {
+      if (m_errorChooseQuality)
+      {
+        m_errorChooseQuality = false;
+        m_errorQualityFocusPending = false;
+        CloseDrawer();
+        m_errorFocusDone = false;
+        return true;
+      }
       CloseAndPop();
       return true;
     }
@@ -7476,13 +7545,18 @@ public:
       // 官方 `VideoErrorType`：HTTP 410 → `media_error_link_failure`「链接失效」并可点「重试」；
       // 其它 4xx 在 IjkVideoView 里统一上报 404 → `trim_error_invalid_operation`「无效的操作」。
       // 桥把 HTTP 致命码原样放在 code 里（见 contracts/Demuxer.h 的 IInputStream::GetFatalHttpStatus）。
-      if (code == 410)
+      if (code == kPlaybackErrorRendererUnavailable)
+        m_error = "当前片源无法使用可用渲染器播放，请切换清晰度（转码档）后重试";
+      else if (code == 410)
         m_error = "链接失效";
       else if (code >= 400 && code <= 499)
         m_error = "无效的操作";
       else
         m_error = "播放错误（" + std::to_string(code) + "）";
       m_lastErrorCode = code;
+      m_errorFocusDone = false;
+      m_errorChooseQuality = false;
+      m_errorQualityFocusPending = false;
       m_subtitle.EndPlayback();
       if (!message.empty()) FnTv::Log("UI 播放：桥错误 %s（code=%d）", message.c_str(), code);
     });
@@ -7940,6 +8014,12 @@ private:
     m_seekBubbleRemain = 0.0;
     m_state = PlaybackState::Opening;
     m_closed = false;
+    // 新会话重新开始：错误页相关状态不能残留（从错误页切清晰度/重开成功的场景）。
+    m_error.clear();
+    m_errorFocusDone = false;
+    m_errorChooseQuality = false;
+    m_errorQualityFocusPending = false;
+    m_lastErrorCode = 0;
     ResetSpeedForReopen();
     m_endSkipRemain = -1.0;
     m_endSkipToasted = false;
@@ -8370,7 +8450,11 @@ private:
   Rect m_resumeStartRect{};
   Rect m_resumeCloseRect{};
   Rect m_errorRetryRect{};
+  Rect m_errorQualityRect{};
   Rect m_errorExitRect{};
+  // issue #111：渲染器不可用错误页上打开清晰度抽屉（保留 m_error 状态）。
+  bool m_errorChooseQuality = false;
+  bool m_errorQualityFocusPending = false;
   std::wstring m_title;        // 大标题（官方 tv_title）：剧集=剧名，非剧集=影片名
   std::wstring m_episodeLine;  // 上一行（官方 tv_episode）：季 · 集 · 集名；非剧集/直播为空
   std::wstring m_entryTitle;   // 入口参数给的占位标题（回包缺 item.title 时兜底）

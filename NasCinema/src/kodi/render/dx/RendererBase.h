@@ -4,7 +4,7 @@
 #pragma once
 
 // D3D 侧渲染器基类：渲染缓冲（CRenderBuffer）、中间目标（= view 尺寸）、HDR 元数据下发、
-// 输出到后缓冲。DXVA 与 PixelShader 两条具体路径都继承它。
+// 输出到后缓冲。DXVA 与 Software 具体路径都继承它（PixelShader 未移植）。
 //
 // 补丁（逐条）：
 //   1. 删 CMS/3DLUT（CColorManager、m_pLUTView、OnCMSConfigChanged）—— 裁剪项

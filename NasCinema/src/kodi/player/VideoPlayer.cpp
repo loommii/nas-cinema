@@ -212,6 +212,10 @@ bool CVideoPlayer::OpenFile(const std::string& url, const CPlayerOptions& option
   }
   m_bAbortRequest = false;
   m_error = false;
+  m_playbackErrorCode = 0;
+  // 视频线程对象跨会话复用，必须一并清掉上一会话残留的渲染器致命错误码（issue #111）。
+  if (m_VideoPlayerVideo)
+    m_VideoPlayerVideo->ResetFatalError();
   m_openFatalHttpStatus = 0;
   m_bCloseRequest = false;
   m_effectiveSubtitleIndex.store(-1);
@@ -1505,6 +1509,11 @@ void CVideoPlayer::OnExit()
   if (!m_bAbortRequest)
     CLog::LogF(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
 
+  // 视频线程的渲染器致命错误先抄下来（CloseStream 之后对象内容不再可信，issue #111）。
+  int fatalVideoError = m_playbackErrorCode;
+  if (fatalVideoError == 0 && m_VideoPlayerVideo)
+    fatalVideoError = m_VideoPlayerVideo->GetFatalErrorCode();
+
   CloseStream(m_CurrentAudio, !m_bAbortRequest);
   CLog::LogF(LOGDEBUG, "OnExit: audio stream closed");
 
@@ -1558,7 +1567,8 @@ void CVideoPlayer::OnExit()
 
   m_bStop = true;
 
-  const bool error = m_error || fatalHttpStatus != 0;
+  const int playbackErrorCode = fatalHttpStatus != 0 ? fatalHttpStatus : fatalVideoError;
+  const bool error = m_error || playbackErrorCode != 0;
   const bool close = m_bCloseRequest;
   if (close)
     m_callback.OnPlayBackStopped();
@@ -1566,7 +1576,10 @@ void CVideoPlayer::OnExit()
   {
     if (fatalHttpStatus != 0)
       CLog::LogF(LOGERROR, "CVideoPlayer::OnExit - fatal HTTP status {} (link invalid)", fatalHttpStatus);
-    m_callback.OnPlayBackError(fatalHttpStatus);
+    else if (fatalVideoError != 0)
+      CLog::LogF(LOGERROR, "CVideoPlayer::OnExit - fatal playback error code {} (no usable renderer)",
+                 fatalVideoError);
+    m_callback.OnPlayBackError(playbackErrorCode);
   }
   else
     m_callback.OnPlayBackEnded();
@@ -2221,6 +2234,16 @@ void CVideoPlayer::HandleMessages()
     else if (pMsg->IsType(CDVDMsg::PLAYER_ABORT))
     {
       CLog::LogF(LOGDEBUG, "CVideoPlayer - CDVDMsg::PLAYER_ABORT");
+      // 视频线程因渲染器不可用主动中止时带上错误码，OnExit 据此进错误页而不是当成播完/停止。
+      if (m_VideoPlayerVideo)
+      {
+        const int videoError = m_VideoPlayerVideo->GetFatalErrorCode();
+        if (videoError != 0)
+        {
+          m_error = true;
+          m_playbackErrorCode = videoError;
+        }
+      }
       m_bAbortRequest = true;
     }
 

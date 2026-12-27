@@ -4,8 +4,8 @@
 #pragma once
 
 // 渲染器选择器：几何由 CBaseRenderer 算，D3D 实现由 CRendererBase 子类做。
-// 具体渲染器只实现了 CRendererDXVA；Software / Pixel Shaders 未移植（缺 CYUV2RGBShader
-// 与卷积 scaler），选中时 Configure 会明确失败并打日志，不会画一张错画面。
+// 已实现 CRendererDXVA（首选）与 CRendererSoftware（DXVA 不可用时的兜底）；
+// Pixel Shaders 未移植（缺 CYUV2RGBShader 与卷积 scaler，issue #122 暂缓）。
 
 #include "kodi/render/BaseRenderer.h"
 

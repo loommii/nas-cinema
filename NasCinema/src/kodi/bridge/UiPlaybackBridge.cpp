@@ -439,8 +439,11 @@ namespace FnTv::KodiBridge
                                                 },
                                                 [this](int code) {
                                                     // 播放层致命错误带状态码（410 = 链接失效，其它 4xx 归 404；
-                                                    // -1 = 其它错误）：经 OnError 交给屏，屏直接进错误页。
-                                                    if (code > 0) NotifyError(code, "http");
+                                                    // -2 = 渲染器无法配置；-1 = 其它错误）：经 OnError 交给屏。
+                                                    if (code == kPlaybackErrorRendererUnavailable)
+                                                        NotifyError(code, "renderer");
+                                                    else if (code > 0)
+                                                        NotifyError(code, "http");
                                                 }));
 
             m_worker = std::thread(&UiPlaybackBridge::WorkerLoop, this);

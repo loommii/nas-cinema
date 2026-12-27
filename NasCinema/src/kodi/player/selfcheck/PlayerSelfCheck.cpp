@@ -545,9 +545,14 @@ public:
   bool Configure(const VideoPicture& /*picture*/, float /*fps*/, unsigned int /*orientation*/,
                  int /*buffers*/) override
   {
+    m_configureCalls++;
+    if (m_failConfigure.load())
+      return false;
     m_configured = true;
     return true;
   }
+  void SetFailConfigure(bool fail) { m_failConfigure.store(fail); }
+  int ConfigureCalls() const { return m_configureCalls.load(); }
   bool IsConfigured() const override { return m_configured; }
   void ShowVideo(bool /*enable*/) override {}
   void FrameMove() override { m_frameMoves++; }
@@ -609,6 +614,8 @@ private:
   std::atomic<int> m_frameMoves{0};
   std::atomic<int> m_resolutionTriggers{0};
   std::atomic<double> m_lastPts{DVD_NOPTS_VALUE};
+  std::atomic<bool> m_failConfigure{false};
+  std::atomic<int> m_configureCalls{0};
 };
 
 // ---------------------------------------------------------------- 回调
@@ -660,6 +667,7 @@ struct CPlayerHarness
   CVideoPlayer* player = nullptr;
   int demuxFailFatal = 0; // 非 0 = 解封装工厂按该 HTTP 状态失败（模拟首片 410）
   int inputFailFatal = 0; // 非 0 = 输入流工厂按该 HTTP 状态失败（模拟首请求即 410）
+  bool renderFailConfigure = false; // issue #111：模拟选不出渲染器/Configure 持续失败
   std::atomic<int> lastCodecOptions{-1}; // 最近一次创建视频解码器时的 hint.codecOptions
 
   void Open(const char* url, CPlayerOptions options = CPlayerOptions())
@@ -688,6 +696,7 @@ struct CPlayerHarness
       return std::unique_ptr<IVideoCodec>(new CStubVideoCodec());
     };
     auto* renderManager = new CStubRenderManager();
+    renderManager->SetFailConfigure(renderFailConfigure);
     render = renderManager;
     factories.createRenderManager = [renderManager](IClock&, IRenderMsg*) {
       return std::unique_ptr<IRenderManager>(renderManager);
@@ -833,6 +842,24 @@ int main()
     Check((h.lastCodecOptions.load() & CODEC_FORCE_SOFTWARE) == 0,
           "硬解：hint.codecOptions 不带 CODEC_FORCE_SOFTWARE（走默认自动选择）");
     h.Close();
+  }
+
+  // ---------------------------------------------------------------- 场景 1c：渲染器不可用（issue #111）
+  // 选不出渲染器 / Configure 连续失败 → 视频线程累计 3 次后发 PLAYER_ABORT 带错误码，
+  // CVideoPlayer::OnExit 必须走 OnPlayBackError(kPlaybackErrorRendererUnavailable)，
+  // 不能静默黑屏、也不能误报 OnPlayBackEnded。
+  {
+    CPlayerHarness h;
+    h.renderFailConfigure = true;
+    h.Open("http://192.168.1.10/media/range?id=render-fail");
+    Check(WaitFor([&] { return h.callback.errors.load() > 0; }, 8000ms),
+          "issue #111：渲染器连续配置失败走错误回调（不再静默黑屏）");
+    Check(h.callback.errorCode.load() == kPlaybackErrorRendererUnavailable,
+          "issue #111：OnPlayBackError 错误码 = -2（渲染器不可用）");
+    Check(h.callback.ended.load() == 0, "issue #111：渲染器不可用不触发 OnPlayBackEnded");
+    Check(h.render && h.render->ConfigureCalls() >= 3,
+          "issue #111：连续失败达到阈值（>=3 次）才终止并按错误退出");
+    Check(!h.player->IsPlaying(), "issue #111：错误上报后播放线程已退出");
   }
 
   // ---------------------------------------------------------------- 场景 2：播到 EOF

@@ -403,6 +403,8 @@ protected:
   // abort 标志（t30 的死锁里这条只是嫌疑之一，但没理由留一个数据竞争）。
   std::atomic<bool> m_bAbortRequest{false};
   bool m_error{false};
+  // issue #111：渲染器等子线程上报的扩展错误码（如 kPlaybackErrorRendererUnavailable）。
+  int m_playbackErrorCode{0};
   bool m_bCloseRequest{false};
 
   ECacheState m_caching{CACHESTATE_DONE};

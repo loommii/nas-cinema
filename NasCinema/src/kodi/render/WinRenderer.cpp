@@ -2,8 +2,8 @@
 // 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）VideoRenderers/WinRenderer.cpp。
 //
 // 补丁：
-//   1. RenderMethodDetails 里的 Software / PixelShaders 未实现，表里只留名字与权重 0 ——
-//      Configure 会明确失败并打日志；DXVA 已实现（CRendererDXVA）。
+//   1. 已实现 CRendererDXVA 与 CRendererSoftware（issue #111）；Pixel Shaders 未实现，表里只留
+//      名字与权重 0（issue #122 暂缓）。Software 权重始终低于 DXVA，只作兜底不抢正常路径。
 //   2. m_iFlags 只算立体模式（GetFlagsStereoMode）；色彩矩阵/色度位置/色彩原色三个 flag 只服务
 //      GL/PS shader 路径，DXVA-HD 走 VideoProcessorSetStreamColorSpace（DXVA 任务里做）。
 //   3. GetWeight 要具体渲染器类型，未实现的渲染器用权重 0 占位（结构保留，加渲染器时不改判据）。
@@ -17,11 +17,17 @@
 #include "kodi/render/dx/RenderContext.h"
 #include "kodi/render/dx/RendererBase.h"
 #include "kodi/render/dx/RendererDXVA.h"
+#include "kodi/render/dx/RendererSoftware.h"
 
 #include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
+
+extern "C"
+{
+#include <libavutil/pixdesc.h>
+}
 
 namespace
 {
@@ -35,8 +41,8 @@ struct RenderMethods
 };
 
 const RenderMethods kRenderMethods[] = {
-    // 软件 / Pixel Shader 两条路要 CYUV2RGBShader + 卷积 scaler，不移植
-    {RENDER_SW, "Software", nullptr, nullptr},
+    {RENDER_SW, "Software", &CRendererSoftware::Create, &CRendererSoftware::GetWeight},
+    // Pixel Shader 要 CYUV2RGBShader + 卷积 scaler，issue #122 暂缓
     {RENDER_PS, "Pixel Shaders", nullptr, nullptr},
     {RENDER_DXVA, "DXVA", &CRendererDXVA::Create, &CRendererDXVA::GetWeight},
 };
@@ -143,8 +149,24 @@ CRendererBase* CWinRenderer::SelectRenderer(const VideoPicture& picture)
         break;
       }
 
-      // 没有任何渲染器能吃这种 video buffer（DXVA 的 GetWeight 判定为不支持）
-      CLog::LogF(LOGERROR, "unable to select render method for video buffer");
+      // 没有任何渲染器能吃这种 video buffer：把输入格式/位深/色空间打进日志，方便定位
+      // 是解码输出格式问题还是 DXVA-HD 转换失败（issue #111 的失败可见要求）。
+      {
+        const char* pixName = av_get_pix_fmt_name(picture.pixelFormat);
+        const char* bufferFormat =
+            picture.videoBuffer ? av_get_pix_fmt_name(picture.videoBuffer->GetFormat()) : nullptr;
+        CLog::LogF(LOGERROR,
+                   "unable to select render method for video buffer: {}x{} pix_fmt={}({}) "
+                   "buffer_fmt={} colorBits={} color_space={} primaries={} transfer={} "
+                   "full_range={} interlaced={} dxgi={}",
+                   picture.iWidth, picture.iHeight, static_cast<int>(picture.pixelFormat),
+                   pixName ? pixName : "unknown", bufferFormat ? bufferFormat : "none",
+                   picture.colorBits, static_cast<int>(picture.color_space),
+                   static_cast<int>(picture.color_primaries),
+                   static_cast<int>(picture.color_transfer), picture.color_range,
+                   (picture.iFlags & DVP_FLAG_INTERLACED) ? 1 : 0,
+                   static_cast<int>(CRendererBase::GetDXGIFormat(picture)));
+      }
       return nullptr;
     }
   }
@@ -157,7 +179,7 @@ CRendererBase* CWinRenderer::SelectRenderer(const VideoPicture& picture)
     CLog::LogF(LOGDEBUG, "selected render method: {}", details.name);
     if (!details.create)
     {
-      // 软件 / Pixel Shader 两条路没有移植（见 kRenderMethods 的注释）
+      // Pixel Shader 未移植（见 kRenderMethods 的注释）
       CLog::LogF(LOGERROR, "renderer '{}' is not compiled in yet", details.name);
       return nullptr;
     }

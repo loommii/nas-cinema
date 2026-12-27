@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.3.0 {#v1-7-3-0}
+
+*2026-12-27* · [Download NasCinema-1.7.3.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.3.0/NasCinema-1.7.3.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.3.0)
+
+When a video can't be played with the usual hardware path, the player now falls back to software rendering so you can still watch it.
+
+If no renderer works at all, playback no longer stays on a black screen — you'll see a clear message and can choose "Switch Quality" on the error page to try a transcoded stream instead.
+
+Upgrade: install directly from 1.7.2.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.2.0 {#v1-7-2-0}
 
 *2026-12-27* · [Download NasCinema-1.7.2.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.2.0/NasCinema-1.7.2.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.2.0)

@@ -81,6 +81,16 @@ public:
   void SetSubtitleDelay(double delay) override { m_iSubtitleDelay = delay; }
   bool IsStalled() const override { return m_stalled; }
   bool IsRewindStalled() const override { return m_rewindStalled; }
+  // 视频线程遇到不可恢复的渲染器配置失败时写入错误码（issue #111）；
+  // 0 = 正常，kPlaybackErrorRendererUnavailable = 无可用渲染器/持续配置失败。
+  int GetFatalErrorCode() const { return m_fatalErrorCode.load(std::memory_order_acquire); }
+  // 新会话开始时由 CVideoPlayer::OpenFile 调用（此时视频线程未运行）：
+  // 清掉上一会话残留的致命错误码，避免 OnExit 把无关失败误报成渲染器不可用。
+  void ResetFatalError()
+  {
+    m_fatalErrorCode.store(0, std::memory_order_release);
+    m_renderFailCount = 0;
+  }
   double GetCurrentPts() override;
   double GetOutputDelay() override; // 从「包进队列」到「上屏」的预期延迟
   std::string GetPlayerInfo() override;
@@ -154,4 +164,7 @@ protected:
   std::function<std::unique_ptr<IVideoCodec>(CDVDStreamInfo&, CProcessInfo&)> m_codecFactory;
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
+  // issue #111：渲染器配置连续失败次数与终止错误码（视频线程写，播放线程/OnExit 读）。
+  std::atomic<int> m_fatalErrorCode{0};
+  int m_renderFailCount{0};
 };

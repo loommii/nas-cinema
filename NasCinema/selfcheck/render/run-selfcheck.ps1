@@ -55,6 +55,7 @@ try {
     'NasCinema\src\kodi\render\dx\OutputShader.cpp',
     'NasCinema\src\kodi\render\dx\RendererBase.cpp',
     'NasCinema\src\kodi\render\dx\RendererDXVA.cpp',
+    'NasCinema\src\kodi\render\dx\RendererSoftware.cpp',
     'NasCinema\src\kodi\render\dx\ToneMappers.cpp',
     'NasCinema\src\kodi\platform\CriticalSection.cpp',
     'NasCinema\src\kodi\platform\Event.cpp',
@@ -73,9 +74,11 @@ try {
     '/I', 'NasCinema\src', '/I', 'NasCinema\selfcheck\render', '/I', 'tmp\ffmpeg-uwp\include', '/I', 'tmp\libass-uwp\include',
     "/Fo:$out\obj\", "/Fe:$out\RenderSelfCheck.exe"
   ) + $sources + @('/link', 'd3d11.lib', 'dxgi.lib', 'windowscodecs.lib',
-                   'ole32.lib', 'uuid.lib', 'dwrite.lib',
+                   'ole32.lib', 'uuid.lib', 'dwrite.lib', 'bcrypt.lib',
                    'tmp\libass-uwp\lib\libass.a', 'tmp\libass-uwp\lib\libharfbuzz.a',
-                   'tmp\libass-uwp\lib\freetype.lib', 'tmp\libass-uwp\lib\libfribidi.a')
+                   'tmp\libass-uwp\lib\freetype.lib', 'tmp\libass-uwp\lib\libfribidi.a',
+                   # RendererSoftware.cpp 用 libswscale 做 YUV→RGB；只链 swscale + avutil。
+                   'tmp\ffmpeg-uwp\lib\libswscale.a', 'tmp\ffmpeg-uwp\lib\libavutil.a')
 
   & cl.exe @clArgs
   if ($LASTEXITCODE -ne 0) { Write-Host '编译失败。' -ForegroundColor Red; exit 1 }
