@@ -4,6 +4,16 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.7.5.0 {#v1-7-5-0}
+
+*2026-12-28* · [Download NasCinema-1.7.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.5.0/NasCinema-1.7.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.5.0)
+
+Folder pages now show the current folder path along with quick "Favorite" and "Watched" buttons, so you can take action without opening an item first. Folders with playback history also show your viewing progress.
+
+Favorite and watched states are reflected right on the buttons, and failed actions revert automatically.
+
+Upgrade: install directly from 1.7.4.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.4.0 {#v1-7-4-0}
 
 *2026-12-27* · [Download NasCinema-1.7.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.4.0/NasCinema-1.7.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.4.0)

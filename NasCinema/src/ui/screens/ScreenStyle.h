@@ -105,6 +105,7 @@ inline constexpr wchar_t const* kIconFolder = L"\uE9BE";
 // 详情页类型徽标：官方 `icon_tv`（U+E93F）+ `ancestor_name`。
 inline constexpr wchar_t const* kIconTv = L"\uE93F";
 inline constexpr wchar_t const* kIconEyeCheck = L"\uE673";
+inline constexpr wchar_t const* kIconEyeCheckFill = L"\uE679";
 inline constexpr wchar_t const* kIconHeart = L"\uEA0F";
 inline constexpr wchar_t const* kIconHeartFill = L"\uEA0E";
 inline constexpr wchar_t const* kIconPlayFill = L"\uEA8A";
