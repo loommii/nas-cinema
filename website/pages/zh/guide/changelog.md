@@ -4,6 +4,16 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.7.5.0 {#v1-7-5-0}
+
+*2026-12-28* · [下载 NasCinema-1.7.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.5.0/NasCinema-1.7.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.5.0)
+
+目录页现在会显示当前所在的路径，以及「收藏」「已看」两个快捷按钮，不用先点开里面的条目就能直接操作；有观看记录的目录还会显示观看进度。
+
+已收藏或已看的目录会直接反映在按钮上，操作失败会自动恢复原状。
+
+升级：直接从 1.7.4.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.4.0 {#v1-7-4-0}
 
 *2026-12-27* · [下载 NasCinema-1.7.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.4.0/NasCinema-1.7.4.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.4.0)

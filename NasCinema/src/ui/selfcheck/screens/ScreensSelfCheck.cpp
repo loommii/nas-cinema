@@ -178,6 +178,13 @@ std::set<std::string> g_resetStartGuids;
 bool g_deferSetWatched = false;
 std::vector<std::function<void()>> g_watchedPending;
 bool g_failNextSetWatched = false;
+// issue #129：挂起收藏 / 目录详情 / 目录 play/info 回包，验证重载期间的切换与迟到回包。
+bool g_deferSetFavorite = false;
+std::vector<std::function<void()>> g_favoritePending;
+bool g_deferFolderDetail = false;
+std::vector<std::function<void()>> g_folderDetailPending;
+bool g_deferFolderPlayInfo = false;
+std::vector<std::function<void()>> g_folderPlayInfoPending;
 // t109：分辨率切换（清晰度列表请求次数 / play/play 记录 / 下一次 play/play 失败）。
 int g_qualityCalls = 0;
 bool g_failPlayStream = false;
@@ -347,6 +354,27 @@ void FlushDeferredSetWatched()
 {
   auto pending = std::move(g_watchedPending);
   g_watchedPending.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void FlushDeferredSetFavorite()
+{
+  auto pending = std::move(g_favoritePending);
+  g_favoritePending.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void FlushDeferredFolderDetail()
+{
+  auto pending = std::move(g_folderDetailPending);
+  g_folderDetailPending.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void FlushDeferredFolderPlayInfo()
+{
+  auto pending = std::move(g_folderPlayInfoPending);
+  g_folderPlayInfoPending.clear();
   for (auto& deliver : pending) deliver();
 }
 
@@ -1529,6 +1557,10 @@ public:
     {
       cards.push_back(MakeCard("test-in-folder2", "二级目录视频"));
     }
+    else if (parentGuid == "test-folder-play")
+    {
+      cards.push_back(MakeCard("test-in-folder-play", "可播目录里的视频"));
+    }
     else if (parentGuid == "lib-empty")
     {
       // 空态
@@ -1585,10 +1617,31 @@ public:
     // 电影条目带 logos（官方 `T9.X` → 弹窗有 logo 时只显示 logo、不显示标题）。
     detail.logoUrl = (season || noLogo) ? std::string() : "stub://poster/test-logo";
     if (season) detail.parentBackdropUrl = "stub://poster/parent-backdrop";
+    // issue #126：目录页详情（`item/{目录 guid}`）：普通目录无 logo、未收藏未已看、有 ancestorName。
+    if (guid == "test-folder" || guid == "test-folder2" || guid == "test-folder-play")
+    {
+      detail.title = guid == "test-folder" ? "测试目录"
+                     : (guid == "test-folder2" ? "子目录" : "可播目录");
+      detail.type = "Directory";
+      detail.favorite = false;
+      detail.logoUrl.clear();
+      detail.posterUrl.clear();
+      detail.backdropUrl.clear();
+      detail.ancestorName = "其他视频";
+      detail.isFolder = true;
+    }
     detail.watchedSec = g_detailWatchedSec;
     detail.durationSec = g_detailDurationSec;
     // issue #105 夹具：35 集季（两组）当前播放集落在第二组，用来验证区间分组与初始定位。
     if (guid == "test-season-many") detail.playItemGuid = "test-season-many-ep32";
+    if (g_deferFolderDetail)
+    {
+      ApiResult ok{true, 0, {}, false};
+      g_folderDetailPending.push_back([cb = std::move(cb), ok, detail]() {
+        if (cb) cb(ok, detail);
+      });
+      return;
+    }
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(detail));
   }
   void GetSeasonsAsync(std::string const& guid, CardsCallback cb) override
@@ -1707,6 +1760,35 @@ public:
       if (cb) cb(fail, PlayUrl{});
       return;
     }
+    // issue #126：普通目录 `play/info` 回 -6（与真实服务端一致：无 play_item_guid），
+    // 因此不显示播放按钮与续播；`test-folder-play` 是「可播目录」夹具，带 5% 续播进度。
+    if (guid == "test-folder" || guid == "test-folder2")
+    {
+      ApiResult fail;
+      fail.transportOk = true;
+      fail.code = -6;
+      if (cb) cb(fail, PlayUrl{});
+      return;
+    }
+    if (guid == "test-folder-play")
+    {
+      PlayUrl url;
+      url.url = "http://stub-host:5667/media/range/" + guid;
+      url.startMs = 682000;
+      url.durationSec = 8700;
+      url.itemTitle = "测试影片";
+      url.type = "Video";
+      if (g_deferFolderPlayInfo)
+      {
+        ApiResult ok{true, 0, {}, false};
+        g_folderPlayInfoPending.push_back([cb = std::move(cb), ok, url]() {
+          if (cb) cb(ok, url);
+        });
+        return;
+      }
+      if (cb) cb(ApiResult{true, 0, {}, false}, std::move(url));
+      return;
+    }
     PlayUrl url;
     url.url = "http://stub-host:5667/media/range/" + guid;
     url.startMs = g_resetStartGuids.count(guid) != 0
@@ -1804,6 +1886,13 @@ public:
     {
       g_failNextSetFavorite = false;
       result.code = 5001;
+    }
+    if (g_deferSetFavorite)
+    {
+      g_favoritePending.push_back([cb = std::move(cb), result]() {
+        if (cb) cb(result);
+      });
+      return;
     }
     if (cb) cb(result);
   }
@@ -2640,8 +2729,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.7.4.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.7.4.0"; }
+  // 值与清单当前版本一致（1.7.5.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.7.5.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -8611,6 +8700,59 @@ int main()
     Check(probe && probe->DebugState().find("folder=1") != std::string::npos &&
               probe->DebugState().find("cards=2") != std::string::npos,
           "目录页按 parentGuid 列出 2 项（含子目录）");
+    // issue #126：官方 `ll_folder_info`（路径 + 收藏 / 已看，普通目录 play/info -6 无播放按钮）。
+    {
+      const std::string info = probe ? probe->DebugState() : std::string();
+      Check(info.find("folderInfo=1") != std::string::npos &&
+                info.find("folderPath=其他视频 > 测试目录") != std::string::npos,
+            "目录页显示操作区：路径为「其他视频 › 测试目录」");
+      Check(info.find(" playable=0 ") != std::string::npos &&
+                info.find(" resume=0 ") != std::string::npos,
+            "目录页 play/info=-6：无播放按钮、无续播进度");
+      Check(host.Focus().FocusedId() == "lib-info-fav",
+            "目录页初始焦点落收藏按钮（官方 mediaBtnView.a() 跳过 GONE）");
+
+      // 收藏：A 切换收藏 → 调 SetFavoriteAsync(test-folder, true)，图标态同步。
+      const size_t favCalls = g_favoriteCalls.size();
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      const bool favOk = g_favoriteCalls.size() == favCalls + 1 &&
+                         g_favoriteCalls.back().first == "test-folder" &&
+                         g_favoriteCalls.back().second;
+      Check(favOk && probe->DebugState().find(" fav=1 ") != std::string::npos,
+            "目录页收藏按钮：SetFavoriteAsync(test-folder, true) 并切换实心心形");
+      Check(host.ToastVisible() &&
+                host.CurrentToast() == ui::screens::detail::kToastCollectOk,
+            "目录页收藏成功：弹窗口级 Toast「收藏成功」");
+      // 失败回滚：下一次收藏写失败要退回原态。
+      g_failNextSetFavorite = true;
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(probe->DebugState().find(" fav=1 ") != std::string::npos,
+            "目录页收藏失败：回滚到收藏态并提示");
+      g_failNextSetFavorite = false;
+
+      // 已看：焦点移到眼睛按钮，A 切换 → SetWatchedAsync(test-folder, true)。
+      host.Focus().SetFocusById("lib-info-watch");
+      Settle(host, input, drawContext, context.Get(), target);
+      const size_t watchedCalls = g_watchedCalls.size();
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      const bool watchedOk = g_watchedCalls.size() == watchedCalls + 1 &&
+                             g_watchedCalls.back().first == "test-folder" &&
+                             g_watchedCalls.back().second;
+      Check(watchedOk && probe->DebugState().find(" watched=1 ") != std::string::npos,
+            "目录页已看按钮：SetWatchedAsync(test-folder, true) 并切换眼睛勾");
+      Check(host.ToastVisible() &&
+                host.CurrentToast() == ui::screens::detail::kToastMarkWatched,
+            "目录页已看成功：弹窗口级 Toast「标记成已观看」");
+      g_failNextSetWatched = true;
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      Check(probe->DebugState().find(" watched=1 ") != std::string::npos,
+            "目录页已看失败：回滚到已看态并提示");
+      g_failNextSetWatched = false;
+    }
     // 列表版式（官方 `item_list_movies`）：目录页支持版式切换，切到「列表」后行高 144、
     // 聚焦行是白底 r20、缩略图 120 在左、标题与时长在右。
     host.Focus().SetFocusById("lib-layout");
@@ -8647,6 +8789,191 @@ int main()
           "点目录仍进目录页（不是详情，AGENTS 7c）");
     RenderPng(host, drawContext, device.Get(), context.Get(), target, L"13-directory.png");
     LeaveScreen();
+    LeaveScreen();
+  }
+
+  // issue #126：可播目录（play/info 成功）：显示播放按钮（首个可见按钮获默认焦点）与续播进度。
+  {
+    ScreenParams params;
+    params.guid = "test-folder-play";
+    params.title = "可播目录";
+    params.library = "其他视频";
+    params.extra.push_back({"folder", "1"});
+    params.extra.push_back({"folderRoot", "其他视频"});
+    params.extra.push_back({"folderTrail", "可播目录"});
+    EnterScreen("library", std::move(params));
+    auto* probe = Probe(host);
+    const std::string state = probe ? probe->DebugState() : std::string();
+    std::printf("  playable directory: %s\n", state.c_str());
+    Check(state.find("folderInfo=1") != std::string::npos &&
+              state.find("folderPath=其他视频 > 可播目录") != std::string::npos,
+          "可播目录：路径「其他视频 › 可播目录」");
+    Check(state.find(" playable=1 ") != std::string::npos &&
+              state.find(" resume=1 ") != std::string::npos,
+          "可播目录：play/info 成功 → 显示播放按钮与续播进度");
+    Check(host.Focus().FocusedId() == "lib-info-play",
+          "可播目录：初始焦点落首个可见按钮（播放）");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"13c-directory-playable.png");
+    LeaveScreen();
+  }
+
+  // issue #129：目录页操作区竞态。
+  // 1) 收藏/已看请求在飞时排序变更触发 Reload（m_epoch 递增），回包仍要复位 busy、保持状态并提示。
+  {
+    auto enterFolder = [&]() {
+      ScreenParams params;
+      params.guid = "test-folder";
+      params.title = "测试目录";
+      params.library = "其他视频";
+      params.extra.push_back({"folder", "1"});
+      params.extra.push_back({"parentTitle", "其他视频"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+    };
+    auto reloadBySort = [&]() {
+      host.Focus().SetFocusById("lib-sort");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("lib-panel-1");  // 标题（当前字段）→ 翻方向
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::A);
+      for (int i = 0; i < 3; ++i) Step(host, input);
+    };
+
+    enterFolder();
+    g_deferSetFavorite = true;
+    host.Focus().SetFocusById("lib-info-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    const size_t favBefore = g_favoriteCalls.size();
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 2; ++i) Step(host, input);
+    const bool favInFlight = g_favoriteCalls.size() == favBefore + 1;
+    reloadBySort();
+    g_deferSetFavorite = false;
+    FlushDeferredSetFavorite();
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* p = Probe(host);
+    std::string st = p ? p->DebugState() : std::string();
+    std::printf("  directory reload fav: %s\n", st.c_str());
+    Check(favInFlight, "目录页重载竞态：收藏请求已发出并挂起");
+    Check(st.find(" fav=1 ") != std::string::npos,
+          "目录页重载竞态：收藏成功回包落地后保持收藏态");
+    Check(host.ToastVisible() &&
+              host.CurrentToast() == ui::screens::detail::kToastCollectOk,
+          "目录页重载竞态：收藏成功仍弹「收藏成功」Toast");
+    host.Focus().SetFocusById("lib-info-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    const size_t favAfter = g_favoriteCalls.size();
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    st = p ? p->DebugState() : std::string();
+    Check(g_favoriteCalls.size() == favAfter + 1 && !g_favoriteCalls.back().second &&
+              st.find(" fav=0 ") != std::string::npos,
+          "目录页重载竞态：收藏 busy 已复位，按钮可再次切换");
+    LeaveScreen();
+
+    // 2) 已看同场景。
+    enterFolder();
+    g_deferSetWatched = true;
+    host.Focus().SetFocusById("lib-info-watch");
+    Settle(host, input, drawContext, context.Get(), target);
+    const size_t watchedBefore = g_watchedCalls.size();
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 2; ++i) Step(host, input);
+    const bool watchedInFlight = g_watchedCalls.size() == watchedBefore + 1;
+    // 前面的目录用例已在会话覆盖层写过 test-folder 的已看态，这里按实际切换目标断言方向。
+    const bool watchedWant = watchedInFlight ? g_watchedCalls.back().second : true;
+    reloadBySort();
+    g_deferSetWatched = false;
+    FlushDeferredSetWatched();
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    p = Probe(host);
+    st = p ? p->DebugState() : std::string();
+    std::printf("  directory reload watched: want=%d %s\n", watchedWant ? 1 : 0, st.c_str());
+    Check(watchedInFlight, "目录页重载竞态：已看请求已发出并挂起");
+    Check(st.find(watchedWant ? " watched=1 " : " watched=0 ") != std::string::npos,
+          "目录页重载竞态：已看成功回包落地后保持已看态");
+    Check(host.ToastVisible() &&
+              host.CurrentToast() == (watchedWant ? ui::screens::detail::kToastMarkWatched
+                                                 : ui::screens::detail::kToastMarkUnwatched),
+          "目录页重载竞态：已看成功仍弹「标记成已观看」Toast");
+    host.Focus().SetFocusById("lib-info-watch");
+    Settle(host, input, drawContext, context.Get(), target);
+    const size_t watchedAfter = g_watchedCalls.size();
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    st = p ? p->DebugState() : std::string();
+    Check(g_watchedCalls.size() == watchedAfter + 1 &&
+              g_watchedCalls.back().second != watchedWant &&
+              st.find(watchedWant ? " watched=0 " : " watched=1 ") != std::string::npos,
+          "目录页重载竞态：已看 busy 已复位，按钮可再次切换");
+    LeaveScreen();
+  }
+
+  // 3) play/info 晚返回：用户已把焦点移到别的按钮后，不再被抢回播放按钮。
+  {
+    g_deferFolderPlayInfo = true;
+    ScreenParams params;
+    params.guid = "test-folder-play";
+    params.title = "可播目录";
+    params.library = "其他视频";
+    params.extra.push_back({"folder", "1"});
+    params.extra.push_back({"folderRoot", "其他视频"});
+    params.extra.push_back({"folderTrail", "可播目录"});
+    EnterScreen("library", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* p = Probe(host);
+    std::string st = p ? p->DebugState() : std::string();
+    Check(st.find("folderInfo=1") != std::string::npos &&
+              st.find(" playable=0 ") != std::string::npos &&
+              host.Focus().FocusedId() == "lib-info-fav",
+          "play/info 晚返回：播放按钮未出现时焦点先兜底在收藏按钮");
+    host.Focus().SetFocusById("lib-info-watch");
+    Settle(host, input, drawContext, context.Get(), target);
+    g_deferFolderPlayInfo = false;
+    FlushDeferredFolderPlayInfo();
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    st = p ? p->DebugState() : std::string();
+    std::printf("  late play/info: %s focus=%s\n", st.c_str(), host.Focus().FocusedId().c_str());
+    Check(st.find(" playable=1 ") != std::string::npos &&
+              st.find(" resume=1 ") != std::string::npos,
+          "play/info 晚返回：放行后仍显示播放按钮与续播进度");
+    Check(host.Focus().FocusedId() == "lib-info-watch",
+          "play/info 晚返回：用户已移动焦点后不抢回播放按钮");
+    LeaveScreen();
+  }
+
+  // 4) 迟到的目录详情回包不覆盖用户已切换的收藏态。
+  {
+    g_deferFolderDetail = true;
+    ScreenParams params;
+    params.guid = "test-folder";
+    params.title = "测试目录";
+    params.library = "其他视频";
+    params.extra.push_back({"folder", "1"});
+    params.extra.push_back({"parentTitle", "其他视频"});
+    EnterScreen("library", std::move(params));
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    auto* p = Probe(host);
+    host.Focus().SetFocusById("lib-info-fav");
+    Settle(host, input, drawContext, context.Get(), target);
+    const size_t favBefore = g_favoriteCalls.size();
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    Check(g_favoriteCalls.size() == favBefore + 1 &&
+              (p && p->DebugState().find(" fav=1 ") != std::string::npos),
+          "目录详情晚返回：用户先切收藏成功（乐观态生效）");
+    g_deferFolderDetail = false;
+    FlushDeferredFolderDetail();
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    RenderOnly(host, drawContext, context.Get(), target);
+    const std::string st = p ? p->DebugState() : std::string();
+    std::printf("  late folder detail: %s\n", st.c_str());
+    Check(st.find(" fav=1 ") != std::string::npos &&
+              st.find("folderPath=其他视频 > 测试目录") != std::string::npos,
+          "目录详情晚返回：迟到回包不覆盖已切换的收藏态，路径仍落地");
     LeaveScreen();
   }
 
@@ -9988,8 +10315,42 @@ int main()
             "目录页账号偏好回显：sort=create_time、ASC、view=list");
       Check(g_lastItemQuery.sort == LibrarySort::DateAdded && g_lastItemQuery.ascending == true,
             "目录页回显后按账号值请求（create_time ASC）");
+      // issue #129：账号偏好触发的 Reload 递增列表 epoch，不能连带丢弃目录详情与 play/info。
+      Check(lp && lp->DebugState().find("folderInfo=1") != std::string::npos &&
+                lp->DebugState().find("folderPath=其他视频 > 测试目录") != std::string::npos &&
+                hasField(lp->DebugState().c_str(), "fav", "0") &&
+                hasField(lp->DebugState().c_str(), "playable", "0"),
+            "目录页偏好 Reload：目录详情与 play/info 不被丢弃（操作区仍完整）");
+      Check(host.Focus().FocusedId() == "lib-info-fav",
+            "目录页偏好 Reload：初始焦点仍落收藏按钮");
     }
     LeaveScreen();
+
+    // 6b) 可播目录 + 账号非默认偏好：Reload 后 play/info 仍落地（播放按钮 + 续播 + 初始焦点）。
+    resetPrefFixtures();
+    g_accountSettings["mdb:list:setting:folder|test-folder-play"] =
+        "{\"sort_type\":\"ASC\",\"sort_field\":\"create_time\",\"view_type\":\"list\"}";
+    {
+      ScreenParams params;
+      params.guid = "test-folder-play";
+      params.title = "可播目录";
+      params.library = "其他视频";
+      params.extra.push_back({"folder", "1"});
+      params.extra.push_back({"folderRoot", "其他视频"});
+      params.extra.push_back({"folderTrail", "可播目录"});
+      EnterScreen("library", std::move(params));
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      RenderOnly(host, drawContext, context.Get(), target);
+      auto* lp = Probe(host);
+      const std::string st = lp ? lp->DebugState() : std::string();
+      std::printf("  directory pref reload playable: %s\n", st.c_str());
+      Check(st.find(" playable=1 ") != std::string::npos &&
+                st.find(" resume=1 ") != std::string::npos && hasField(st.c_str(), "view", "2"),
+            "可播目录偏好 Reload：play/info 未被丢弃，播放按钮与续播进度仍显示");
+      Check(host.Focus().FocusedId() == "lib-info-play",
+            "可播目录偏好 Reload：初始焦点仍落播放按钮");
+      LeaveScreen();
+    }
 
     // 7) 收藏 tab：key=favorite:list:setting:<小写 type / all>；切 tab 读各自的 key。
     resetPrefFixtures();

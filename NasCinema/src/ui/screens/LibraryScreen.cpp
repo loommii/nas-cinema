@@ -19,11 +19,13 @@
 #include "ui/screens/ScreenProbe.h"
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
+#include "ui/screens/detail/DetailText.h"
 
 #include "Log.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -55,6 +57,32 @@ inline constexpr float kFavTabItemPadX = 52.0f;
 inline constexpr float kFavTabTravel = 200.0f;
 inline constexpr float kFavTitleTop = 80.0f;
 inline constexpr float kFavGridTop = 268.0f;
+
+// 目录页顶部 `ll_folder_info`（官方 `view_movies_list2.xml:4-10` + `MoviesListView.b()`）：
+// topMargin = 24 + movies_top(132) = 156，左右 padding 80、上下 24；路径 26sp 行盒 40；
+// 可选 logo 高 80（marginTop 40）；按钮行 80×80（marginTop 40，间距 28，播放按钮左右 padding 44 +
+// 图标 40 + 间距 + 40sp 文案，minWidth 80）；续播文案 26dp（marginTop 30）；进度条 680×6
+// （marginTop 4 / marginBottom 8）。`b()` 里网格 paddingTop = u(24) + iU(156) + 信息块高。
+inline constexpr float kFolderInfoMarginTop = 156.0f;
+inline constexpr float kFolderInfoPadX = 80.0f;
+inline constexpr float kFolderInfoPadY = 24.0f;
+inline constexpr float kFolderPathLineH = 40.0f;
+inline constexpr float kFolderLogoTop = 40.0f;
+inline constexpr float kFolderLogoH = 80.0f;
+inline constexpr float kFolderButtonsTop = 40.0f;
+inline constexpr float kFolderButtonSize = 80.0f;
+inline constexpr float kFolderButtonGap = 28.0f;
+inline constexpr float kFolderPlayPadX = 44.0f;
+inline constexpr float kFolderResumeTop = 30.0f;
+inline constexpr float kFolderProgressTop = 4.0f;
+inline constexpr float kFolderProgressH = 6.0f;
+inline constexpr float kFolderProgressBottom = 8.0f;
+inline constexpr float kFolderProgressW = 680.0f;
+inline constexpr float kFolderGridLead = 24.0f;
+// 官方 `progress_remain_time.xml`：背景 `bg_progress_0` #59FFFFFF，进度 `brand_default` #FF3374DB，
+// 圆角 6dp（6 高条 → 半径 3）。
+inline constexpr Color kFolderProgressBg = Color::FromBytes(0xFF, 0xFF, 0xFF, 0x59);
+inline constexpr float kFolderProgressRadius = kFolderProgressH * 0.5f;
 
 // 官方 `FavoriteViewModel` 的 6 个 tab（标签 / `moviesType`）：布局与绘制共用一份，
 // 避免两处各写一遍后顺序漂移（`C0286Kr` 的顺序就是页面顺序）。
@@ -89,6 +117,14 @@ struct FilterBandMetrics
   float tagViewportW = 0.0f;
 };
 
+struct FolderPathPiece
+{
+  bool icon = false;
+  std::wstring glyph;  // icon 时为图标码位；否则为空
+  std::wstring text;   // 文本段
+  Rect rect{};
+};
+
 class LibraryScreen final : public Screen, public ScreenProbe
 {
 public:
@@ -99,6 +135,7 @@ public:
   {
     m_token = std::make_shared<AsyncToken>();
     ++m_epoch;
+    ++m_folderEpoch;
     m_guid = params.guid;
     m_title = params.title;
     if (m_title.empty()) m_title = "媒体库";
@@ -107,6 +144,19 @@ public:
     m_libraryTiled = params.Get("libraryTiled") == "1";
     m_parentTitle = params.Get("parentTitle");
     m_folder = params.Get("folder") == "1";
+    m_folderRoot = params.Get("folderRoot");
+    m_folderTrail.clear();
+    {
+      const std::string trail = params.Get("folderTrail");
+      size_t start = 0;
+      while (start < trail.size())
+      {
+        size_t sep = trail.find('\x1f', start);
+        if (sep == std::string::npos) sep = trail.size();
+        if (sep > start) m_folderTrail.push_back(trail.substr(start, sep - start));
+        start = sep + 1;
+      }
+    }
     m_favorite = params.Get("favorite") == "1";
     m_favoriteType = params.Get("favoriteType");
     // 首页「分类」行的整类列表（官方 `CategoryListActivity(type)`）：不限定媒体库，
@@ -150,6 +200,35 @@ public:
     m_grid = GridMetrics{};
     m_header = HeaderBand{};
     m_header.top = m_favorite ? kFavTitleTop : 0.0f;
+    m_folderAncestorName.clear();
+    m_folderDetail = MediaDetail{};
+    m_folderDetailOk = false;
+    m_folderDetailCode = 0;
+    m_folderDetailDone = false;
+    m_folderPlayInfoDone = false;
+    m_folderFavorite = false;
+    m_folderWatched = false;
+    m_folderFavoriteTouched = false;
+    m_folderWatchedTouched = false;
+    m_folderFavBusy = false;
+    m_folderWatchedBusy = false;
+    m_folderLogoUrl.clear();
+    m_folderLogo.reset();
+    m_folderLogoRequested.clear();
+    m_folderPlayable = false;
+    m_folderResumeVisible = false;
+    m_folderResumeText.clear();
+    m_folderResumeProgress = 0;
+    m_folderInfoH = 0.0f;
+    m_pendingFolderFocus = false;
+    m_folderPathPieces.clear();
+    m_pathRect = Rect{};
+    m_logoRect = Rect{};
+    m_folderPlayRect = Rect{};
+    m_folderFavRect = Rect{};
+    m_folderWatchRect = Rect{};
+    m_resumeTextRect = Rect{};
+    m_resumeBarRect = Rect{};
     m_favoriteTabs.clear();
     m_favBarRect = Rect{};
     m_favCache.clear();
@@ -214,6 +293,12 @@ public:
     // 若与当前内存值不同再应用并重载。官方也是先 `C1198fl.j()` 设默认、返回后再 emit 刷新。
     LoadPage(ctx, 1);
     if (!m_prefKey.key.empty()) LoadPreference(ctx);
+    if (m_folder)
+    {
+      m_pendingFolderFocus = true;
+      LoadFolderDetail(ctx);
+      LoadFolderPlayInfo(ctx);
+    }
     FnTv::Log("UI 媒体库：进入 %s（folder=%d favorite=%d）", m_title.c_str(), m_folder ? 1 : 0,
               m_favorite ? 1 : 0);
   }
@@ -352,7 +437,9 @@ public:
     {
       m_pendingInitialCard = false;
       m_scroll.JumpTo(m_grid.TargetOffset(0, m_cards.size()));
-      if (focused.rfind("lib-card-", 0) != 0)
+      // 目录页官方 `DirectoryListActivity.L()` 把焦点放到操作区首个可见按钮，
+      // 由 Layout 在信息块注册完成后调用 `lib-info-fav`，这里不再抢到第一张卡。
+      if (!m_folder && focused.rfind("lib-card-", 0) != 0)
         Host().Focus().SetFocusById("lib-card-" + m_cards.front().guid);
     }
     if (!focused.empty() && focused != m_lastFocus) m_lastFocus = focused;
@@ -383,6 +470,22 @@ public:
     const bool loadingOnly = m_loading && m_cards.empty() && m_error.empty();
     if (loadingOnly && !m_favorite)
       Host().Focus().Add("lib-loading", Rect{0.0f, 0.0f, 1.0f, 1.0f}, true, []() {}, {}, -1.0f);
+
+    // 目录页操作区（官方 `ll_folder_info`）的纵向高度：信息块参与页头 Scroll 位移，
+    // 网格顶 = u(24) + topMargin(156) + 信息块高（`MoviesListView.b()`）。
+    const bool folderVisible = m_folder && !loadingOnly;
+    float folderInfoH = 0.0f;
+    if (folderVisible)
+    {
+      folderInfoH = kFolderInfoPadY * 2.0f + kFolderPathLineH;
+      if (!m_folderLogoUrl.empty()) folderInfoH += kFolderLogoTop + kFolderLogoH;
+      folderInfoH += kFolderButtonsTop + kFolderButtonSize;
+      if (m_folderResumeVisible)
+        folderInfoH += kFolderResumeTop + kFolderPathLineH + kFolderProgressTop +
+                       kFolderProgressH + kFolderProgressBottom;
+    }
+    m_folderInfoH = folderInfoH;
+    if (m_folder) m_header.height = kHeaderH + folderInfoH;
 
     // 【注册顺序 = 默认焦点顺序】FocusManager 取第一个可聚焦项按 Add 顺序，
     // 所以海报网格要先于筛选/排序按钮注册 —— 官方 view_movies_list2.xml 里
@@ -487,16 +590,62 @@ public:
       m_favoriteTabs.clear();
     }
 
-    if (m_folder && !m_parentTitle.empty())
+    m_folderPathPieces.clear();
+    m_pathRect = Rect{};
+    m_logoRect = Rect{};
+    m_folderPlayRect = Rect{};
+    m_folderFavRect = Rect{};
+    m_folderWatchRect = Rect{};
+    m_resumeTextRect = Rect{};
+    m_resumeBarRect = Rect{};
+    if (folderVisible)
     {
-      m_pathRect = Rect{80.0f, listTop + bandOffset, 1760.0f, 34.0f};
-      listTop += 34.0f + 16.0f;
+      const float infoTop = bandOffset + kFolderInfoMarginTop;
+      float infoY = infoTop + kFolderInfoPadY;
+      m_pathRect = Rect{kFolderInfoPadX, infoY, kDesignWidth - kFolderInfoPadX * 2.0f,
+                        kFolderPathLineH};
+      BuildFolderPathPieces(tm, bandOffset);
+      infoY += kFolderPathLineH;
+      if (!m_folderLogoUrl.empty())
+      {
+        m_logoRect = Rect{kFolderInfoPadX, infoY + kFolderLogoTop, 0.0f, kFolderLogoH};
+        infoY += kFolderLogoTop + kFolderLogoH;
+      }
+      const float buttonsY = infoY + kFolderButtonsTop;
+      float bx = kFolderInfoPadX;
+      if (m_folderPlayable)
+      {
+        const float playW = FolderPlayButtonWidth(tm);
+        m_folderPlayRect = Rect{bx, buttonsY, playW, kFolderButtonSize};
+        AddFocus("lib-info-play", m_folderPlayRect, [this]() { OnFolderPlay(); }, -1.0f,
+                 "lib-info-buttons", false, 1.1f, ZoomTiming::Leanback);
+        bx += playW + kFolderButtonGap;
+      }
+      m_folderFavRect = Rect{bx, buttonsY, kFolderButtonSize, kFolderButtonSize};
+      AddFocus("lib-info-fav", m_folderFavRect, [this]() { ToggleFolderFavorite(); }, -1.0f,
+               "lib-info-buttons", false, 1.1f, ZoomTiming::Leanback);
+      bx += kFolderButtonSize + kFolderButtonGap;
+      m_folderWatchRect = Rect{bx, buttonsY, kFolderButtonSize, kFolderButtonSize};
+      AddFocus("lib-info-watch", m_folderWatchRect, [this]() { ToggleFolderWatched(); }, -1.0f,
+               "lib-info-buttons", false, 1.1f, ZoomTiming::Leanback);
+      infoY = buttonsY + kFolderButtonSize;
+      if (m_folderResumeVisible)
+      {
+        m_resumeTextRect = Rect{kFolderInfoPadX, infoY + kFolderResumeTop,
+                                kDesignWidth - kFolderInfoPadX * 2.0f, kFolderPathLineH};
+        infoY += kFolderResumeTop + kFolderPathLineH;
+        m_resumeBarRect = Rect{kFolderInfoPadX, infoY + kFolderProgressTop, kFolderProgressW,
+                               kFolderProgressH};
+      }
     }
 
     // 官方 `MoviesListView.b()`：网格 paddingTop = 24 + (24 + movies_top)。
     // 内联 Expander：面板是标题栏与网格之间的布局带，`reveal` 0..1（EaseOut）同时决定
     // 面板高度和网格下移量，网格在布局上不会与面板重叠。
-    const float baseGridTop = m_favorite ? kFavGridTop : listTop + kGridTopGap;
+    const float baseGridTop =
+        m_favorite ? kFavGridTop
+                   : (m_folder ? kFolderInfoMarginTop + kFolderGridLead + folderInfoH
+                               : listTop + kGridTopGap);
     m_filterMetrics = ComputeFilterBand(tm, baseGridTop);
     const float filterPanelH =
         static_cast<float>(m_filterGroups.size()) * m_filterMetrics.rowH;
@@ -652,6 +801,16 @@ public:
       AddFocus("lib-layout", m_layoutRect, [this]() { OpenLayoutPanel(); }, 8.0f, "lib-actions");
     }
 
+    if (folderVisible && m_pendingFolderFocus && m_folderDetailDone && m_folderPlayInfoDone &&
+        !m_folderFavRect.IsEmpty())
+    {
+      m_pendingFolderFocus = false;
+      const std::string& focused = Host().Focus().FocusedId();
+      // 列表先于 play/info 回来时焦点已兜底在收藏按钮；用户主动移到别处后不再抢回播放按钮。
+      if (focused.empty() || focused == "lib-info-fav")
+        Host().Focus().SetFocusById(!m_folderPlayRect.IsEmpty() ? "lib-info-play" : "lib-info-fav");
+    }
+
     if (m_panel != PanelKind::None) LayoutPanel();
   }
 
@@ -696,11 +855,7 @@ public:
 
     DrawHeader(dc);
     if (m_favorite) DrawFavoriteTabs(dc);
-    if (m_folder && !m_parentTitle.empty())
-    {
-      TextStyle path = Text(26.0f, style::textDesc);
-      dc.DrawText(Wide(m_parentTitle + " / " + m_title), m_pathRect, path);
-    }
+    if (m_folder && !m_pathRect.IsEmpty()) DrawFolderInfo(dc);
 
     if (!m_error.empty())
     {
@@ -757,7 +912,13 @@ public:
            " error=" + (m_error.empty() ? "0" : "1") +
            " loading=" + (m_loading ? "1" : "0") + " sort=" + std::to_string((int)m_sort) +
            " asc=" + (m_ascending ? "1" : "0") + " cat=" + std::to_string((int)m_category) +
-           " favType=" + m_favoriteType;
+           " favType=" + m_favoriteType + " folderInfo=" + (m_pathRect.IsEmpty() ? "0" : "1") +
+           " fav=" + (m_folderFavorite ? "1" : "0") +
+           " watched=" + (m_folderWatched ? "1" : "0") +
+           " playable=" + (m_folderPlayable ? "1" : "0") +
+           " resume=" + (m_folderResumeVisible ? "1" : "0") +
+           " infoH=" + std::to_string(static_cast<int>(m_folderInfoH)) +
+           " folderPath=" + Narrow(FolderPathDebugText());
   }
 
 private:
@@ -915,6 +1076,19 @@ private:
       params.title = card.title;
       params.extra.push_back({"parentTitle", m_title});
       params.extra.push_back({"folder", "1"});
+      // 目录页 `tv_path` 用的面包屑：根（库名）+ 目录段，逐层累加后传递（官方 jump_list 同形）。
+      std::string root = m_folder ? FolderRootUtf8() : m_libraryName;
+      if (root.empty()) root = m_title;
+      std::vector<std::string> trail = m_folder ? m_folderTrail : std::vector<std::string>{};
+      trail.push_back(card.title);
+      std::string trailJoined;
+      for (size_t i = 0; i < trail.size(); ++i)
+      {
+        if (i > 0) trailJoined.push_back('\x1f');
+        trailJoined += trail[i];
+      }
+      params.extra.push_back({"folderRoot", root});
+      params.extra.push_back({"folderTrail", trailJoined});
       Host().Nav().Push("library", std::move(params));
       return;
     }
@@ -1511,6 +1685,385 @@ private:
     }
     dc.PopClip();
   }
+  // 目录页操作区（官方 `ll_folder_info`）：数据来源与动作照 `DirectoryListActivity` +
+  // `YL.smali`：详情给 path / logo / 收藏 / 已看，`play/info` 成功才显示播放按钮与续播进度。
+  std::string FolderRootUtf8() const
+  {
+    return !m_folderAncestorName.empty() ? m_folderAncestorName : m_folderRoot;
+  }
+
+  void LoadFolderDetail(ScreenContext& ctx)
+  {
+    if (m_guid.empty()) return;
+    auto token = m_token;
+    // 目录信息只跟「进屏这一轮」走（`m_folderEpoch`），不能用列表的 `m_epoch`：
+    // 账号偏好回包触发 Reload 时列表 epoch 递增，详情与 play/info 会被误丢。
+    const unsigned epoch = m_folderEpoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    ctx.vod.GetItemDetailAsync(guid, [this, queue, token, epoch,
+                                      guid](ApiResult result, MediaDetail detail) {
+      queue->Post(0, [this, token, epoch, guid, result, detail = std::move(detail)]() {
+        if (!token->alive || epoch != m_folderEpoch || guid != m_guid) return;
+        m_folderDetailDone = true;
+        m_folderDetailCode = result.code;
+        m_folderDetailOk = result.transportOk && result.code == 0;
+        if (!m_folderDetailOk)
+        {
+          FnTv::Log("UI 媒体库：目录详情失败 code=%d transport=%d", result.code,
+                    result.transportOk ? 1 : 0);
+          return;
+        }
+        m_folderDetail = detail;
+        // 用户已经点过收藏/已看：迟到的详情快照不能把本地状态盖回旧值。
+        if (!m_folderFavoriteTouched) m_folderFavorite = detail.favorite;
+        if (!m_folderWatchedTouched)
+          m_folderWatched = Host().Context().watched.Resolve(guid, detail.watched);
+        m_folderAncestorName = detail.ancestorName;
+        m_folderLogoUrl = detail.logoUrl;
+        EnsureFolderLogo();
+        FnTv::Log("UI 媒体库：目录详情 收藏=%d 已看=%d logo=%d", detail.favorite ? 1 : 0,
+                  m_folderWatched ? 1 : 0, detail.logoUrl.empty() ? 0 : 1);
+      });
+    });
+  }
+
+  void EnsureFolderLogo()
+  {
+    if (m_folderLogoUrl.empty() || m_folderLogoRequested == m_folderLogoUrl) return;
+    m_folderLogoRequested = m_folderLogoUrl;
+    auto token = m_token;
+    const unsigned epoch = m_folderEpoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string url = m_folderLogoUrl;
+    Host().Context().services.Posters().Request(
+        url, 800, 80, [this, queue, token, epoch, url](std::shared_ptr<IBitmap> bitmap) {
+          if (!bitmap) return;
+          queue->Post(0, [this, token, epoch, url, bitmap = std::move(bitmap)]() {
+            if (!token->alive || epoch != m_folderEpoch || url != m_folderLogoUrl) return;
+            m_folderLogo = bitmap;
+          });
+        });
+  }
+
+  void LoadFolderPlayInfo(ScreenContext& ctx)
+  {
+    if (m_guid.empty()) return;
+    PlayInfoRequest request;
+    request.itemGuid = m_guid;
+    auto token = m_token;
+    const unsigned epoch = m_folderEpoch;
+    MessageQueue* queue = &Host().Messages();
+    const std::string guid = m_guid;
+    ctx.vod.GetPlayUrlAsync(request, [this, queue, token, epoch,
+                                      guid](ApiResult result, PlayUrl play) {
+      queue->Post(0, [this, token, epoch, guid, result, play = std::move(play)]() {
+        if (!token->alive || epoch != m_folderEpoch || guid != m_guid) return;
+        m_folderPlayInfoDone = true;
+        m_folderPlayable = result.transportOk && result.code == 0 && !play.url.empty();
+        m_folderResumeVisible = false;
+        m_folderResumeText.clear();
+        m_folderResumeProgress = 0;
+        if (!m_folderPlayable)
+        {
+          FnTv::Log("UI 媒体库：目录无可播条目（code=%d）", result.code);
+          return;
+        }
+        const int watched = static_cast<int>(play.startMs / 1000);
+        const int duration = play.durationSec;
+        if (duration > 0 && watched > 0)
+        {
+          const double pct = 100.0 * static_cast<double>(watched) / static_cast<double>(duration);
+          // 官方 `YL.smali`：100*ratio 必须严格落在 (1, 99) 才显示，否则隐藏文案与进度条。
+          if (pct > 1.0 && pct < 99.0)
+          {
+            m_folderResumeVisible = true;
+            m_folderResumeProgress = std::max(0, std::min(100, static_cast<int>(pct)));
+            m_folderResumeText = L"已观看 " + FormatFolderResumeTime(watched) + L" 《" +
+                                 Wide(play.itemTitle) + L"》";
+          }
+        }
+      });
+    });
+  }
+
+  static std::wstring FormatFolderResumeTime(int seconds)
+  {
+    if (seconds < 0) seconds = 0;
+    const int h = seconds / 3600;
+    const int m = (seconds % 3600) / 60;
+    const int s = seconds % 60;
+    wchar_t buf[32];
+    if (h > 0)
+      swprintf(buf, 32, L"%02d:%02d:%02d", h, m, s);
+    else
+      swprintf(buf, 32, L"%02d:%02d", m, s);
+    return buf;
+  }
+
+  void BuildFolderPathPieces(TextMetrics& tm, float)
+  {
+    std::wstring root = Wide(FolderRootUtf8());
+    std::vector<std::wstring> segments;
+    for (auto const& seg : m_folderTrail) segments.push_back(Wide(seg));
+    if (segments.empty()) segments.push_back(Wide(m_title));
+    if (root.empty() && !segments.empty())
+    {
+      root = segments.front();
+      segments.erase(segments.begin());
+    }
+    if (root.empty()) root = Wide(m_title);
+
+    // 官方 `AbstractC0402Pe`：jump_list 的 base_name 去重后，首项若等于 ancestorName 就丢掉，
+    // 余下目录段用 `icon_arrow_right_s` 连接。库里目录与库同名时（如「测试 / 测试」）只剩根。
+    std::vector<std::wstring> ordered;
+    ordered.push_back(root);
+    for (auto const& seg : segments)
+    {
+      if (seg.empty()) continue;
+      if (std::find(ordered.begin(), ordered.end(), seg) != ordered.end()) continue;
+      ordered.push_back(seg);
+    }
+
+    const TextStyle pathStyle =
+        Text(26.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Middle, Overflow::Clip);
+    const float lineY = m_pathRect.y;
+    float x = kFolderInfoPadX;
+    FolderPathPiece folderIcon;
+    folderIcon.icon = true;
+    folderIcon.glyph = kIconFolder;
+    folderIcon.rect = Rect{x, lineY + (kFolderPathLineH - 26.0f) * 0.5f, 26.0f, 26.0f};
+    m_folderPathPieces.push_back(std::move(folderIcon));
+    x += 26.0f + 10.0f;
+    auto pushText = [&](std::wstring const& text) {
+      const float w = tm.MeasureText(text, pathStyle).w;
+      if (w <= 0.0f) return;
+      FolderPathPiece piece;
+      piece.text = text;
+      piece.rect = Rect{x, lineY, w, kFolderPathLineH};
+      m_folderPathPieces.push_back(std::move(piece));
+      x += w;
+    };
+    pushText(ordered.front());
+    for (size_t i = 1; i < ordered.size(); ++i)
+    {
+      x += 10.0f;
+      FolderPathPiece arrow;
+      arrow.icon = true;
+      arrow.glyph = kIconArrowRight;
+      arrow.rect = Rect{x, lineY + (kFolderPathLineH - 20.0f) * 0.5f, 20.0f, 20.0f};
+      m_folderPathPieces.push_back(std::move(arrow));
+      x += 20.0f + 10.0f;
+      pushText(ordered[i]);
+    }
+  }
+
+  std::wstring FolderPathDebugText() const
+  {
+    std::wstring out;
+    for (auto const& piece : m_folderPathPieces)
+    {
+      if (piece.icon) continue;
+      if (!out.empty()) out += L" > ";
+      out += piece.text;
+    }
+    return out;
+  }
+
+  float FolderPlayButtonWidth(TextMetrics& tm) const
+  {
+    const TextStyle labelStyle =
+        Text(40.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Middle, Overflow::Clip);
+    const float labelW = tm.MeasureText(detail::kPlay, labelStyle).w;
+    return std::max(kFolderButtonSize, kFolderPlayPadX * 2.0f + 40.0f + 8.0f + labelW);
+  }
+
+  void OnFolderPlay()
+  {
+    if (!m_folderDetailOk)
+    {
+      if (m_folderDetailCode == -6)
+        Host().ShowToast(L"视频文件不存在，可能是被删除或移动");
+      else if (m_folderDetailCode == -16)
+        Host().ShowToast(L"文件权限不足");
+      else
+        Host().ShowToast(L"无法播放");
+      return;
+    }
+    if (m_folderDetail.playItemGuid.empty())
+    {
+      Host().ShowToast(L"视频文件不存在，可能是被删除或移动");
+      return;
+    }
+    ScreenParams params;
+    params.guid = m_folderDetail.playItemGuid;
+    params.title = m_folderDetail.title.empty() ? m_title : m_folderDetail.title;
+    Host().Nav().Push("player", std::move(params));
+  }
+
+  void ToggleFolderFavorite()
+  {
+    if (m_guid.empty() || m_folderFavBusy) return;
+    const bool want = !m_folderFavorite;
+    m_folderFavorite = want;
+    m_folderFavoriteTouched = true;
+    m_folderFavBusy = true;
+    auto token = m_token;
+    MessageQueue* queue = &Host().Messages();
+    ScreenHost* host = &Host();
+    Host().Context().vod.SetFavoriteAsync(
+        m_guid, want, [this, queue, token, host, want](ApiResult result) {
+          queue->Post(0, [this, token, host, want, result]() {
+            const bool ok = result.transportOk && result.code == 0;
+            // 屏内按钮态按 `token->alive` 落地，不跟列表代次走：重载期间回包若被 epoch 丢弃，
+            // busy 会卡死、失败也无法回滚。Toast 归窗口（离开屏后照发，同详情页口径）。
+            if (token->alive)
+            {
+              m_folderFavBusy = false;
+              if (!ok) m_folderFavorite = !want;
+            }
+            if (!ok) host->ShowToast(detail::kToastCollectFail);
+            else host->ShowToast(want ? detail::kToastCollectOk : detail::kToastUncollectOk);
+          });
+        });
+  }
+
+  void ToggleFolderWatched()
+  {
+    if (m_guid.empty() || m_folderWatchedBusy) return;
+    const bool want = !m_folderWatched;
+    m_folderWatched = want;
+    m_folderWatchedTouched = true;
+    m_folderWatchedBusy = true;
+    auto token = m_token;
+    MessageQueue* queue = &Host().Messages();
+    ScreenHost* host = &Host();
+    IWatchedState* watched = &Host().Context().watched;
+    const std::string guid = m_guid;
+    const int progressBefore = watched->Progress(guid);
+    Host().Context().vod.SetWatchedAsync(
+        guid, want,
+        [this, queue, token, host, watched, guid, want, progressBefore](ApiResult result) {
+          queue->Post(0, [this, token, host, watched, guid, want, progressBefore, result]() {
+            const bool ok = result.transportOk && result.code == 0 && result.dataTrue;
+            // 同收藏按钮：按钮态只跟屏存活走；会话覆盖与提示归窗口，重载/离开后都要落地。
+            if (token->alive)
+            {
+              m_folderWatchedBusy = false;
+              if (!ok) m_folderWatched = !want;
+            }
+            if (!ok)
+            {
+              host->ShowToast(detail::kToastWatchedFail);
+              return;
+            }
+            watched->Set(guid, want);
+            if (want && watched->Progress(guid) == progressBefore)
+              watched->SetProgress(guid, 0);
+            host->ShowToast(want ? detail::kToastMarkWatched : detail::kToastMarkUnwatched);
+          });
+        });
+  }
+
+  void DrawFolderInfo(IDrawContext& dc)
+  {
+    // 路径行：文件夹图标 + 名称（官方 IconView 26sp text_desc）。
+    for (auto const& piece : m_folderPathPieces)
+    {
+      if (piece.icon)
+      {
+        IconStyle icon;
+        icon.size = piece.rect.h;
+        icon.color = style::textDesc;
+        dc.DrawIcon(piece.glyph.c_str(), piece.rect, icon);
+      }
+      else
+      {
+        const TextStyle pathStyle = Text(26.0f, style::textDesc, 400.0f, HAlign::Left,
+                                         VAlign::Middle, Overflow::Clip);
+        dc.DrawText(piece.text, piece.rect, pathStyle);
+      }
+    }
+    if (m_folderLogo && !m_logoRect.IsEmpty() && m_folderLogo->Height() > 0)
+    {
+      const float ratio =
+          static_cast<float>(m_folderLogo->Width()) / static_cast<float>(m_folderLogo->Height());
+      const float w = std::max(
+          0.0f, std::min(kDesignWidth - kFolderInfoPadX * 2.0f, kFolderLogoH * ratio));
+      if (w > 0.0f)
+        dc.DrawBitmap(m_folderLogo, Rect{kFolderInfoPadX, m_logoRect.y, w, kFolderLogoH}, Rect{},
+                      1.0f);
+    }
+    if (!m_folderPlayRect.IsEmpty())
+    {
+      const bool focused = Host().Focus().IsFocused("lib-info-play");
+      FocusZoomScope zoom(dc, Host().Focus(), "lib-info-play", m_folderPlayRect);
+      dc.FillRoundedRect(m_folderPlayRect, m_folderPlayRect.h * 0.5f,
+                         focused ? style::bgTabFocus : style::btnDefault);
+      const Color fg = focused ? style::textProseFix : color::textProse;
+      IconStyle icon;
+      icon.size = 40.0f;
+      icon.color = fg;
+      dc.DrawIcon(kIconPlayFill,
+                  Rect{m_folderPlayRect.x + kFolderPlayPadX,
+                       m_folderPlayRect.y + (m_folderPlayRect.h - 40.0f) * 0.5f, 40.0f, 40.0f},
+                  icon);
+      const TextStyle label =
+          Text(40.0f, fg, 400.0f, HAlign::Left, VAlign::Middle, Overflow::Clip);
+      dc.DrawText(detail::kPlay,
+                  Rect{m_folderPlayRect.x + kFolderPlayPadX + 48.0f, m_folderPlayRect.y,
+                       std::max(0.0f, m_folderPlayRect.w - kFolderPlayPadX * 2.0f - 48.0f),
+                       m_folderPlayRect.h},
+                  label);
+    }
+    auto drawCircle = [&](Rect const& rect, std::string const& id, wchar_t const* glyph,
+                          Color iconColor) {
+      const bool focused = Host().Focus().IsFocused(id);
+      FocusZoomScope zoom(dc, Host().Focus(), id, rect);
+      dc.FillRoundedRect(rect, rect.h * 0.5f, focused ? style::bgTabFocus : style::btnDefault);
+      IconStyle icon;
+      icon.size = 40.0f;
+      icon.color = iconColor;
+      dc.DrawIcon(glyph, Rect{rect.x + (rect.w - 40.0f) * 0.5f,
+                              rect.y + (rect.h - 40.0f) * 0.5f, 40.0f, 40.0f},
+                  icon);
+    };
+    if (!m_folderFavRect.IsEmpty())
+    {
+      const bool focused = Host().Focus().IsFocused("lib-info-fav");
+      const Color fg = m_folderFavorite
+                           ? color::errorRed
+                           : (focused ? style::textProseFix : color::textProse);
+      drawCircle(m_folderFavRect, "lib-info-fav",
+                 m_folderFavorite ? kIconHeartFill : kIconHeart, fg);
+    }
+    if (!m_folderWatchRect.IsEmpty())
+    {
+      const bool focused = Host().Focus().IsFocused("lib-info-watch");
+      drawCircle(m_folderWatchRect, "lib-info-watch",
+                 m_folderWatched ? kIconEyeCheckFill : kIconEyeCheck,
+                 focused ? style::textProseFix : color::textProse);
+    }
+    if (m_folderResumeVisible && !m_resumeTextRect.IsEmpty())
+    {
+      const TextStyle resumeStyle =
+          Text(26.0f, color::textProse, 400.0f, HAlign::Left, VAlign::Middle, Overflow::Clip);
+      dc.DrawText(m_folderResumeText, m_resumeTextRect, resumeStyle);
+      if (!m_resumeBarRect.IsEmpty())
+      {
+        dc.FillRoundedRect(m_resumeBarRect, kFolderProgressRadius, kFolderProgressBg);
+        const int progress = std::max(0, std::min(100, m_folderResumeProgress));
+        if (progress > 0)
+        {
+          const float w = m_resumeBarRect.w * static_cast<float>(progress) / 100.0f;
+          dc.FillRoundedRect(
+              Rect{m_resumeBarRect.x, m_resumeBarRect.y, std::max(w, 6.0f), m_resumeBarRect.h},
+              kFolderProgressRadius, style::textBrand);
+        }
+      }
+    }
+  }
+
   void DrawHeader(IDrawContext& dc)
   {
     TextStyle title = Text(32.0f, style::textTitle, 400.0f, HAlign::Left, VAlign::Middle);
@@ -1756,6 +2309,8 @@ private:
 
   std::shared_ptr<AsyncToken> m_token;
   unsigned m_epoch = 0;
+  // 目录详情 / play/info / logo 的独立代次：只在进屏时递增，不随列表 Reload / 筛选 / 排序变化。
+  unsigned m_folderEpoch = 0;
   // issue #62：当前页的账号偏好 key（分类页/无 key 时为空，只走内存）。
   accountpref::ListKey m_prefKey{};
   bool m_prefDirectory = false;
@@ -1802,6 +2357,32 @@ private:
   // 弹窗打开后要把焦点放到「当前值」那一行，等面板排好版再设。
   bool m_panelFocusPending = false;
 
+  // 目录页 `ll_folder_info`（issue #126）：面包屑、详情（收藏 / 已看）、play/info、续播。
+  std::string m_folderRoot;
+  std::vector<std::string> m_folderTrail;
+  std::string m_folderAncestorName;
+  MediaDetail m_folderDetail{};
+  bool m_folderDetailOk = false;
+  int m_folderDetailCode = 0;
+  bool m_folderDetailDone = false;
+  bool m_folderPlayInfoDone = false;
+  bool m_folderFavorite = false;
+  bool m_folderWatched = false;
+  bool m_folderFavoriteTouched = false;
+  bool m_folderWatchedTouched = false;
+  bool m_folderFavBusy = false;
+  bool m_folderWatchedBusy = false;
+  std::string m_folderLogoUrl;
+  std::string m_folderLogoRequested;
+  std::shared_ptr<IBitmap> m_folderLogo;
+  bool m_folderPlayable = false;
+  bool m_folderResumeVisible = false;
+  std::wstring m_folderResumeText;
+  int m_folderResumeProgress = 0;
+  float m_folderInfoH = 0.0f;
+  bool m_pendingFolderFocus = false;
+  std::vector<FolderPathPiece> m_folderPathPieces;
+
   Rect m_headerRect{};
   Rect m_titleRect{};
   Rect m_countRect{};
@@ -1811,6 +2392,12 @@ private:
   Rect m_sortRect{};
   Rect m_layoutRect{};
   Rect m_pathRect{};
+  Rect m_logoRect{};
+  Rect m_folderPlayRect{};
+  Rect m_folderFavRect{};
+  Rect m_folderWatchRect{};
+  Rect m_resumeTextRect{};
+  Rect m_resumeBarRect{};
   Rect m_emptyArea{};
   std::string m_subtitleText;
   std::vector<Rect> m_favoriteTabs;
