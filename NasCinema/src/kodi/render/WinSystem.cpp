@@ -18,11 +18,27 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
 
+#include <atomic>
 #include <cmath>
 #include <string>
 
 using namespace winrt::Windows::Graphics::Display;
 using namespace winrt::Windows::Graphics::Display::Core;
+
+namespace
+{
+std::atomic<int> g_videoDisplayMode{0};
+}
+
+void SetVideoDisplayMode(int mode)
+{
+  g_videoDisplayMode.store(mode == 1 ? 1 : (mode == 2 ? 2 : 0));
+}
+
+int GetVideoDisplayMode()
+{
+  return g_videoDisplayMode.load();
+}
 
 namespace
 {

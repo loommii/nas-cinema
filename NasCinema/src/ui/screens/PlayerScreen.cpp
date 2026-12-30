@@ -19,6 +19,7 @@
 #include "ui/screens/ScreenStyle.h"
 #include "ui/screens/ScreenUtil.h"
 #include "ui/screens/TextEllipsis.h"
+#include "ui/screens/TextWrap.h"
 #include "ui/screens/ViewTypeSwitcher.h"
 #include "ui/services/SubtitleCoordinator.h"
 
@@ -411,6 +412,27 @@ public:
         m_decodePreferenceSoft = stored == "1";
     }
     ctx.playback.SetDecodingMode(m_decodePreferenceSoft);
+    // 高级设置（issue #130）：声道与图像显示都是全局偏好（官方 `VideoGlobalEntity`），
+    // 每次进会话重读并下发给桥（桥写进程级全局状态）。声道缺省 1 = 环绕声（保持现状），
+    // 图像显示缺省 0 = 自动。
+    m_audioChannelMode = 1;
+    {
+      std::string stored;
+      if (ctx.services.Storage().GetString("player_audio_channel", stored))
+        m_audioChannelMode = stored == "0" ? 0 : 1;
+    }
+    m_videoDisplayMode = 0;
+    {
+      std::string stored;
+      if (ctx.services.Storage().GetString("player_video_display", stored))
+      {
+        const int value = std::atoi(stored.c_str());
+        if (value == 1 || value == 2) m_videoDisplayMode = value;
+      }
+    }
+    m_advTab = 0;
+    ctx.playback.SetAudioChannelMode(m_audioChannelMode);
+    ctx.playback.SetVideoDisplayMode(m_videoDisplayMode);
     // 字幕样式：字号与距底是**全局**（官方 `VideoGlobalEntity.subtitleFontScale` /
     // `.subtitleMargin`），偏移**按片**（`VideoPlayEntity.subtitleOffset`）。每次进会话
     // 都重读再下发；桥会缓存，并在每次 OpenFile 之后自动重放（换档/换集不丢）。
@@ -2055,6 +2077,17 @@ public:
           m_drawerScroll = ScrollModel{};
         }
       }
+      // 高级设置（issue #130）：焦点落到中列「图像显示 / 声道」→ 右列换对应选项列表。
+      // 焦点驱动（官方 `setOnFocusListener`），不是按 A 确认。
+      if (focused == AdvItemId(0) || focused == AdvItemId(1))
+      {
+        const int tab = focused == AdvItemId(0) ? 0 : 1;
+        if (tab != m_advTab)
+        {
+          m_advTab = tab;
+          m_drawerScroll = ScrollModel{};
+        }
+      }
       // 高级页：焦点落到分组行 → 右列换该组的码率列表（官方 `C0866c2` case 2）。
       if (focused.rfind("player-res-group-", 0) == 0)
       {
@@ -3236,10 +3269,10 @@ public:
   // 右栏在「自动连播」下方多出「跳过片头片尾」提示 + 两行设置入口（issue #86）。
   bool ShowTitleTrailer() const { return m_playType == "Episode" && m_hasPlayConfig; }
 
-  // 已接的设置项：连播（0，仅 Episode/Video 可见）、画面比例（1）、播放信息（2）、解码方式（3）。
-  // 「连播」的运行行为已有（结束页「下个视频」按钮 + 3 秒倒计时自动下一集），
-  // 缺的只是这里右栏的设置 UI（自动连播开关 / 片头片尾）；「高级」仍按官方禁用色画、不注册焦点。
-  static bool SettingsRowEnabled(int index) { return index <= 3; }
+  // 已接的设置项：连播（0，仅 Episode/Video 可见）、画面比例（1）、播放信息（2）、解码方式（3）、
+  // 高级（4）。「高级」只做 Kodi Xbox 已实现的部分（声道 + 图像显示三档，issue #130）；
+  // 音频直通行与「杜比视界」档按禁用色画、不注册焦点。
+  static bool SettingsRowEnabled(int index) { return index <= 4; }
 
   // 进设置 tab 的默认 tile（官方 `C0722aR.Q()` 的 `r0`）：连播可见时落 0（连播），
   // 否则落「画面比例」（`aR.2.smali:410`、`:538`）。
@@ -3263,6 +3296,25 @@ public:
     return "player-decode-" + std::to_string(index);
   }
 
+  // 高级设置（issue #130）子页：中列 3 项 + 右列选项（官方 `list_view_advance_setting_layout`）。
+  // 宽度 1320 按官方两列等分（各 640 + 40 间距），x = 520 / 1200。
+  static constexpr float kAdvListX = 520.0f;
+  static constexpr float kAdvDetailX = 1200.0f;
+  static constexpr float kAdvColW = 640.0f;
+  // 图像显示提示 `video_display_tips` 26sp、右列 640 宽折 3 行，每行 34，下面 marginTop 10。
+  static constexpr float kAdvHintTop = 40.0f;
+  static constexpr float kAdvHintLineH = 34.0f;
+  static constexpr float kAdvHintH = 3.0f * kAdvHintLineH;
+  static constexpr float kAdvDetailTop = kAdvHintTop + kAdvHintH + 10.0f;
+  // 右列选项行高 64（官方 `tv_video_display_switch` 高 240 ≈ 4 行、每行 60；取 64 让
+  // 4 行（含灰显的杜比视界）连同上方 3 行提示一起落在 444 的抽屉视口内，末尾 432 < 444）。
+  static constexpr float kAdvOptionH = 64.0f;
+  static std::string AdvItemId(int index) { return "player-adv-" + std::to_string(index); }
+  static std::string AdvOptionId(int tab, int index)
+  {
+    return "player-adv-opt-" + std::to_string(tab) + "-" + std::to_string(index);
+  }
+
   // 选中态优先取播放层实际生效值（官方优先 `isVideoDecoder()`），但只有会话就绪后
   // 的快照才算数——重建期间读到的可能是上一会话的解码器；未就绪回落偏好。
   bool DecodingSelectionSoft() const
@@ -3284,6 +3336,13 @@ public:
                                   20.0f + (kDrawerItemH + kDrawerItemGap) * 2.0f - kDrawerItemGap;
       if (trailerBottom > contentH) contentH = trailerBottom;
     }
+    // 高级（issue #130）图像显示右列有 4 行选项（含禁用的杜比视界），内容比左列高时按右列算。
+    if (m_settingsTile == 4 && (m_advTab == 1 ? 1 : 0) == 0)
+    {
+      const float advBottom =
+          kAdvDetailTop + (kAdvOptionH + kDrawerItemGap) * 4.0f - kDrawerItemGap;
+      if (advBottom > contentH) contentH = advBottom;
+    }
     m_drawerScroll.SetExtents(kDrawerH, contentH);
     int row = 0;
     for (int i = 0; i < 5; ++i)
@@ -3298,9 +3357,21 @@ public:
         AddDrawerItemInert(id, 80.0f, contentY, 400.0f, kDrawerItemH);
         continue;
       }
-      // 三个已接的 tile（连播 / 画面比例 / 播放信息）在 A 上都没有动作：官方 `qh0.1` 的点击
-      // 分派只处理右栏选项，右栏切换是焦点驱动的（官方 `YQ` 的 setOnFocusListener）。
-      AddDrawerItem(id, 80.0f, contentY, 400.0f, kDrawerItemH, []() {});
+      // 左列 tile 在 A 上都没有动作：官方 `qh0.1` 的点击分派只处理右栏选项，
+      // 右栏切换是焦点驱动的（官方 `YQ` 的 setOnFocusListener）。
+      // 只有「高级」需要显式右方向：中列列表顶部与左列 tile 页面对不齐，按几何就近会跳错列
+      // （官方 `G9` 在 lt_advanced 的右键里直接 `p0.requestFocus()`）。
+      std::function<bool(Key)> tileDir;
+      if (i == 4)
+      {
+        tileDir = [this](Key key) {
+          if (key != Key::DPadRight && key != Key::LeftThumbRight && key != Key::Right)
+            return false;
+          Host().Focus().SetFocusById(AdvItemId(m_advTab == 1 ? 1 : 0));
+          return true;
+        };
+      }
+      AddDrawerItem(id, 80.0f, contentY, 400.0f, kDrawerItemH, []() {}, {}, std::move(tileDir));
     }
     // 右栏：焦点所在 tile 的内容区（x=520 起、marginStart 40、占满剩余宽度 1320）。
     // 连播（官方 `scroll_view_auto_and_title`）：提示「自动连播」+ 开启/关闭两行
@@ -3352,6 +3423,125 @@ public:
       AddDrawerItem(DecodeItemId(1), 520.0f, 40.0f + (kDrawerItemH + kDrawerItemGap), 1320.0f,
                     kDrawerItemH, [this]() { SelectDecodingMode(true); });
     }
+    if (m_settingsTile == 4)
+    {
+      // 高级设置（issue #130）：只做 Kodi Xbox 已实现的部分 —— 声道两档 + 图像显示三档。
+      // 官方中列三项「图像显示 / 声道 / 音频直通」，音频直通在 Kodi Xbox 构建里被排除
+      // （m_onlyPCM 过滤），按灰显占位、不注册焦点；图像显示的「杜比视界」档同理灰显。
+      const int tab = m_advTab == 1 ? 1 : 0;
+      for (int i = 0; i < 3; ++i)
+      {
+        const float y = 40.0f + static_cast<float>(i) * (kDrawerItemH + kDrawerItemGap);
+        const std::string id = AdvItemId(i);
+        if (i == 2)
+        {
+          AddDrawerItemInert(id, kAdvListX, y, kAdvColW, kDrawerItemH);
+          continue;
+        }
+        AddDrawerItem(id, kAdvListX, y, kAdvColW, kDrawerItemH, []() {}, {},
+                      [this, i](Key key) {
+                        if (key == Key::DPadLeft || key == Key::LeftThumbLeft ||
+                            key == Key::Left)
+                        {
+                          Host().Focus().SetFocusById("player-set-4");
+                          return true;
+                        }
+                        if (key == Key::DPadRight || key == Key::LeftThumbRight ||
+                            key == Key::Right)
+                        {
+                          const int opt =
+                              i == 0 ? (m_videoDisplayMode == 1 ? 1
+                                                                 : (m_videoDisplayMode == 2 ? 2 : 0))
+                                     : (m_audioChannelMode == 0 ? 0 : 1);
+                          Host().Focus().SetFocusById(AdvOptionId(i, opt));
+                          return true;
+                        }
+                        // 中列上下显式走相邻项：从「图像显示」下到「声道」、从「声道」上到
+                        // 「图像显示」；越界与灰显的「音频直通」都吞掉，不走几何。
+                        if (key == Key::DPadUp || key == Key::LeftThumbUp || key == Key::Up)
+                        {
+                          if (i > 0) Host().Focus().SetFocusById(AdvItemId(i - 1));
+                          return true;
+                        }
+                        if (key == Key::DPadDown || key == Key::LeftThumbDown || key == Key::Down)
+                        {
+                          if (i < 1) Host().Focus().SetFocusById(AdvItemId(i + 1));
+                          return true;
+                        }
+                        return false;
+                      });
+      }
+      if (tab == 0)
+      {
+        // 图像显示：自动 / SDR / HDR / 杜比视界（禁用）。顺序与取值照官方
+        // `PlayerVideoDisplaySwitchModel`（0 自动 / 1 SDR / 2 HDR / 3 杜比视界）。
+        for (int i = 0; i < 4; ++i)
+        {
+          const float y =
+              kAdvDetailTop + static_cast<float>(i) * (kAdvOptionH + kDrawerItemGap);
+          const std::string id = AdvOptionId(0, i);
+          if (i == 3)
+          {
+            AddDrawerItemInert(id, kAdvDetailX, y, kAdvColW, kAdvOptionH);
+            continue;
+          }
+          AddDrawerItem(id, kAdvDetailX, y, kAdvColW, kAdvOptionH,
+                        [this, i]() { SelectVideoDisplayMode(i); }, {},
+                        [this, i](Key key) {
+                          if (key == Key::DPadLeft || key == Key::LeftThumbLeft ||
+                              key == Key::Left)
+                          {
+                            Host().Focus().SetFocusById(AdvItemId(0));
+                            return true;
+                          }
+                          // 上下行显式走相邻选项（灰显的杜比视界跳过；首行上/末行下吞掉）。
+                          // 不交给几何：行高 64 时首行底边与左列 tile 顶边恰好齐平，
+                          // FocusManager 的纵向最近行会按 major=0 跳到左列（同列横向远的也算）。
+                          if (key == Key::DPadUp || key == Key::LeftThumbUp || key == Key::Up)
+                          {
+                            if (i > 0) Host().Focus().SetFocusById(AdvOptionId(0, i - 1));
+                            return true;
+                          }
+                          if (key == Key::DPadDown || key == Key::LeftThumbDown || key == Key::Down)
+                          {
+                            if (i < 2) Host().Focus().SetFocusById(AdvOptionId(0, i + 1));
+                            return true;
+                          }
+                          return false;
+                        });
+        }
+      }
+      else
+      {
+        // 声道：立体声 / 环绕声（官方 `PlayerAudioChannelMode`：0 立体声 / 1 环绕声）。
+        for (int i = 0; i < 2; ++i)
+        {
+          const float y = 40.0f + static_cast<float>(i) * (kAdvOptionH + kDrawerItemGap);
+          AddDrawerItem(AdvOptionId(1, i), kAdvDetailX, y, kAdvColW, kAdvOptionH,
+                        [this, i]() { SelectAudioChannelMode(i); }, {},
+                        [this, i](Key key) {
+                          if (key == Key::DPadLeft || key == Key::LeftThumbLeft ||
+                              key == Key::Left)
+                          {
+                            Host().Focus().SetFocusById(AdvItemId(1));
+                            return true;
+                          }
+                          // 上下行显式走相邻选项（两行之外吞掉，同样不走几何）。
+                          if (key == Key::DPadUp || key == Key::LeftThumbUp || key == Key::Up)
+                          {
+                            if (i > 0) Host().Focus().SetFocusById(AdvOptionId(1, i - 1));
+                            return true;
+                          }
+                          if (key == Key::DPadDown || key == Key::LeftThumbDown || key == Key::Down)
+                          {
+                            if (i < 1) Host().Focus().SetFocusById(AdvOptionId(1, i + 1));
+                            return true;
+                          }
+                          return false;
+                        });
+        }
+      }
+    }
   }
 
   // 自动连播开关（官方 `PlayerAutoSwitchModel`：开启 / 关闭，选中写 `VideoPlayEntity.autoNext`，
@@ -3393,6 +3583,19 @@ public:
   {
     if (m_decodeSwitchPending) return;
     if (DecodingSelectionSoft() == forceSoftware) return;
+    if (m_url.empty())
+    {
+      // 首次取流地址还没回来：没有流可重开。只保存偏好并下发桥，play/info 回包后
+      // TryOpenPlannedPlayback 打开时就按新档位建解码器（评审发现 2：空地址重开会
+      // 以失败的错误页盖住随后成功播放的画面）。
+      m_decodePreferenceSoft = forceSoftware;
+      Host().Context().playback.SetDecodingMode(forceSoftware);
+      Host().Context().services.Storage().SetString("player_decode_" + m_guid,
+                                                    forceSoftware ? "1" : "0");
+      FnTv::Log("UI 播放：解码方式 -> %s（取流地址未就绪，只保存偏好，不重开）",
+                forceSoftware ? "软解" : "硬解");
+      return;
+    }
     m_decodeSwitchPending = true;
     m_decodeSwitchTargetSoft = forceSoftware;
     Host().Context().playback.SetDecodingMode(forceSoftware);
@@ -3449,6 +3652,52 @@ public:
     m_mediaInfoValid = true;
     m_infoTickAt = m_nowSeconds;
     FinishDecodingSwitch((!media.hwDecode) == m_decodeSwitchTargetSoft);
+  }
+
+  // 高级设置（issue #130）：声道与图像显示都要在 sink Initialize / 渲染器 Configure 读取，
+  // 不是热切 —— 写全局偏好后按当前位置整体重开（与官方 `rePlay()` 同形态）。
+  void SelectAudioChannelMode(int mode)
+  {
+    if (mode != 0 && mode != 1) mode = 1;
+    if (mode == m_audioChannelMode) return;
+    m_audioChannelMode = mode;
+    Host().Context().services.Storage().SetString("player_audio_channel", std::to_string(mode));
+    Host().Context().playback.SetAudioChannelMode(mode);
+    if (m_url.empty())
+    {
+      // 取流地址未就绪（首播 play/info 在途）：只保存偏好、通知桥，不重开（评审发现 2）。
+      FnTv::Log("UI 播放：声道 -> %s（取流地址未就绪，只保存偏好，不重开）",
+                mode == 0 ? "立体声" : "环绕声");
+      return;
+    }
+    const int64_t keepMs = std::max<int64_t>(0, m_positionMs);
+    FnTv::Log("UI 播放：声道 -> %s，保进度 %lld ms 重开", mode == 0 ? "立体声" : "环绕声",
+              static_cast<long long>(keepMs));
+    PrepareReopen(keepMs);
+    Host().Context().playback.CloseAsync();
+    ReopenManagedPlayback(keepMs);
+  }
+
+  void SelectVideoDisplayMode(int mode)
+  {
+    if (mode != 1 && mode != 2) mode = 0;
+    if (mode == m_videoDisplayMode) return;
+    m_videoDisplayMode = mode;
+    Host().Context().services.Storage().SetString("player_video_display", std::to_string(mode));
+    Host().Context().playback.SetVideoDisplayMode(mode);
+    if (m_url.empty())
+    {
+      // 同声道：加载期只保存偏好，随后 play/info 回包打开时按新偏好 Configure。
+      FnTv::Log("UI 播放：图像显示 -> %s（取流地址未就绪，只保存偏好，不重开）",
+                mode == 0 ? "自动" : (mode == 1 ? "SDR" : "HDR"));
+      return;
+    }
+    const int64_t keepMs = std::max<int64_t>(0, m_positionMs);
+    FnTv::Log("UI 播放：图像显示 -> %s，保进度 %lld ms 重开",
+              mode == 0 ? "自动" : (mode == 1 ? "SDR" : "HDR"), static_cast<long long>(keepMs));
+    PrepareReopen(keepMs);
+    Host().Context().playback.CloseAsync();
+    ReopenManagedPlayback(keepMs);
   }
 
   // ---------------- issue #86：跳过片头片尾时长设置（官方 `TitleTrailerSettingDialog`）----------------
@@ -4233,6 +4482,17 @@ public:
       m_error = "播放器未能开始打开视频";
       m_state = PlaybackState::Error;
       return;
+    }
+    // 打开成功 = 新会话已发出：清掉此前可能残留的错误页状态（评审发现 2：加载期误重开
+    // 失败留下的错误页不能盖在随后成功播放的画面上）。
+    if (!m_error.empty() || m_state == PlaybackState::Error)
+    {
+      m_error.clear();
+      m_errorFocusDone = false;
+      m_errorChooseQuality = false;
+      m_errorQualityFocusPending = false;
+      m_lastErrorCode = 0;
+      if (m_state == PlaybackState::Error) m_state = PlaybackState::Opening;
     }
     FnTv::Log("UI 播放：播放器已按托管方式打开（%s）", m_subtitle.DebugString().c_str());
   }
@@ -6095,6 +6355,96 @@ public:
     else if (m_settingsTile == 0) RenderAutoNextList(dc, rect, showTitleTrailer);
     else if (m_settingsTile == 2) RenderInfoSwitchList(dc, rect);
     else if (m_settingsTile == 3) RenderDecodeList(dc, tm, rect);
+    else if (m_settingsTile == 4) RenderAdvancedList(dc, tm, rect);
+  }
+
+  // 高级设置（issue #130，官方 `fragment_play_setting.xml` 的 `list_view_advance_setting_layout`）：
+  // 中列三项「图像显示 / 声道 / 音频直通」，右列是对应选项 + 图像显示提示。
+  // 只实现 Kodi Xbox 构建已包含的能力：音频直通行与「杜比视界」档按禁用色画、不注册焦点
+  // （不给死开关；与「高级」之前整项禁用态同一套样式）。
+  void RenderAdvancedList(IDrawContext& dc, TextMetrics& tm, int start)
+  {
+    const int tab = m_advTab == 1 ? 1 : 0;
+    static const wchar_t* kItems[3] = {L"图像显示", L"声道", L"音频直通"};
+    for (int i = 0; i < 3; ++i)
+    {
+      if (start + i >= static_cast<int>(m_drawerItemRects.size())) break;
+      const Rect& r = m_drawerItemRects[static_cast<size_t>(start + i)];
+      if (i == 2)
+      {
+        dc.FillRoundedRect(r, 16.0f, style::fillFill1);
+        TextStyle disabled = Text(28.0f, style::textTips, 400.0f, HAlign::Left, VAlign::Middle);
+        dc.DrawText(kItems[i], Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, disabled);
+        continue;
+      }
+      const bool focused = Host().Focus().IsFocused(AdvItemId(i));
+      const bool selected = (i == tab);
+      dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      TextStyle title =
+          Text(28.0f,
+               focused ? style::textTitleFix : (selected ? kBrandDefault : style::textTitle),
+               400.0f, HAlign::Left, VAlign::Middle);
+      dc.DrawText(kItems[i], Rect{r.x + 36.0f, r.y, r.w - 72.0f, r.h}, title);
+    }
+
+    auto drawOption = [&](Rect const& r, std::string const& id, wchar_t const* label, bool selected,
+                          bool enabled) {
+      if (!enabled)
+      {
+        dc.FillRoundedRect(r, 16.0f, style::fillFill1);
+        TextStyle disabled = Text(28.0f, style::textTips, 400.0f, HAlign::Left, VAlign::Middle);
+        dc.DrawText(label, Rect{r.x + 88.0f, r.y, r.w - 124.0f, r.h}, disabled);
+        return;
+      }
+      const bool focused = Host().Focus().IsFocused(id);
+      dc.FillRoundedRect(r, 16.0f, focused ? style::bgTabFocus : style::fillFill2);
+      if (selected)
+      {
+        IconStyle is{28.0f, focused ? style::textTitleFix : kBrandDefault};
+        dc.DrawIcon(kIconCheck, Rect{r.x + 36.0f, r.y + (r.h - 32.0f) * 0.5f, 32.0f, 32.0f}, is);
+      }
+      TextStyle title =
+          Text(28.0f,
+               focused ? style::textTitleFix : (selected ? kBrandDefault : style::textTitle),
+               400.0f, HAlign::Left, VAlign::Middle);
+      dc.DrawText(label, Rect{r.x + 88.0f, r.y, r.w - 124.0f, r.h}, title);
+    };
+
+    int cursor = start + 3;
+    if (tab == 0)
+    {
+      // 提示：官方 `video_display_tips` 26sp `text_desc` mg 宽 640，折 3 行（行高 34）。
+      TextStyle hint = Text(26.0f, style::textDesc, 400.0f, HAlign::Left, VAlign::Top,
+                            Overflow::Clip);
+      hint.lineHeight = kAdvHintLineH;
+      static const std::wstring kHint =
+          L"图像模式需解码器和显示设备同时支持。卡顿或色彩异常时，建议切换为较低规格。"
+          L"播放不支持的格式时，将自动转码并色调映射（需开启 GPU 加速）。";
+      const float hintY = m_drawerRect.y + kAdvHintTop - m_drawerScroll.offset;
+      const auto lines = WrapTextLines(tm, kHint, hint, kAdvColW);
+      for (size_t li = 0; li < lines.size() && li < 3; ++li)
+        dc.DrawText(lines[li],
+                    Rect{kAdvDetailX, hintY + static_cast<float>(li) * kAdvHintLineH, kAdvColW,
+                         kAdvHintLineH},
+                    hint);
+      static const wchar_t* kOpts[4] = {L"自动", L"SDR", L"HDR", L"杜比视界"};
+      for (int i = 0; i < 4; ++i)
+      {
+        if (cursor >= static_cast<int>(m_drawerItemRects.size())) break;
+        const Rect& r = m_drawerItemRects[static_cast<size_t>(cursor++)];
+        drawOption(r, AdvOptionId(0, i), kOpts[i], i == m_videoDisplayMode, i != 3);
+      }
+    }
+    else
+    {
+      static const wchar_t* kOpts[2] = {L"立体声", L"环绕声"};
+      for (int i = 0; i < 2; ++i)
+      {
+        if (cursor >= static_cast<int>(m_drawerItemRects.size())) break;
+        const Rect& r = m_drawerItemRects[static_cast<size_t>(cursor++)];
+        drawOption(r, AdvOptionId(1, i), kOpts[i], i == m_audioChannelMode, true);
+      }
+    }
   }
 
   // 播放信息页（官方 `fragment_play_setting.xml` 的 `video_info_group`）：
@@ -7438,6 +7788,9 @@ public:
            " decode=" + std::to_string(DecodingSelectionSoft() ? 1 : 0) +
            " decodepref=" + std::to_string(m_decodePreferenceSoft ? 1 : 0) +
            " decodebusy=" + (m_decodeSwitchPending ? "1" : "0") +
+           " audioch=" + std::to_string(m_audioChannelMode) +
+           " display=" + std::to_string(m_videoDisplayMode) +
+           " advtab=" + std::to_string(m_advTab) +
            " settile=" + std::to_string(m_settingsTile) +
            " autonextoff=" + (m_autoNext ? "0" : "1") +
            " haspc=" + (m_hasPlayConfig ? "1" : "0") +
@@ -8340,6 +8693,12 @@ private:
   bool m_decodePreferenceSoft = false;
   bool m_decodeSwitchPending = false;
   bool m_decodeSwitchTargetSoft = false;
+  // 高级设置（issue #130）：声道 0 立体声 / 1 环绕声（缺省 1 = 保持现状），
+  // 图像显示 0 自动 / 1 SDR / 2 HDR（缺省 0）；均为全局偏好，存 LocalState。
+  int m_audioChannelMode = 1;
+  int m_videoDisplayMode = 0;
+  // 高级子页中列当前项：0 图像显示 / 1 声道（焦点驱动，官方 `setOnFocusListener`）。
+  int m_advTab = 0;
   // 自动连播开关（官方 `VideoPlayEntity.autoNext`）：按视频 guid 存，缺省开。
   bool m_autoNext = true;
   // 设置页右栏当前显示的 tile（逻辑下标 0..4；焦点驱动，官方 `YQ`）。

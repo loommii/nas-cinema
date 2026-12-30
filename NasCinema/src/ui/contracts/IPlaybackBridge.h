@@ -295,6 +295,18 @@ public:
   // 软解下 HDR 可能出现颜色异常；本接口不负责强制 SDR 映射。
   virtual void SetDecodingMode(bool forceSoftware) = 0;
 
+  // ---- 声道（「高级 → 声道」，issue #130；对齐官方 `PlayerAudioChannelMode`）----
+  // officialValue: 0 = 立体声（强制 2ch 输出，多声道片源由重采样下混）/ 1 = 环绕声（跟随设备声道）。
+  // 立即返回，只记录并覆盖音频 sink 的全局声道偏好；sink 的 voice 声道数在 Initialize 读取，
+  // 调用方须随后按原进度重开播放才会生效。其它值按 1（环绕声）处理。
+  virtual void SetAudioChannelMode(int officialValue) = 0;
+
+  // ---- 图像显示（「高级 → 图像显示」，issue #130；对齐官方 `PlayerVideoDisplaySwitchModel`）----
+  // officialValue: 0 = 自动 / 1 = SDR / 2 = HDR；3（杜比视界）与其它值按 0 处理。
+  // 本地只映射 HDR10：自动与 HDR 等效（HDR10 片源走 HDR，显示器无 HDR 能力自动退 SDR），
+  // 不把 SDR 片源升 HDR，也不提供杜比视界输出。渲染器在 Configure 读取，须重开播放生效。
+  virtual void SetVideoDisplayMode(int officialValue) = 0;
+
   virtual IPlaybackCapability& Capability() = 0;
   virtual IDisplayMode& Display() = 0;
 };

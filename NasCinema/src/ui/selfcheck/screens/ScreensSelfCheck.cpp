@@ -185,6 +185,9 @@ bool g_deferFolderDetail = false;
 std::vector<std::function<void()>> g_folderDetailPending;
 bool g_deferFolderPlayInfo = false;
 std::vector<std::function<void()>> g_folderPlayInfoPending;
+// issue #130 评审发现 2：挂起播放页的 play/info 回包，复现「取流地址未就绪」的加载窗口。
+bool g_deferPlayInfo = false;
+std::vector<std::function<void()>> g_playInfoPending;
 // t109：分辨率切换（清晰度列表请求次数 / play/play 记录 / 下一次 play/play 失败）。
 int g_qualityCalls = 0;
 bool g_failPlayStream = false;
@@ -375,6 +378,13 @@ void FlushDeferredFolderPlayInfo()
 {
   auto pending = std::move(g_folderPlayInfoPending);
   g_folderPlayInfoPending.clear();
+  for (auto& deliver : pending) deliver();
+}
+
+void FlushDeferredPlayInfo()
+{
+  auto pending = std::move(g_playInfoPending);
+  g_playInfoPending.clear();
   for (auto& deliver : pending) deliver();
 }
 
@@ -1249,8 +1259,20 @@ public:
     m_log.push_back(std::string("decode:") + (forceSoftware ? "1" : "0"));
     m_forceSoftwareDecode = forceSoftware;
   }
+  void SetAudioChannelMode(int officialValue) override
+  {
+    m_log.push_back("audioch:" + std::to_string(officialValue));
+    m_audioChannelMode = officialValue == 0 ? 0 : 1;
+  }
+  void SetVideoDisplayMode(int officialValue) override
+  {
+    m_log.push_back("display:" + std::to_string(officialValue));
+    m_videoDisplayMode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+  }
   void SetHardDecodeAvailable(bool available) { m_hardDecodeAvailable = available; }
   bool LastForceSoftwareDecode() const { return m_forceSoftwareDecode; }
+  int AudioChannelMode() const { return m_audioChannelMode; }
+  int VideoDisplayMode() const { return m_videoDisplayMode; }
   void SeekTo(int64_t positionMs) override
   {
     m_log.push_back("seek");
@@ -1417,6 +1439,9 @@ private:
   int m_lastAspectRatio = -1;
   // 解码方式夹具状态（issue #103）：SetDecodingMode 为最近一次请求，硬解不可用模拟自动回落。
   bool m_forceSoftwareDecode = false;
+  // 高级设置夹具状态（issue #130）：声道（0 立体声 / 1 环绕声，缺省环绕声）与图像显示（0 自动 / 1 SDR / 2 HDR）。
+  int m_audioChannelMode = 1;
+  int m_videoDisplayMode = 0;
   bool m_hardDecodeAvailable = true;
   bool m_mediaDecodePending = false;
   bool m_pendingHwDecode = true;
@@ -1849,6 +1874,16 @@ public:
     {
       url.seasonNumber = 2;
       url.numberOfSeasons = 2;  // 多季：上一行带季前缀
+    }
+    if (g_deferPlayInfo)
+    {
+      ApiResult ok;
+      ok.transportOk = true;
+      ok.code = 0;
+      g_playInfoPending.push_back([cb = std::move(cb), ok, url]() {
+        if (cb) cb(ok, url);
+      });
+      return;
     }
     if (cb) cb(ApiResult{true, 0, {}, false}, std::move(url));
   }
@@ -2729,8 +2764,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.7.5.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.7.5.0"; }
+  // 值与清单当前版本一致（1.8.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.8.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -5074,6 +5109,95 @@ int main()
     services.Storage().GetString("player_decode_test-movie", storedDecode);
     Check(storedDecode == "0", "解码方式：硬解成功落盘 player_decode_test-movie=0");
   }
+  // ---- issue #130：设置「高级」子页（只做 Kodi Xbox 已实现部分：声道 + 图像显示三档）----
+  {
+    // 缺省：声道 = 环绕声（1，保持现状）、图像显示 = 自动（0）。
+    Check(playerProbe->DebugState().find(" audioch=1 ") != std::string::npos &&
+              playerProbe->DebugState().find(" display=0 ") != std::string::npos,
+          "高级：缺省声道=环绕声(1)、图像显示=自动(0)");
+    host.Focus().SetFocusById("player-set-4");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-set-4", "高级：设置页第 5 项可聚焦");
+    Check(playerProbe->DebugState().find("settile=4") != std::string::npos &&
+              playerProbe->DebugState().find("advtab=0") != std::string::npos,
+          "高级：右栏切到高级子页（中列=图像显示）");
+    // 右方向显式进入中列（官方 lt_advanced 的 requestFocus；按几何会跳错列）。
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-0", "高级：RIGHT 进入中列「图像显示」");
+    // 右 → 图像显示选项，落当前档「自动」（index 0）。
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-0-0",
+          "图像显示：RIGHT 进右列，落在当前档「自动」");
+    // 下到 SDR → A：写全局 + 通知桥 + 保进度重开。
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-0-1", "图像显示：DOWN 到 SDR 行");
+    bridge.AdvanceTo(725000);
+    Step(host, input);
+    {
+      const auto opensBefore =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      const auto opensAfter =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      Check(opensAfter == opensBefore + 1, "图像显示：切档保进度重开（非热切）");
+      Check(bridge.LastStart() >= 724000 && bridge.LastStart() <= 727000,
+            "图像显示：重开起点保留当前播放进度");
+      Check(bridge.VideoDisplayMode() == 1, "图像显示：桥收到 SetVideoDisplayMode(1=SDR)");
+      Check(playerProbe->DebugState().find(" display=1 ") != std::string::npos,
+            "图像显示：状态 display=1");
+      std::string stored;
+      services.Storage().GetString("player_video_display", stored);
+      Check(stored == "1", "图像显示：全局落盘 player_video_display=1");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"39-player-advanced-display.png");
+    // 切回自动，避免影响后续用例。
+    host.Focus().SetFocusById("player-adv-opt-0-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(bridge.VideoDisplayMode() == 0, "图像显示：切回自动(0)");
+    // 声道：焦点落中列「声道」行 → 右列选项默认落当前档「环绕声」(index 1) → 左到立体声 → A。
+    host.Focus().SetFocusById("player-adv-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find("advtab=1") != std::string::npos,
+          "声道：中列焦点落到「声道」→ 右列换声道选项（advtab=1）");
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-1-1",
+          "声道：RIGHT 进右列，落在当前档「环绕声」");
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-1-0", "声道：UP 到「立体声」行");
+    {
+      const auto opensBefore =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      const auto opensAfter =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      Check(opensAfter == opensBefore + 1, "声道：切档保进度重开（非热切）");
+      Check(bridge.AudioChannelMode() == 0, "声道：桥收到 SetAudioChannelMode(0=立体声)");
+      Check(playerProbe->DebugState().find(" audioch=0 ") != std::string::npos,
+            "声道：状态 audioch=0");
+      std::string stored;
+      services.Storage().GetString("player_audio_channel", stored);
+      Check(stored == "0", "声道：全局落盘 player_audio_channel=0");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target, L"39b-player-advanced.png");
+    // 复位到缺省「环绕声」。
+    host.Focus().SetFocusById("player-adv-opt-1-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(bridge.AudioChannelMode() == 1 &&
+              playerProbe->DebugState().find(" audioch=1 ") != std::string::npos,
+          "声道：切回环绕声(1)（用例复位）");
+  }
   // 复位到播放信息 tile，保持后续 UP 导航用例的起点不变。
   host.Focus().SetFocusById("player-set-2");
   Settle(host, input, drawContext, context.Get(), target);
@@ -7049,6 +7173,117 @@ int main()
               bridge.LastUrl().find("preset.m3u8") != std::string::npos,
           "video_guid 补全：切转码档成功（不再 1001 切换分辨率失败）");
     g_playInfoVideoGuidEmpty = false;
+    g_playInfoSubtitleGuidOverride.clear();
+    ResetToHome();
+  }
+
+  // ---- 评审发现 2（issue #130）：首播取流地址未就绪时切档只保存偏好、不重开 ----
+  // play/info 未回包（m_url 为空）时用户从抽屉切「图像显示 / 声道 / 解码方式」：
+  // 原逻辑会以空地址重开失败置错误页，之后成功播放也被错误页盖住；现在只保存偏好，
+  // 回包后 TryOpenPlannedPlayback 打开时按新偏好生效（不重开、无错误页）。
+  {
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    services.Storage().SetString("player_decode_test-movie", "0");
+    g_deferPlayInfo = true;
+    ScreenParams params;
+    params.guid = "test-movie";
+    params.title = "测试影片";
+    bridge.ResetLog();
+    EnterScreen("player", params);
+    auto* probe = Probe(host);
+    std::printf("  loading window: %s\n", probe ? probe->DebugState().c_str() : "(null)");
+    Check(probe && probe->DebugState().find(" err=0 ") != std::string::npos,
+          "加载期：play/info 未回包时不置错误页");
+    auto opensCount = [&]() {
+      return std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+    };
+    Check(opensCount() == 0, "加载期：取流地址未就绪时尚未打开播放器");
+    // 加载期 HUD 可见、抽屉可达（评审发现 2 的触发路径）：seekbar DOWN → 设置 → 高级。
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-4");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-set-4");
+    Settle(host, input, drawContext, context.Get(), target);
+    // 图像显示 = SDR
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(opensCount() == 0, "加载期切图像显示=SDR：不重开（无空地址打开）");
+    Check(probe && probe->DebugState().find(" err=0 ") != std::string::npos &&
+              probe->DebugState().find(" display=1 ") != std::string::npos,
+          "加载期切图像显示=SDR：无错误页、状态 display=1");
+    Check(bridge.VideoDisplayMode() == 1, "加载期切图像显示=SDR：桥收到 SetVideoDisplayMode(1)");
+    {
+      std::string storedDisplay;
+      services.Storage().GetString("player_video_display", storedDisplay);
+      Check(storedDisplay == "1", "加载期切图像显示=SDR：全局落盘 player_video_display=1");
+    }
+    // 声道 = 立体声（中列「声道」→ 右列当前档「环绕声」→ UP 到「立体声」→ A）
+    host.Focus().SetFocusById("player-adv-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(opensCount() == 0, "加载期切声道=立体声：不重开（无空地址打开）");
+    Check(probe && probe->DebugState().find(" err=0 ") != std::string::npos &&
+              probe->DebugState().find(" audioch=0 ") != std::string::npos,
+          "加载期切声道=立体声：无错误页、状态 audioch=0");
+    Check(bridge.AudioChannelMode() == 0, "加载期切声道=立体声：桥收到 SetAudioChannelMode(0)");
+    {
+      std::string storedChannel;
+      services.Storage().GetString("player_audio_channel", storedChannel);
+      Check(storedChannel == "0", "加载期切声道=立体声：全局落盘 player_audio_channel=0");
+    }
+    // 解码方式 = 软解（设置页「解码方式」tile → 右栏「软解」→ A）
+    host.Focus().SetFocusById("player-set-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-decode-1");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(opensCount() == 0, "加载期切解码方式=软解：不重开（无空地址打开）");
+    Check(probe && probe->DebugState().find(" err=0 ") != std::string::npos &&
+              probe->DebugState().find(" decodepref=1 ") != std::string::npos &&
+              probe->DebugState().find(" decodebusy=0 ") != std::string::npos,
+          "加载期切解码方式=软解：无错误页、偏好直接生效且不进入切换中");
+    Check(bridge.LastForceSoftwareDecode(), "加载期切解码方式=软解：桥标志已置软解");
+    {
+      std::string storedDecode;
+      services.Storage().GetString("player_decode_test-movie", storedDecode);
+      Check(storedDecode == "1", "加载期切解码方式=软解：落盘 player_decode_test-movie=1");
+    }
+    // 放行挂起的 play/info：按新偏好打开且错误页不残留。
+    g_deferPlayInfo = false;
+    FlushDeferredPlayInfo();
+    for (int i = 0; i < 8; ++i) Step(host, input);
+    Check(opensCount() == 1, "加载期回包放行：play/info 回来后才打开一次播放器");
+    Check(probe && probe->DebugState().find(" err=0 ") != std::string::npos &&
+              probe->DebugState().find(" display=1 ") != std::string::npos &&
+              probe->DebugState().find(" audioch=0 ") != std::string::npos &&
+              probe->DebugState().find(" decodepref=1 ") != std::string::npos,
+          "加载期回包放行：起播成功、无错误页，偏好保持");
+    // 复位全局偏好，避免影响后续用例（下一次进入播放页会从存储重读并下发桥）。
+    services.Storage().SetString("player_video_display", "0");
+    services.Storage().SetString("player_audio_channel", "1");
+    services.Storage().SetString("player_decode_test-movie", "0");
+    bridge.SetAudioChannelMode(1);
+    bridge.SetVideoDisplayMode(0);
+    bridge.SetDecodingMode(false);
     g_playInfoSubtitleGuidOverride.clear();
     ResetToHome();
   }

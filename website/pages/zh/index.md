@@ -10,6 +10,9 @@ hero:
     alt: NAS 影院
   actions:
     - theme: brand
+      text: Microsoft Store 下载
+      link: https://apps.microsoft.com/detail/9p0lknb77kf3
+    - theme: alt
       text: 安装指南
       link: /zh/guide/install
     - theme: alt

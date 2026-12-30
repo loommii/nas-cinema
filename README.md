@@ -43,18 +43,26 @@
 
 # 安装
 
+<a href="https://apps.microsoft.com/detail/9p0lknb77kf3">
+  <img
+    src="https://get.microsoft.com/images/en-us%20dark.svg"
+    alt="Get it from Microsoft Store"
+    width="200"
+  />
+</a>
+
 两个发行版，**功能完全一致，只差安装方式**：
 
 | 版本 | 面向 | 获取方式 | 说明 |
 |---|---|---|---|
-| **商店版**（免费/待提交微软审核） | 所有人 | Microsoft Store 搜「NAS 影院」 | 免开发者模式，自动更新 |
+| **商店版**（免费） | 所有人 | [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3) 下载，或主机商店搜「NAS 影院」 | 免开发者模式，自动更新 |
 | **侧载版** | 开发者 / 想自己装 | 本仓库 Releases 下载 zip | 需要主机开启开发者模式 |
 
 > Xbox开发者模式是免费的开源BiliBili搜索相关教程
 
-### 商店版（待提交微软审核）
+### 商店版
 
-- Xbox：主机商店搜 **NAS 影院** → 安装 → 打开，填自己的飞牛服务器地址登录
+- Xbox：主机商店搜 **NAS 影院**，或直接打开 [微软商城页面](https://apps.microsoft.com/detail/9p0lknb77kf3) → 安装 → 打开，填自己的飞牛服务器地址登录
 - 需要你自己的 fnOS 服务器 + 账号；应用不含任何影视内容
 
 ### 侧载版（零售机 + 开发者模式）
@@ -127,7 +135,7 @@ deploy-xbox.cmd -ConsoleIp <主机IP> -User <主机用户名> -SkipDeps
 应用本身不含任何影视内容，片库、账号全部来自你自己的 fnOS 服务器。
 
 **Q：必须开开发者模式吗？**
-商店版不需要。只有侧载版需要在 Xbox 上开启开发者模式（Dev Home，免费）。
+商店版不需要，直接从 [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3) 安装即可。只有侧载版需要在 Xbox 上开启开发者模式（Dev Home，免费）。
 
 **Q：解码能力？**
 

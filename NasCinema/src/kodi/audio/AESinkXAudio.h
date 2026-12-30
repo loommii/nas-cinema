@@ -43,8 +43,13 @@ public:
   int64_t GetPlayedFrames();
 
   // 自测用：把「设备声道数」强行改成指定值，用来在 6ch 设备上模拟立体声输出。
-  // 0 = 跟随设备默认（生产路径永远用 0）。
+  // 0 = 跟随设备默认。优先级高于全局声道设置。
   void SetDeviceChannelsForTest(int channels) { m_overrideDeviceChannels = channels; }
+
+  // issue #130：全局声道设置（官方「高级 → 声道」两档）。
+  // 0 = 环绕声（跟随设备声道数）/ 2 = 立体声（强制 2ch，由 AE 把片源下混）。
+  // 只在 Initialize 时读取，改值后须重开播放让 voice 按新声道数重建。
+  static void SetPreferredChannels(int channels);
 
 private:
   struct DeviceBuffer;
@@ -67,6 +72,7 @@ private:
   std::vector<DeviceBuffer*> m_buffers;      // 固定 2 个（与 Kodi 的 XAUDIO_BUFFERS_IN_QUEUE 一致）
   std::atomic<int> m_freeBuffers{0};
   int m_overrideDeviceChannels{0};
+  static std::atomic<int> s_preferredChannels;
   bool m_comInitialized{false}; // 本线程是否由我们做了 CoInitializeEx（见 .cpp）
   void* m_bufferEndEvent{nullptr};
 };

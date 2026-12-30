@@ -4,6 +4,20 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## v1.8.0.0 {#v1-8-0-0}
+
+*2026-12-31* · [Download NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)
+
+The player settings now include an Advanced section for audio channel and video display options.
+
+Audio channel offers Stereo and Surround: Stereo mixes multichannel sources down to two-channel output, handy when you only have two speakers or headphones; Surround follows your device's channel count and keeps the current output.
+
+Video display offers Auto, SDR and HDR: SDR always outputs SDR and tone-maps HDR sources; Auto and HDR play HDR10 sources in HDR10 when your display supports it and fall back to SDR otherwise. Changing either option resumes from where you are — no need to find your spot again — and the choice is saved globally for all videos. The unsupported Audio passthrough and Dolby Vision entries are greyed out and cannot be selected.
+
+NAS Cinema is also now available on the Microsoft Store, so Xbox users can search for "NAS 影院" in the console store and install it without enabling developer mode.
+
+Upgrade: install directly from 1.7.5.0 — no uninstall needed, servers and accounts are kept.
+
 ## v1.7.5.0 {#v1-7-5-0}
 
 *2026-12-28* · [Download NasCinema-1.7.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.5.0/NasCinema-1.7.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.5.0)

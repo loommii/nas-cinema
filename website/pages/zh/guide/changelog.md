@@ -4,6 +4,20 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## v1.8.0.0 {#v1-8-0-0}
+
+*2026-12-31* · [下载 NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)
+
+播放页设置里新增了「高级」菜单，可以调整声道和图像显示。
+
+声道可以选择「立体声」或「环绕声」：立体声会把多声道片源自动下混成双声道输出，适合只有两个音箱或耳机的情况；环绕声跟随设备本身的声道数，保持原来的输出方式。
+
+图像显示可以选择「自动」「SDR」或「HDR」：SDR 会固定以 SDR 输出，HDR 片源自动做色调映射；自动和 HDR 会让 HDR10 片源在支持 HDR 的显示设备上以 HDR10 播放，不支持时自动退回 SDR。切换这些选项后不需要重新找进度，会从当前播放位置继续，并且设置会全局保存，下次播放其他视频也会保持。暂不支持的「音频直通」和「杜比视界」会以灰色显示，不能选择。
+
+另外，NAS 影院现已上架微软商店，Xbox 可以直接在主机商店搜索「NAS 影院」安装，不再需要开启开发者模式。
+
+升级：直接从 1.7.5.0 安装即可，不用卸载，服务器和账号都会保留。
+
 ## v1.7.5.0 {#v1-7-5-0}
 
 *2026-12-28* · [下载 NasCinema-1.7.5.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.7.5.0/NasCinema-1.7.5.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.7.5.0)

@@ -6,14 +6,14 @@ Two editions, **identical features, different installation only**:
 
 | Edition | For | How to get | Notes |
 |---|---|---|---|
-| **Store edition** (free / pending Microsoft review) | Everyone | Search "NAS 影院" in Microsoft Store | No developer mode, automatic updates |
+| **Store edition** (free) | Everyone | Install from [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3), or search "NAS 影院" in the console store | No developer mode, automatic updates |
 | **Sideload edition** | Developers / DIY | Download the zip from [GitHub Releases](https://github.com/loommii/nas-cinema/releases) | Requires developer mode on the console |
 
 > You need your own fnOS server and account. The app contains no video content.
 
-## Store edition (pending Microsoft review)
+## Store edition
 
-- Xbox: search **NAS 影院** in the console store → Install → Open, then enter your own fnOS server address to sign in
+- Xbox: search **NAS 影院** in the console store, or open the [Microsoft Store page](https://apps.microsoft.com/detail/9p0lknb77kf3) → Install → Open, then enter your own fnOS server address to sign in
 
 ## Sideload edition (retail console + developer mode)
 

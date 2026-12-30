@@ -12,6 +12,7 @@
 #include "kodi/render/dx/DeviceResources.h"
 #include "kodi/render/dx/DirectXHelper.h"
 #include "kodi/render/dx/RenderContext.h"
+#include "kodi/render/WinSystem.h"
 
 #include <d3dcompiler.h>
 
@@ -188,11 +189,43 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
   m_lastHdr10 = {};
   m_HdrType = HDR_TYPE::HDR_INVALID;
   m_useHLGtoPQ = false;
-  m_AutoSwitchHDR = winSystem->IsHDRDisplaySettingEnabled();
+  m_forceSdr = (GetVideoDisplayMode() == 1);
+  m_AutoSwitchHDR = !m_forceSdr && winSystem->IsHDRDisplaySettingEnabled();
   m_hdrToggleAttempted = false;
 
+  if (m_forceSdr)
+  {
+    // issue #130 图像显示=SDR：不向 HDR 切换。若当前输出仍是 HDR（系统 HDR 或上一会话
+    // 残留），先切回 SDR 输出，否则 HDR 光栅上画 SDR 会偏色。
+    m_initialHdrEnabled = winSystem->IsHDROutput();
+    if (m_initialHdrEnabled)
+    {
+      m_hdrToggleAttempted = true;
+      if (winSystem->ToggleHDR() == HDR_STATUS::HDR_TOGGLE_FAILED || winSystem->IsHDROutput())
+      {
+        // 显示模式切不回 SDR（桌面 UWP 没有 HdmiDisplayInformation、Xbox 找不到同分辨率
+        // 非 2084 模式）：按普通 SDR 分支的做法把交换链色空间设回 G22，SDR 像素与输出
+        // 色空间一致；G22 也设不进去就退回自动路径，不能在 PQ 输出上继续强制 SDR（评审发现 1）。
+        winSystem->SetHdrColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        if (winSystem->IsTransferPQ())
+        {
+          m_forceSdr = false;
+          m_AutoSwitchHDR = winSystem->IsHDRDisplaySettingEnabled();
+          // 同一会话内让 IntendToRenderAsHDR 也按自动档判断（下次重开/进会话由 UI 重发用户偏好）。
+          ::SetVideoDisplayMode(0);
+          CLog::LogF(LOGWARNING, "图像显示=SDR：关闭 HDR 输出失败且色空间回退 G22 未生效，退回自动路径");
+        }
+        else
+        {
+          CLog::LogF(LOGWARNING, "图像显示=SDR：关闭 HDR 输出失败，色空间回退 G22 后继续按 SDR 渲染");
+        }
+      }
+    }
+    if (m_forceSdr)
+      CLog::LogF(LOGINFO, "图像显示=SDR：强制 SDR 输出（不切 HDR）");
+  }
   // 只有「系统支持 HDR 且设置里允许自动切换」时才动显示模式
-  if (m_AutoSwitchHDR)
+  else if (m_AutoSwitchHDR)
   {
     m_initialHdrEnabled = winSystem->IsHDROutput();
     CLog::LogF(LOGDEBUG, "Storing Windows HDR state: {}", m_initialHdrEnabled ? "ON" : "OFF");
@@ -602,6 +635,18 @@ void CRendererBase::ProcessHDR(CRenderBuffer* rb)
   if (!winSystem)
     return;
 
+  // issue #130 图像显示=SDR：无论片源/输出状态都按 SDR 处理；HDR 片源的 tone mapping
+  // 由 CheckVideoParameters 依据 HDR_NONE_SDR 打开。
+  if (m_forceSdr)
+  {
+    if (m_HdrType != HDR_TYPE::HDR_NONE_SDR)
+    {
+      m_HdrType = HDR_TYPE::HDR_NONE_SDR;
+      m_lastHdr10 = {};
+    }
+    return;
+  }
+
   // 流是 HDR 但输出还是 SDR：如果允许自动切换，就把显示切到 HDR。
   // t53：Render() 每帧都会调到这里，而 ToggleHDR 失败时 IsHDROutput() 永远为 false →
   // 无能力显示器上会每帧重试一次「枚举模式 + 等异步操作」，把渲染线程拖垮（实测 60 次/秒、全丢帧）。
@@ -694,6 +739,10 @@ void CRendererBase::ProcessHDR(CRenderBuffer* rb)
 
 bool CRendererBase::IntendToRenderAsHDR(const VideoPicture& picture)
 {
+  // issue #130 图像显示=SDR：硬解转换链也不要选 HDR 目标格式。
+  if (GetVideoDisplayMode() == 1)
+    return false;
+
   const bool streamIsHDR =
       (picture.color_primaries == AVCOL_PRI_BT2020) &&
       (picture.color_transfer == AVCOL_TRC_SMPTE2084 || picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
