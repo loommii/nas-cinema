@@ -146,3 +146,11 @@ private:
   mutable double m_loggedRefreshRate = 0.0;
   mutable bool m_loggedHdrActive = false;
 };
+
+// issue #130 图像显示模式（全局进程级，由播放桥在每次会话打开前写入）：
+//   0 = 自动（Kodi 基线：按显示器 HDR 能力与片源动态切换）
+//   1 = SDR（不向 HDR 切换；HDR 片源走输出 shader 的 tone mapping）
+//   2 = HDR（允许 HDR10；显示器无 HDR 能力时自动退回 SDR。本地只映射 HDR10，故与自动等效）
+// 渲染器只在 Configure / 每帧 ProcessHDR 读取，改值后须重开播放才会走新的 Configure。
+void SetVideoDisplayMode(int mode);
+int GetVideoDisplayMode();

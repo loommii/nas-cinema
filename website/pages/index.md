@@ -10,6 +10,9 @@ hero:
     alt: NAS Cinema
   actions:
     - theme: brand
+      text: Get it on Microsoft Store
+      link: https://apps.microsoft.com/detail/9p0lknb77kf3
+    - theme: alt
       text: Installation Guide
       link: /guide/install
     - theme: alt

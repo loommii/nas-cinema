@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "Log.h"
+#include "kodi/audio/AESinkXAudio.h"
 #include "kodi/codec/DVDFactoryCodec.h"
 #include "kodi/demux/DVDDemuxFFmpeg.h"
 #include "kodi/input/FileInputStream.h"
@@ -270,6 +271,10 @@ namespace FnTv::KodiBridge
 
             // ---- 解码方式：false = 硬解 / true = 软解；下次建视频解码器时生效 ----
             void SetDecodingMode(bool forceSoftware) override;
+
+            // ---- 高级（issue #130）：声道 / 图像显示；只记全局设置，重开播放后生效 ----
+            void SetAudioChannelMode(int officialValue) override;
+            void SetVideoDisplayMode(int officialValue) override;
 
             ui::IPlaybackCapability& Capability() override { return m_capability; }
             ui::IDisplayMode& Display() override { return m_display; }
@@ -1483,6 +1488,25 @@ namespace FnTv::KodiBridge
             }
             Log("bridge: SetDecodingMode(%s) 已记录；须重开视频流后生效",
                 forceSoftware ? "软解" : "硬解");
+        }
+
+        void UiPlaybackBridge::SetAudioChannelMode(int officialValue)
+        {
+            // 0 = 立体声（强制 2ch）/ 1 = 环绕声（跟随设备）。写进 sink 的进程级偏好，
+            // 下一次 Initialize（重开播放）建 voice 时读取。
+            const int mode = officialValue == 0 ? 0 : 1;
+            CAESinkXAudio::SetPreferredChannels(mode == 0 ? 2 : 0);
+            Log("bridge: SetAudioChannelMode(%s) 已记录；须重开视频流后生效",
+                mode == 0 ? "立体声(2ch)" : "环绕声(跟随设备)");
+        }
+
+        void UiPlaybackBridge::SetVideoDisplayMode(int officialValue)
+        {
+            // 0 = 自动 / 1 = SDR / 2 = HDR；杜比视界(3) 不支持，按自动处理。
+            const int mode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+            ::SetVideoDisplayMode(mode);
+            Log("bridge: SetVideoDisplayMode(%s) 已记录；须重开视频流后生效",
+                mode == 1 ? "SDR" : (mode == 2 ? "HDR" : "自动"));
         }
 
         void UiPlaybackBridge::ApplyPendingAspectRatio()

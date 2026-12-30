@@ -97,6 +97,13 @@ private:
   CAESinkXAudio* m_sink;
 };
 
+std::atomic<int> CAESinkXAudio::s_preferredChannels{0};
+
+void CAESinkXAudio::SetPreferredChannels(int channels)
+{
+  s_preferredChannels.store(channels == 2 ? 2 : 0);
+}
+
 CAESinkXAudio::CAESinkXAudio() = default;
 
 CAESinkXAudio::~CAESinkXAudio()
@@ -154,8 +161,10 @@ bool CAESinkXAudio::Initialize(AEAudioFormat& format, std::string& /*device*/)
   // 声道数由设备决定，不是由片源决定：Kodi 里也是 sink 报设备格式、AE 再把流重采样/下混过去。
   // 原来直接把片源的 6ch 当 sink 格式，立体声设备上 XAudio2 不会自动下混（要么建 voice 失败，
   // 要么 6ch 数据按 2ch 播 → 时间轴按 1/3 走，正好是「线性漂移」那种比例）。
-  const UINT32 requestedChannels =
-      m_overrideDeviceChannels > 0 ? static_cast<UINT32>(m_overrideDeviceChannels) : 0; // 0 = 设备默认
+  // issue #130：「立体声」档在全局偏好里存 2，强制 master voice 建 2ch，AE 负责下混。
+  const int preferred = m_overrideDeviceChannels > 0 ? m_overrideDeviceChannels
+                                                      : s_preferredChannels.load();
+  const UINT32 requestedChannels = preferred > 0 ? static_cast<UINT32>(preferred) : 0; // 0 = 设备默认
 
   HRESULT hr = m_xAudio2->CreateMasteringVoice(&m_masterVoice, requestedChannels,
                                                format.m_sampleRate, 0, nullptr, nullptr,
@@ -186,7 +195,7 @@ bool CAESinkXAudio::Initialize(AEAudioFormat& format, std::string& /*device*/)
   format.m_frames = static_cast<unsigned int>(format.m_sampleRate * kBufferSeconds);
 
   CLog::LogF(LOGINFO, "AESinkXAudio: device format {} ch @ {} Hz (requested {} ch)", channels,
-             format.m_sampleRate, m_overrideDeviceChannels > 0 ? m_overrideDeviceChannels : -1);
+             format.m_sampleRate, preferred > 0 ? preferred : -1);
 
   WAVEFORMATEX wfx = {};
   wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;

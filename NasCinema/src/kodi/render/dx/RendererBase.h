@@ -175,6 +175,8 @@ protected:
   // 就停在 SDR 输出 + 输出 shader 的 tone mapping，之后不再重试（每次都要枚举显示模式）。
   bool m_hdrToggleAttempted = false;
   bool m_AutoSwitchHDR = false;
+  // issue #130 图像显示=SDR：不切 HDR，HDR 片源一律走 SDR 输出 + tone mapping。
+  bool m_forceSdr = false;
   bool m_initialHdrEnabled = false;
   std::string m_renderMethodName;
 };

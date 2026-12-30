@@ -8,7 +8,7 @@ title: 常见问题
 
 **Q：必须开开发者模式吗？**
 
-商店版不需要。只有侧载版需要在 Xbox 上开启开发者模式（Dev Home，免费）。
+商店版不需要，直接从 [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3) 安装即可。只有侧载版需要在 Xbox 上开启开发者模式（Dev Home，免费）。
 
 **Q：解码能力？**
 

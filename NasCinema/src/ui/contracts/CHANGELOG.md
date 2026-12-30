@@ -3,6 +3,19 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-30（播放页设置「高级」可做部分，issue #130）`IPlaybackBridge` 追加声道/图像显示两个纯虚接口**
+  - `IPlaybackBridge.h` 新增 `SetAudioChannelMode(int officialValue)`（0 立体声强制 2ch / 1 环绕声跟随设备）
+    与 `SetVideoDisplayMode(int officialValue)`（0 自动 / 1 SDR / 2 HDR；3 杜比视界按 0 处理）。
+    都只记进程级全局偏好（音频 sink 声道偏好 / 渲染器图像显示模式），sink 与渲染器在下一次
+    重开播放的 Initialize / Configure 读取，因此 UI 须按原进度重开播放。
+  - 仅做 Kodi Xbox 已实现部分：声道两档 + 图像显示三档（本地只映射 HDR10）；音频直通与杜比视界
+    输出按 Kodi Xbox 构建排除不做，UI 灰显禁用。
+  - 实现方：`kodi/audio/AESinkXAudio.{h,cpp}`、`kodi/render/WinSystem.{h,cpp}`、
+    `kodi/render/dx/RendererBase.{h,cpp}`、`kodi/bridge/UiPlaybackBridge.cpp`、
+    `ui/framework/selfcheck/NullPlaybackBridge.cpp`、`ui/selfcheck/screens/ScreensSelfCheck.cpp`；
+    调用方：`ui/screens/PlayerScreen.cpp`（设置 tab 第 5 项「高级」，全局落 LocalState
+    `player_audio_channel` 缺省 1 = 环绕声、`player_video_display` 缺省 0 = 自动）。
+
 - **2026-12-27（渲染器不可用错误码，issue #111）`OnError` 约定追加 -2（additive）**
   - `IPlaybackBridge.h` 新增 `kPlaybackErrorRendererUnavailable = -2`：播放层选不出渲染器或
     渲染器配置连续失败时，`CVideoPlayer` 经 `OnPlayBackError(-2)` 上报，桥转 `OnError(-2, "renderer")`；

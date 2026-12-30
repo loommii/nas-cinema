@@ -8,7 +8,7 @@ The app contains no video content of its own. Your library and account come enti
 
 **Q: Do I have to enable developer mode?**
 
-Not for the Store edition. Only the sideload edition requires developer mode on Xbox (Dev Home, free).
+Not for the Store edition — install it straight from the [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3). Only the sideload edition requires developer mode on Xbox (Dev Home, free).
 
 **Q: Decoding capability?**
 
