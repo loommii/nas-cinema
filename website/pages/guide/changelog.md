@@ -4,6 +4,11 @@ title: Changelog
 
 Release notes for every version of NAS Cinema. Sideload packages can be downloaded from each entry below; all versions are also published on [GitHub Releases](https://github.com/loommii/nas-cinema/releases). For first-time installation, see the [Installation Guide](/guide/install).
 
+## Current versions {#current-versions}
+
+- **Microsoft Store**: v1.2.4.0 (available); v1.8.0.0 has been submitted to Microsoft and the Store will update automatically once it passes
+- **Open source / sideload**: v1.8.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+
 ## v1.8.0.0 {#v1-8-0-0}
 
 *2026-12-31* · [Download NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)
@@ -14,7 +19,7 @@ Audio channel offers Stereo and Surround: Stereo mixes multichannel sources down
 
 Video display offers Auto, SDR and HDR: SDR always outputs SDR and tone-maps HDR sources; Auto and HDR play HDR10 sources in HDR10 when your display supports it and fall back to SDR otherwise. Changing either option resumes from where you are — no need to find your spot again — and the choice is saved globally for all videos. The unsupported Audio passthrough and Dolby Vision entries are greyed out and cannot be selected.
 
-NAS Cinema is also now available on the Microsoft Store, so Xbox users can search for "NAS 影院" in the console store and install it without enabling developer mode.
+NAS Cinema is also now available on the Microsoft Store, so Xbox users can search for "NAS 影院" in the console store and install it without enabling developer mode. The Store currently offers v1.2.4.0; v1.8.0.0 has been submitted to Microsoft and the Store will update automatically once it passes — to try the 1.8.0 features now, download the sideload package below.
 
 Upgrade: install directly from 1.7.5.0 — no uninstall needed, servers and accounts are kept.
 
@@ -401,4 +406,4 @@ The entire interface is designed for the gamepad: pick titles with the direction
 
 The app contains no video content itself; your library and accounts come from your own server.
 
-Installation: download [NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) for the sideload edition and follow the instructions in the included install notes; Xbox requires developer mode first (free). See the [Installation Guide](/guide/install) for the full steps. The Store edition is under review; once available it can be searched and installed directly from the console store.
+Installation: download [NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) for the sideload edition and follow the instructions in the included install notes; Xbox requires developer mode first (free). See the [Installation Guide](/guide/install) for the full steps. The Store edition is now available on the Microsoft Store (currently v1.2.4.0); search for "NAS 影院" in the console store to install it.

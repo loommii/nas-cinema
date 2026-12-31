@@ -2,7 +2,7 @@
     <img src="images/logo.png" alt="logo" height="128" width="128"/>
 </p>
 <p align="center">
-  <b>NAS 影院</b> —— 连上家里的 NAS，好片开场。兼容 <a href="https://www.fnnas.com/">飞牛影视（fnOS）</a> 媒体服务器
+  <b>NAS 影院</b> —— Xbox 连上家里的 NAS，好片开场。兼容 <a href="https://www.fnnas.com/">飞牛影视（fnOS）</a> 媒体服务器
 </p>
 <p align="center">
   <b>官网</b>：<a href="https://loommii.github.io/nas-cinema/zh/">中文</a> | <a href="https://loommii.github.io/nas-cinema/">English</a>
@@ -19,8 +19,12 @@
 
 - - -
 
-![Xbox](https://img.shields.io/badge/-Xbox%20%E5%BC%80%E5%8F%91%E8%80%85%E6%A8%A1%E5%BC%8F-107C10?style=flat&logo=xbox)
-![Store](https://img.shields.io/badge/-%E5%95%86%E5%BA%97%20%2B%20%E4%BE%A7%E8%BD%BD-orange?style=flat)
+<p align="center">
+  <img src="https://img.shields.io/badge/Xbox-%E5%8E%9F%E7%94%9F%E5%BA%94%E7%94%A8-107C10?style=for-the-badge" alt="Xbox 原生应用">
+  <a href="https://apps.microsoft.com/detail/9p0lknb77kf3"><img src="https://img.shields.io/badge/Microsoft%20Store-%E5%85%8D%E8%B4%B9%E4%B8%8B%E8%BD%BD-0067B8?style=for-the-badge" alt="Microsoft Store 免费下载"></a>
+  <a href="https://github.com/loommii/nas-cinema"><img src="https://img.shields.io/badge/GitHub-nas--cinema-181717?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="GitHub 仓库"></a>
+  <a href="https://loommii.github.io/nas-cinema/zh/"><img src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-nas--cinema-orange?style=for-the-badge" alt="官网"></a>
+</p>
 
 <br>
 
@@ -45,7 +49,7 @@
 
 <a href="https://apps.microsoft.com/detail/9p0lknb77kf3">
   <img
-    src="https://get.microsoft.com/images/en-us%20dark.svg"
+    src="images/en-us%20dark.svg"
     alt="Get it from Microsoft Store"
     width="200"
   />
@@ -58,7 +62,7 @@
 | **商店版**（免费） | 所有人 | [Microsoft Store](https://apps.microsoft.com/detail/9p0lknb77kf3) 下载，或主机商店搜「NAS 影院」 | 免开发者模式，自动更新 |
 | **侧载版** | 开发者 / 想自己装 | 本仓库 Releases 下载 zip | 需要主机开启开发者模式 |
 
-> Xbox开发者模式是免费的开源BiliBili搜索相关教程
+> Xbox开发者模式是免费，BiliBili搜索相关教程
 
 ### 商店版
 
@@ -181,3 +185,12 @@ Xbox Series 实机验证；One 系列与 4K60 未实机验证。
 > 注意：`NasCinema/Assets/fn/` 下的界面素材版权归各自权利人所有，不在本许可证的授权范围内；
 > `NasCinema/src/kodi/` 下按 Kodi 移植的文件遵循其原有 `GPL-2.0-or-later`（逐文件见 SPDX 头）；
 > 第三方依赖（ffmpeg / libass / freetype / harfbuzz / fribidi）各自遵循其原有许可证。
+
+---
+
+<p align="center">
+  如果觉得 <b>NAS 影院</b> 好用，或有启发和参考，都欢迎到 GitHub 点个 Star 支持一下
+</p>
+<p align="center">
+  <a href="https://github.com/loommii/nas-cinema"><img src="https://img.shields.io/badge/Star-%E6%94%AF%E6%8C%81%E4%B8%80%E4%B8%8B-181717?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Star 支持一下"></a>
+</p>

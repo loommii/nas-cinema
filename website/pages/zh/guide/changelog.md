@@ -4,6 +4,11 @@ title: 更新说明
 
 NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方直接下载，全部版本也发布在 [GitHub Releases](https://github.com/loommii/nas-cinema/releases)；首次安装请参考[安装指南](/zh/guide/install)。
 
+## 当前版本 {#current-versions}
+
+- **微软商店**：v1.2.4.0（已上架）；v1.8.0.0 已提交微软，待通过后商店会自动更新
+- **开源 / 侧载版**：v1.8.0.0（[GitHub Releases](https://github.com/loommii/nas-cinema/releases) 已发布）
+
 ## v1.8.0.0 {#v1-8-0-0}
 
 *2026-12-31* · [下载 NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)
@@ -14,7 +19,7 @@ NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方�
 
 图像显示可以选择「自动」「SDR」或「HDR」：SDR 会固定以 SDR 输出，HDR 片源自动做色调映射；自动和 HDR 会让 HDR10 片源在支持 HDR 的显示设备上以 HDR10 播放，不支持时自动退回 SDR。切换这些选项后不需要重新找进度，会从当前播放位置继续，并且设置会全局保存，下次播放其他视频也会保持。暂不支持的「音频直通」和「杜比视界」会以灰色显示，不能选择。
 
-另外，NAS 影院现已上架微软商店，Xbox 可以直接在主机商店搜索「NAS 影院」安装，不再需要开启开发者模式。
+另外，NAS 影院现已上架微软商店，Xbox 可以直接在主机商店搜索「NAS 影院」安装，不再需要开启开发者模式。目前商店上架的是 v1.2.4.0，v1.8.0.0 已提交微软，通过后商店会自动更新；想先用 1.8.0 的功能，可以下载下面的侧载版。
 
 升级：直接从 1.7.5.0 安装即可，不用卸载，服务器和账号都会保留。
 
@@ -401,4 +406,4 @@ NAS 影院是在 Xbox 上用的影视应用。它连接你自己家里的飞牛�
 
 应用本身不含任何影视内容，片库和账号都来自你自己的服务器。
 
-安装：侧载版下载 [NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) 解压后按包里的《安装说明.md》操作，Xbox 需要先开启开发者模式（免费）；完整步骤见[安装指南](/zh/guide/install)。商店版正在审核中，上架后可以在主机商店直接搜索安装。
+安装：侧载版下载 [NasCinema-1.2.4.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.2.4.0/NasCinema-1.2.4.0-x64.zip) 解压后按包里的《安装说明.md》操作，Xbox 需要先开启开发者模式（免费）；完整步骤见[安装指南](/zh/guide/install)。商店版现已上架微软商店（当前商店版本即 v1.2.4.0），主机商店直接搜索「NAS 影院」即可安装。
