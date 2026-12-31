@@ -134,6 +134,8 @@ bool g_splitMediaSubtitlesForTest = false;
 // 从首页「继续播放」卡直接进电影时服务端回包的 video_guid 是空串（剧集有值）；
 // 空时 `play/play` 必须用 stream/list 的 videoGuid 补上，否则服务端回 1001 System busy。
 bool g_playInfoVideoGuidEmpty = false;
+// 非空时覆盖 play/info 回包的 item.type（issue #132 用它构造 LiveChannel 直播桩）。
+std::string g_playInfoTypeOverride;
 // 让 stream/list 全部失败：验证可选字幕元数据拉不到时仍能起播。
 bool g_failStreamsForTest = false;
 // P0-1 竞态用例：非空 = 轨列表请求先挂起，等用例显式放行；放行后按请求逆序回包
@@ -741,9 +743,35 @@ public:
   void DiscoverAsync(int, Callback cb) override
   {
     if (!cb) return;
-    cb({DiscoveredServer{"fnOS-Demo", "192.168.1.10:45346", 45346},
-        DiscoveredServer{"测试NAS", "192.168.1.11:5667", 5667}});
+    if (m_hold)
+    {
+      m_pending = std::move(cb);
+      return;
+    }
+    cb(m_results);
   }
+  void Cancel() override { ++m_cancelCount; }
+
+  // 自检开关：挂起回调模拟「离屏后迟到回调」；结果用分离的 host + port（issue #133）。
+  void SetHold(bool hold) { m_hold = hold; }
+  void Release()
+  {
+    if (!m_pending) return;
+    Callback cb = std::move(m_pending);
+    m_pending = {};
+    cb(m_results);
+  }
+  int CancelCount() const { return m_cancelCount; }
+
+private:
+  bool m_hold = false;
+  Callback m_pending;
+  int m_cancelCount = 0;
+  std::vector<DiscoveredServer> m_results{
+      DiscoveredServer{"fnOS-Demo", "192.168.1.10", 45346},
+      DiscoveredServer{"测试NAS", "192.168.1.11", 5667},
+      DiscoveredServer{"", "192.168.1.12", 5666},          // 解名失败 → 未命名服务器
+      DiscoveredServer{"重复历史", "stub-history", 5667}}; // 与 ServerBook 手动项同 host:port
 };
 
 class FakePosterLoader final : public IPosterLoader
@@ -869,7 +897,18 @@ class FakeServerBook final : public IServerBook
 {
 public:
   std::vector<ServerEntry> List() const override { return m_entries; }
-  void Add(ServerEntry const& entry) override { m_entries.push_back(entry); }
+  void Add(ServerEntry const& entry) override
+  {
+    for (auto& existing : m_entries)
+    {
+      if (SameHost(existing.host, entry.host) && existing.port == entry.port)
+      {
+        existing = entry;
+        return;
+      }
+    }
+    m_entries.insert(m_entries.begin(), entry);
+  }
   void Remove(std::string const& host) override
   {
     for (auto it = m_entries.begin(); it != m_entries.end(); ++it)
@@ -883,7 +922,7 @@ public:
   }
 
 private:
-  std::vector<ServerEntry> m_entries{{"历史服务器", "http://stub-history:5667", 5667, "tester"}};
+  std::vector<ServerEntry> m_entries{{"历史服务器", "stub-history", 5667, "tester", true}};
 };
 
 class FakeAccountBook final : public IAccountBook
@@ -1020,6 +1059,9 @@ public:
   {
     if (playbackSession == 0 || playbackSession != m_activeSession) return false;
     m_log.push_back("open");
+    // 新会话起播速度为 1.0（真桥 OpenFile 会把播放器倍速清回原速）：旧会话的
+    // m_lastSpeed 不能残留，重开后必须靠 UI 补发 SetSpeed 才是当前会话的倍速。
+    m_lastSpeed = 1.0f;
     m_lastUrl = url;
     m_lastHeaders = headers;
     m_lastDirectLink = directLink;
@@ -1141,7 +1183,12 @@ public:
     m_pausePending = false;
   }
   bool PauseIsPending() const { return m_pausePending; }
-  void SetSpeed(float speed) override { m_log.push_back("speed"); m_info.speed = speed; }
+  void SetSpeed(float speed) override
+  {
+    m_log.push_back("speed");
+    m_lastSpeed = speed;
+    m_info.speed = speed;
+  }
   void SupersedeSubtitle(uint64_t sessionId, uint64_t opId) override
   {
     if (sessionId != 0 && sessionId == m_activeSession && opId > m_latestSubtitleOp)
@@ -1386,6 +1433,7 @@ public:
   std::string const& LastSubtitleFile() const { return m_lastSubtitleFile; }
   int LastAudioIndex() const { return m_lastAudioIndex; }
   int LastAspectRatio() const { return m_lastAspectRatio; }
+  float LastSpeed() const { return m_lastSpeed; }
   void ResetLog() { m_log.clear(); }
 
 private:
@@ -1425,6 +1473,7 @@ private:
   std::string m_lastUrl;
   std::vector<std::pair<std::string, std::string>> m_lastHeaders;
   bool m_lastDirectLink = false;
+  float m_lastSpeed = 1.0f;
   int64_t m_openDurationMs = 2'700'000;
   // 字幕夹具状态（SelectSubtitle / SetSubtitleVisible / SetSubtitleStyle 的记录位）
   int m_lastSubtitleIndex = -2;
@@ -1831,7 +1880,7 @@ public:
                            : (g_playInfoStaleSubtitleGuid.empty() ? "sub-builtin" : "_no_display_");
     url.directLinkAudioIndex = 0;
     url.durationSec = 8700;
-    url.type = "Movie";
+    url.type = g_playInfoTypeOverride.empty() ? "Movie" : g_playInfoTypeOverride;
     url.itemTitle = "测试影片";
     // issue #113：TV 详情的 play/info 回包 = 服务端按续播解析出的那一集（官方 `C2154qM`
     // 把 `item.episode_number/season_number` 合并进详情 model 当按钮文案来源）。
@@ -2760,12 +2809,13 @@ public:
   IImageDecoder& Images() override { return m_images; }
   IQrEncoder& Qr() override { return m_qr; }
   IServerDiscovery& Discovery() override { return m_discovery; }
+  StubDiscovery& DiscoveryForTest() { return m_discovery; }
   IBitmapFactory& Bitmaps() override { return m_bitmaps; }
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.8.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.8.0.0"; }
+  // 值与清单当前版本一致（1.9.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.9.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -3102,14 +3152,70 @@ int main()
     return 1;
   }
 
-  // 登录无 host → 自动进服务器列表（mDNS）；渲染列表。
+  // 登录无 host → 自动进服务器列表（mDNS）。
   for (int i = 0; i < 4; ++i) Step(host, input);
   Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "无服务器时先进入选择服务器页");
-  auto* listProbe = Probe(host);
-  std::printf("  server-list: %s\n", listProbe ? listProbe->DebugState().c_str() : "(null)");
-  Check(listProbe && listProbe->DebugState().find("servers=3") != std::string::npos,
-        "mDNS + 历史服务器合并为 3 台");
   host.Nav().FinishTransition();
+
+  // issue #133：扫描中只有手动历史 / 离屏取消 / 迟到回调丢弃 / 重进去重不叠加。
+  services.DiscoveryForTest().SetHold(true);
+  const int cancelBefore = services.DiscoveryForTest().CancelCount();
+  PushKey(input, Key::B);
+  Step(host, input);
+  host.Nav().FinishTransition();
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(std::strcmp(host.CurrentScreenName(), "login") == 0, "服务器列表 B 返回登录页");
+  Check(services.DiscoveryForTest().CancelCount() == cancelBefore + 1,
+        "离屏 OnLeave 调用 Cancel 停止 mDNS 扫描");
+
+  // 挂起重进：扫描尚未返回，只预填手动添加的历史服务器（1 台）。
+  host.Focus().SetFocusById("login-select");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 4; ++i) Step(host, input);
+  host.Nav().FinishTransition();
+  Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "挂起重进服务器列表");
+  auto* listProbe = Probe(host);
+  std::printf("  server-list(scanning): %s\n",
+              listProbe ? listProbe->DebugState().c_str() : "(null)");
+  Check(listProbe && listProbe->DebugState().find("servers=1") != std::string::npos &&
+            listProbe->DebugState().find("discoveryDone=0") != std::string::npos,
+        "扫描中只预填手动添加的历史服务器");
+
+  // 离开后回调才到：被 alive/epoch 丢弃，不导航、不写卡片。
+  PushKey(input, Key::B);
+  Step(host, input);
+  host.Nav().FinishTransition();
+  Settle(host, input, drawContext, context.Get(), target);
+  Check(std::strcmp(host.CurrentScreenName(), "login") == 0, "再次 B 返回登录页");
+  Check(services.DiscoveryForTest().CancelCount() == cancelBefore + 2,
+        "每次离屏 OnLeave 都调用 Cancel 停止 mDNS 扫描");
+  services.DiscoveryForTest().Release();
+  for (int i = 0; i < 3; ++i) Step(host, input);
+  Check(std::strcmp(host.CurrentScreenName(), "login") == 0,
+        "离屏迟到 mDNS 回调被丢弃（不覆盖/不导航）");
+
+  // 不挂起重进：发现项按 host:port 合并去重，重复进出不叠加。
+  services.DiscoveryForTest().SetHold(false);
+  host.Focus().SetFocusById("login-select");
+  Settle(host, input, drawContext, context.Get(), target);
+  PushKey(input, Key::Enter);
+  for (int i = 0; i < 4; ++i) Step(host, input);
+  host.Nav().FinishTransition();
+  Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "重进服务器列表");
+  listProbe = Probe(host);
+  std::printf("  server-list: %s\n", listProbe ? listProbe->DebugState().c_str() : "(null)");
+  const std::string listState = listProbe ? listProbe->DebugState() : std::string();
+  Check(listState.find("servers=4") != std::string::npos,
+        "mDNS + 手动历史合并去重后 4 台（重复 host:port 不加卡）");
+  Check(listState.find("192.168.1.10:45346") != std::string::npos,
+        "发现项 host 带 SRV 端口（不丢端口）");
+  Check(listState.find("192.168.1.11:5667") != std::string::npos, "第二个发现项带端口");
+  Check(listState.find("192.168.1.12:5666|未命名服务器") != std::string::npos,
+        "解名失败显示「未命名服务器」");
+  Check(listState.find("stub-history:5667") != std::string::npos &&
+            listState.find("stub-history:5667") == listState.rfind("stub-history:5667"),
+        "与 ServerStore 同 host:port 去重，只保留一张卡");
   RenderPng(host, drawContext, device.Get(), context.Get(), target, L"01-server-list.png");
 
   // 添加服务器 + 文本输入流程。
@@ -3228,7 +3334,7 @@ int main()
   host.Focus().SetFocusById("srv-192.168.1.10:45346");
   Settle(host, input, drawContext, context.Get(), target);
   PushKey(input, Key::Enter);
-  for (int i = 0; i < 3; ++i) Step(host, input);
+  for (int i = 0; i < 4; ++i) Step(host, input);
   RenderOnly(host, drawContext, context.Get(), target);
   Check(std::strcmp(host.CurrentScreenName(), "login") == 0, "选择服务器后回到登录屏");
   auto* loginProbe = Probe(host);
@@ -7286,6 +7392,244 @@ int main()
     bridge.SetDecodingMode(false);
     g_playInfoSubtitleGuidOverride.clear();
     ResetToHome();
+  }
+
+  // ---- issue #132：倍速跨会话保持（对齐官方 VideoPlayEntity.speed 的 (parent_guid, guid) 粒度）----
+  // 电影按 guid、剧集按 parent_guid 同季共享；退出再进 / 切集 / 切档重开 / 错误重试都恢复；
+  // 选回 1.0x 覆盖旧记忆；直播（LiveChannel）不读不写不记忆、点档位被忽略。
+  {
+    g_playInfoSubtitleGuidOverride = "sub-builtin";
+    services.Storage().Remove("player_speed_test-movie");
+    services.Storage().Remove("player_speed_test-season-1");
+    services.Storage().Remove("player_speed_test-season-2");
+    services.Storage().Remove("player_speed_test-live");
+    // 打开抽屉选倍速档位（speedTabIndex：非剧集倍速在 tab 3、剧集多「选集」在 tab 4），
+    // 选完 B 收抽屉（官方 v(true) 收起 HUD+抽屉）。
+    auto pickSpeed = [&](int speedTabIndex, int speedIndex) {
+      auto* probe = Probe(host);
+      // 续播提示条出现时它拿着焦点（重进/重试带续播点），先关掉再操作抽屉。
+      if (probe && probe->DebugState().find("resume=1") != std::string::npos)
+      {
+        host.Focus().SetFocusById("player-resume-close");
+        Settle(host, input, drawContext, context.Get(), target);
+        TapKey(host, input, Key::Enter);
+        Settle(host, input, drawContext, context.Get(), target);
+      }
+      if (probe && probe->DebugState().find("hud=0") != std::string::npos)
+        TapKey(host, input, Key::Menu);
+      host.Focus().SetFocusById("player-seekbar");
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+      host.Focus().SetFocusById("player-tab-" + std::to_string(speedTabIndex));
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::DPadDown);
+      Settle(host, input, drawContext, context.Get(), target);
+      host.Focus().SetFocusById("player-speed-" + std::to_string(speedIndex));
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      TapKey(host, input, Key::B);
+      Settle(host, input, drawContext, context.Get(), target);
+    };
+
+    // 1) 电影（无 parent_guid）：选 1.5x 落盘 player_speed_test-movie，桥热生效。
+    ScreenParams movie;
+    movie.guid = "test-movie";
+    movie.title = "测试影片";
+    bridge.ResetLog();
+    EnterScreen("player", movie);
+    auto* movieProbe = Probe(host);
+    Check(movieProbe && movieProbe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：首次播放缺省 1.0x");
+    pickSpeed(3, 4);  // index 4 = 1.5x
+    Check(movieProbe && movieProbe->DebugState().find("speed=1.500000") != std::string::npos,
+          "倍速记忆：电影选 1.5x");
+    Check(std::abs(bridge.LastSpeed() - 1.5f) < 0.001f, "倍速记忆：桥收到 SetSpeed(1.5)");
+    {
+      std::string stored;
+      Check(services.Storage().GetString("player_speed_test-movie", stored) &&
+                stored == "1.500000",
+            "倍速记忆：电影按 guid 落盘 player_speed_test-movie=1.5");
+    }
+
+    // 2) 切档重开（PrepareReopen + OpenManagedPlayback）：1.5x 保持，桥补发 SetSpeed。
+    if (movieProbe && movieProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");  // 非剧集：分辨率在第 0 位
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    bridge.ResetLog();
+    host.Focus().SetFocusById("player-res-row-1");  // 1080 转码档
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    Check(bridge.LastUrl().find("preset.m3u8") != std::string::npos,
+          "倍速记忆：切 1080 转码档重开成功");
+    Check(movieProbe && movieProbe->DebugState().find("speed=1.500000") != std::string::npos,
+          "倍速记忆：切档重开不丢倍速（UI 仍 1.5x）");
+    Check(std::abs(bridge.LastSpeed() - 1.5f) < 0.001f,
+          "倍速记忆：切档重开后桥补发 SetSpeed(1.5)");
+
+    // 3) 退出再进（新屏实例）：play/info 回包后恢复 1.5x 并补发桥。
+    ResetToHome();
+    bridge.ResetLog();
+    EnterScreen("player", movie);
+    movieProbe = Probe(host);
+    Check(movieProbe && movieProbe->DebugState().find("speed=1.500000") != std::string::npos,
+          "倍速记忆：退出再进同片恢复 1.5x");
+    Check(std::abs(bridge.LastSpeed() - 1.5f) < 0.001f,
+          "倍速记忆：重进后桥收到补发 SetSpeed(1.5)");
+
+    // 4) 错误页重试：重走 play/info → 仍按记忆恢复 1.5x。
+    bridge.FailPlaybackWithHttpStatus(410);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(movieProbe && movieProbe->DebugState().find("err=1") != std::string::npos,
+          "倍速记忆：410 进错误页");
+    bridge.ResetLog();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 12; ++i) Step(host, input);
+    Check(movieProbe && movieProbe->DebugState().find("err=0") != std::string::npos &&
+              movieProbe->DebugState().find("speed=1.500000") != std::string::npos,
+          "倍速记忆：错误重试后仍恢复 1.5x");
+    Check(std::abs(bridge.LastSpeed() - 1.5f) < 0.001f,
+          "倍速记忆：重试重开后桥补发 SetSpeed(1.5)");
+
+    // 5) 选回 1.0x：覆盖旧记忆；重进 1.0x 且不补发 SetSpeed。
+    pickSpeed(3, 2);  // index 2 = 1.0x
+    {
+      std::string stored;
+      Check(services.Storage().GetString("player_speed_test-movie", stored) &&
+                stored == "1.000000",
+            "倍速记忆：选回 1.0x 覆盖旧记忆（不留存 1.5）");
+    }
+    ResetToHome();
+    bridge.ResetLog();
+    EnterScreen("player", movie);
+    movieProbe = Probe(host);
+    Check(movieProbe && movieProbe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：改回 1.0x 后重进不残留旧倍速");
+    {
+      bool speedSent = false;
+      for (auto const& e : bridge.Log())
+        if (e == "speed") speedSent = true;
+      Check(!speedSent, "倍速记忆：1.0x 重进不补发 SetSpeed");
+    }
+    ResetToHome();
+
+    // 6) 剧集：同季共享一条（官方 WHERE parentGuid = ? OR guid = ?）、跨季独立；
+    //    切集（原地 SwitchToEpisode）后按季记忆恢复。
+    ScreenParams ep2;
+    ep2.guid = "test-season-1-ep2";
+    ep2.title = "测试剧 · 测试剧集 2";
+    ep2.index = 1;
+    ep2.extra.push_back({"series", "测试剧"});
+    bridge.ResetLog();
+    EnterScreen("player", ep2);
+    auto* epProbe = Probe(host);
+    Check(epProbe && epProbe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：剧集首播缺省 1.0x");
+    pickSpeed(4, 6);  // 剧集：倍速在 tab 4；index 6 = 2.0x
+    Check(epProbe && epProbe->DebugState().find("speed=2.000000") != std::string::npos,
+          "倍速记忆：剧集选 2.0x");
+    {
+      std::string stored;
+      Check(services.Storage().GetString("player_speed_test-season-1", stored) &&
+                stored == "2.000000",
+            "倍速记忆：剧集按 parent_guid 落盘 player_speed_test-season-1=2.0");
+      Check(!services.Storage().GetString("player_speed_test-season-1-ep2", stored),
+            "倍速记忆：剧集不再按单集 guid 另存一条");
+    }
+    // 切集：选集抽屉 → ep4（index 3）→ 原地切集 → 新会话恢复同季记忆 2.0x。
+    if (epProbe && epProbe->DebugState().find("hud=0") != std::string::npos)
+      TapKey(host, input, Key::Menu);
+    host.Focus().SetFocusById("player-seekbar");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    for (int i = 0; i < 25; ++i) Step(host, input, 0.016);
+    host.Focus().SetFocusById("player-tab-0");  // 剧集第 0 位是选集
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("player-ep-3");
+    Settle(host, input, drawContext, context.Get(), target);
+    bridge.ResetLog();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 6; ++i) Step(host, input);
+    auto* ep4Probe = Probe(host);
+    Check(ep4Probe && ep4Probe->DebugState().find("guid=test-season-1-ep4") != std::string::npos &&
+              ep4Probe->DebugState().find("speed=2.000000") != std::string::npos,
+          "倍速记忆：切集到同季另一集恢复 2.0x（同季共享）");
+    Check(std::abs(bridge.LastSpeed() - 2.0f) < 0.001f,
+          "倍速记忆：切集重开后桥补发 SetSpeed(2.0)");
+
+    // 退出再进同季另一集：同样从季键恢复。
+    ResetToHome();
+    bridge.ResetLog();
+    ScreenParams ep4;
+    ep4.guid = "test-season-1-ep4";
+    ep4.title = "测试剧 · 测试剧集 4";
+    ep4.index = 3;
+    ep4.extra.push_back({"series", "测试剧"});
+    EnterScreen("player", ep4);
+    auto* ep4Again = Probe(host);
+    Check(ep4Again && ep4Again->DebugState().find("speed=2.000000") != std::string::npos,
+          "倍速记忆：同季其它集直接重进也恢复 2.0x");
+
+    // 跨季独立：第 2 季没有记录 → 1.0x（不继承第 1 季的 2.0x）。
+    ResetToHome();
+    bridge.ResetLog();
+    ScreenParams epS2;
+    epS2.guid = "test-season-2-ep1";
+    epS2.title = "测试剧 · 测试剧集 1";
+    epS2.extra.push_back({"series", "测试剧"});
+    EnterScreen("player", epS2);
+    auto* s2Probe = Probe(host);
+    Check(s2Probe && s2Probe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：跨季（第 2 季）独立缺省 1.0x");
+    ResetToHome();
+
+    // 7) 直播（LiveChannel）：不读不写不记忆，始终 1.0x；点倍速被忽略（官方 C0839bi.u()）。
+    g_playInfoTypeOverride = "LiveChannel";
+    services.Storage().SetString("player_speed_test-live", "2.000000");
+    ScreenParams live;
+    live.guid = "test-live";
+    live.title = "直播频道";
+    bridge.ResetLog();
+    EnterScreen("player", live);
+    auto* liveProbe = Probe(host);
+    Check(liveProbe && liveProbe->DebugState().find("type=LiveChannel") != std::string::npos &&
+              liveProbe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：直播不读记忆、强制 1.0x");
+    bridge.ResetLog();
+    pickSpeed(3, 4);  // 尝试选 1.5x
+    Check(liveProbe && liveProbe->DebugState().find("speed=1.000000") != std::string::npos,
+          "倍速记忆：直播点倍速被忽略（仍 1.0x）");
+    {
+      bool liveSpeedSent = false;
+      for (auto const& e : bridge.Log())
+        if (e == "speed") liveSpeedSent = true;
+      Check(!liveSpeedSent, "倍速记忆：直播选档不向桥发 SetSpeed");
+    }
+    {
+      std::string stored;
+      Check(services.Storage().GetString("player_speed_test-live", stored) &&
+                stored == "2.000000",
+            "倍速记忆：直播选档不落盘（预置值未被改）");
+    }
+    g_playInfoTypeOverride.clear();
+    ResetToHome();
+
+    services.Storage().Remove("player_speed_test-movie");
+    services.Storage().Remove("player_speed_test-season-1");
+    services.Storage().Remove("player_speed_test-season-2");
+    services.Storage().Remove("player_speed_test-live");
+    g_playInfoSubtitleGuidOverride.clear();
   }
 
   // ---- issue #107 评审：错误页重试重建转码会话 ----

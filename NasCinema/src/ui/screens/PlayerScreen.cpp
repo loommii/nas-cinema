@@ -202,11 +202,12 @@ enum class TabPage
   Cloud,  // 云盘 tab（issue #95/#98）：图标 + 遮罩名；点开 = STRM 提示 / 网盘直连·NAS 代理弹窗
 };
 
-// 倍速不跨会话保持：退出播放页再进、切下一集、重新播放、从头开始 —— 一律回到 1.0x。
-// 这与官方 APK 的 `VideoPlayEntity.speed` 不同，是刻意的：本实现的播放以一次 OpenFile
-// 为一个会话，重开即新会话，参数都从初始化值开始。
-// 跨会话保持要额外补发机制（UI 轮询 + 桥缓存 + 播放层 pending 三层），每层都有失效窗口 ——
-// 121 的「UI 2.0 / 声音 1.0」就是这么来的。
+// 倍速跨会话保持（对齐官方 `VideoPlayEntity.speed`，`KT.a`）：本地 `player_speed_<槽位>` 记忆，
+// 槽位 = play/info 的 parent_guid 非空取它（同季共享一条）、否则取 guid（电影等按条目）；
+// 直播（LiveChannel）不读不写不记忆，始终 1.0x（官方 `C0839bi.u()`）。
+// 恢复时机：play/info 回包后在 FinishStartWithPlayUrl 读记忆；OpenManagedPlayback 在
+// OpenAsync 之后补发 SetSpeed —— OpenFile 会把倍速清回 1.0，必须排在 DoOpen 之后，
+// 流未就绪时由 CVideoPlayer 的 m_pendingSpeed 在 CanSeek 打开后补发生效。
 
 // 官方 tab 文案里的倍速写法是 Java `Float.toString`：1.5 → "1.5"、2.0 → "2.0"、
 // 1.25 → "1.25"；1.0 时 tab 显示「倍速」（`TT.k()`）。列表项文案固定为
@@ -345,13 +346,15 @@ public:
     m_record = PlayRecordReport{};
     m_record.itemGuid = m_guid;
     m_reporter.Begin(m_guid);
-    // 抽屉与倍速：都随进页重置。倍速每次进来都是 1.0（重开 = 新会话，见文件头说明）。
+    // 抽屉随进页重置。倍速先置 1.0x，等 play/info 回包后按 (parent_guid, guid) 记忆恢复
+    // （见文件头说明与 LoadSpeedPreference）。
     m_subPress.Reset();
     m_drawerOpen = false;
     m_drawerH = 0.0f;
     m_drawerRemain = 0.0;
     m_drawerFocusPending = false;
     m_speed = 1.0f;
+    m_speedKey.clear();
     // 播放信息面板：官方是**全局**开关（`VideoGlobalEntity.isOpenPlayDetail`，缺省关），
     // 不是按片记忆 —— 打开过一次之后每次进播放页都会自动显示（直播除外，见 BuildTitleLines）。
     m_infoPanel = ReadBoolPref(ctx, "player_info_panel", false);
@@ -864,6 +867,9 @@ public:
     // 「选集」的唯一判据（官方 `C0839bi.s()`）：`parent_guid` 非空 → 季里的一集，
     // 补 tab、拉同季、默认抽屉页切「选集」。入口参数不参与，空值就是不显示。
     m_seasonGuid = url.parentGuid;
+    // 倍速记忆（官方 `KT.a` 载入实体）：拿到 play/info 才能按 parent_guid 决定槽位；
+    // 直播不记忆、强制 1.0x（官方 `C0839bi.u()` 的 LiveChannel 判定）。
+    LoadSpeedPreference(ctx);
     if (!m_seasonGuid.empty())
     {
       if (!m_epPrefRequested)
@@ -1500,6 +1506,10 @@ public:
       m_subtitle.EndPlayback();
       return false;
     }
+    // 倍速恢复（对齐官方 STATE_PREPARED 的应用时机）：必须等 OpenAsync 把 DoOpen 投到 worker
+    // 之后再发 —— OpenFile 会把倍速清回 1.0，提前发会被清掉；这条 SetSpeed 排在 DoOpen 之后，
+    // 流未就绪时记进 CVideoPlayer 的 m_pendingSpeed，CanSeek 打开后由 UpdatePlayState 补发。
+    if (std::abs(m_speed - 1.0f) > 0.001f) playback.SetSpeed(m_speed);
     MaybeResolveInitialSubtitle();
     PumpSubtitleActions();
     return true;
@@ -8150,15 +8160,85 @@ private:
     FnTv::Log("UI 播放：抽屉收起");
   }
 
+  // 倍速记忆（官方 `VideoPlayEntity.speed`，按 (parent_guid, guid) 记忆）：查询语义是
+  // `WHERE parentGuid = ? OR guid = ?`（parent_guid 空时只按 guid），命中同季已有一行 ——
+  // 所以同季共享一条、跨季各自一条。本地用 LocalState 键 `player_speed_<槽位>` 等价替代
+  // （与 `player_decode_<guid>` 同风格的本地偏好）。
+  static std::string SpeedItemKey(std::string const& guid) { return "player_speed_" + guid; }
+  static std::string SpeedSeasonKey(std::string const& parentGuid)
+  {
+    return "player_speed_" + parentGuid;
+  }
+
+  // 读记忆并确定写回槽位（`m_speedKey`）：先查季键（parent_guid 非空时），再查条目键；都没有
+  // 则缺省 1.0x，写回槽位按「季键优先」。只认 7 档，脏值按 1.0x。直播不记忆。
+  void LoadSpeedPreference(ScreenContext& ctx)
+  {
+    m_speed = 1.0f;
+    m_speedKey.clear();
+    if (m_playType == "LiveChannel" || m_guid.empty()) return;
+    auto& storage = ctx.services.Storage();
+    std::string stored;
+    const std::string itemKey = SpeedItemKey(m_guid);
+    if (!m_seasonGuid.empty())
+    {
+      const std::string seasonKey = SpeedSeasonKey(m_seasonGuid);
+      if (storage.GetString(seasonKey, stored))
+        m_speedKey = seasonKey;
+      else if (storage.GetString(itemKey, stored))
+        m_speedKey = itemKey;
+    }
+    else if (storage.GetString(itemKey, stored))
+    {
+      m_speedKey = itemKey;
+    }
+    if (!m_speedKey.empty())
+    {
+      float parsed = 1.0f;
+      try
+      {
+        parsed = std::stof(stored);
+      }
+      catch (...)
+      {
+        parsed = 1.0f;
+      }
+      for (float candidate : kSpeeds)
+        if (std::abs(candidate - parsed) < 0.001f)
+        {
+          m_speed = candidate;
+          break;
+        }
+    }
+    if (m_speedKey.empty())
+      m_speedKey = m_seasonGuid.empty() ? itemKey : SpeedSeasonKey(m_seasonGuid);
+    if (std::abs(m_speed - 1.0f) > 0.001f)
+      FnTv::Log("UI 播放：恢复倍速 %.2fx（%s）", static_cast<double>(m_speed), m_speedKey.c_str());
+  }
+
+  // 点档位即落盘：写回读取时确定的槽位（无记忆时按季键/条目键），与官方 `TrimPlayerView`
+  // 收 OT 事件后的 `KT.f(entity)`（insert/update）同语义。
+  void PersistSpeedPreference()
+  {
+    if (m_speedKey.empty()) return;
+    Host().Context().services.Storage().SetString(
+        m_speedKey, std::to_string(static_cast<double>(m_speed)));
+  }
+
   // 官方 `C1594kQ` case 10：点倍速项 → `C0839bi.w(speed)` → 桥 `SetSpeed` +
-  // tab 文案改成「1.5x」（`TT.k()`）。倍速只在本次会话内有效（重开回 1.0，见文件头的说明）。
+  // tab 文案改成「1.5x」（`TT.k()`）+ 记忆落盘（`KT.f(entity)`）。
+  // 直播频道直接忽略（官方 `TrimPlayerView` 收事件后按 `C0839bi.u()` 的 LiveChannel 早退）：
+  // 不热改、不落盘、tab 保持「倍速」。
   void SelectSpeed(int index)
   {
     if (index < 0 || index >= static_cast<int>(std::size(kSpeeds))) return;
+    if (m_playType == "LiveChannel") return;
     const float speed = kSpeeds[index];
     m_speed = speed;
     Host().Context().playback.SetSpeed(speed);
-    FnTv::Log("UI 播放：倍速 %.2fx", static_cast<double>(speed));
+    PersistSpeedPreference();
+    FnTv::Log("UI 播放：倍速 %.2fx（记忆槽=%s）", static_cast<double>(speed),
+              m_speedKey.empty() ? "-" : m_speedKey.c_str());
   }
 
   // 选集：官方 `ET.a().m(episode)` → 切集。走原地切集（`SwitchToEpisode`），
@@ -8340,24 +8420,11 @@ private:
 
   // 官方 `ET.a().m(episode)`：直接切下一集，走原地切集（`SwitchToEpisode`），不压新播放页
   // （官方 PlayerActivity 也不压新 Activity）。
-  // 「重新播放」「从头开始」不换 PlayerScreen 实例，不会走 OnEnter，所以要显式复位倍速；
-  // 「下一集」走原地切集同样不换实例，四条路径统一调这里。
-  // 先 SetSpeed(1.0) 再 Close/Open：开着的时候调能让播放层立刻降速，
-  // 关掉之后调只会落到 pending 上，等下次 OpenFile 后由 UpdatePlayState 补发（被 OpenFile
-  // 自身复位成 1.0 后这次补发是空操作）。
-  void ResetSpeedForReopen()
-  {
-    if (std::abs(m_speed - 1.0f) > 0.001f)
-      FnTv::Log("UI 播放：重开，倍速 %.2fx -> 1.00x", static_cast<double>(m_speed));
-    m_speed = 1.0f;
-    Host().Context().playback.SetSpeed(1.0f);
-  }
-
   // 所有「重开同一条流」的公共复位（评审 P1-4）：切档 / 转码切音轨 / 重播 / 从头开始
   // 四条路径各写一遍容易漏（片头片尾一次性开关就漏过）。统一收敛到这里：
   //   · 位置回到 keepMs（重开后的 seek 起点）；
   //   · 清 seek 气泡、会话态回 Opening；
-  //   · 倍速回 1.0（新会话）；
+  //   · 倍速保持当前值（官方 rePlay 不清 speed；重开后由 OpenManagedPlayback 补发）；
   //   · 片头片尾的「已提示 / 已按播完处理」一次性开关复位 —— 否则片尾附近切档后，
   //     重开的新会话里 `m_endSkipToasted` 仍为 true，片尾不再提示、也不再进结束页。
   void PrepareReopen(int64_t keepMs)
@@ -8373,7 +8440,6 @@ private:
     m_errorChooseQuality = false;
     m_errorQualityFocusPending = false;
     m_lastErrorCode = 0;
-    ResetSpeedForReopen();
     m_endSkipRemain = -1.0;
     m_endSkipToasted = false;
     m_endSkipCompleted = false;
@@ -8425,10 +8491,6 @@ private:
   // 调用方必须是本屏自己的动作（Frame 里的倒计时、焦点激活回调），不能在别的屏里调。
   void SwitchToEpisode(ScreenContext& ctx, ScreenParams params)
   {
-    // 倍速回 1.0x：换集 = 新会话。原来靠 Replace 建新实例（OnEnter 里 m_speed = 1.0f），
-    // 原地切集不建新实例，所以这里显式做一次。必须先 SetSpeed 再 Close：
-    // 开着的时候调能让播放层立刻降速；关掉之后调只会落到 pending 上。
-    ResetSpeedForReopen();
     // 焦点表先清掉：旧会话注册的项（结束页三个按钮、抽屉里的档位/选集网格）已经失效，
     // 留着会在下一帧 Layout 之前被按键激活到。`Navigation::Replace` 原先也做这一步。
     Host().Focus().Clear();
@@ -8495,10 +8557,9 @@ private:
     // 直接再 OpenFile 会覆盖可 join 的 std::thread 触发 std::terminate（issue #95 评论）。
     // 桥的 CloseFile 走 StopThread/join，把旧线程收干净；CThread::Create 也补了 join 兜底。
     Host().Context().playback.CloseAsync();
-    // 重试 = 新的一次 OpenFile，桥会把实际速度复位成 1.0x，UI 的倍速必须同步复位，
-    // 否则 tab 还显示 2.0x、声音却是 1.0x（代码评审 P1-1：这是第五条重开路径，
-    // 前四条都调了 ResetSpeedForReopen，只有它漏了）。
-    ResetSpeedForReopen();
+    // 重试走 StartPlayback → 新的 play/info → FinishStartWithPlayUrl 重新读倍速记忆
+    // （选过档位时已落盘），随后 OpenManagedPlayback 在 OpenAsync 后补发 SetSpeed，
+    // 所以这里不复位倍速。
     // 重试从 play/info 重新取地址，原会话无论是直连还是转码都不再成立。
     m_transcodeSession = false;
     m_record.playLink.clear();
@@ -8896,9 +8957,10 @@ private:
   std::map<std::string, EpPosterFailure> m_epPosterFailed;
   std::string m_drawerFocusId;                    // 抽屉内当前焦点的条目 id
   bool m_drawerFocusPending = false;  // 打开/切 tab 后把焦点送给抽屉内容
-  // 倍速（官方 7 档）与当前选中档。只在本次播放会话内有效：重开（退出再进 / 切集 /
-  // 重新播放 / 从头开始）一律回到 1.0x，不跨会话记忆（见文件头）。
+  // 倍速（官方 7 档）与当前选中档。跨会话记忆：槽位键 `player_speed_<parent_guid|guid>`
+  // （见 LoadSpeedPreference）；直播不记忆，始终 1.0x。
   float m_speed = 1.0f;
+  std::string m_speedKey;  // 当前记忆槽位（play/info 回包后由 LoadSpeedPreference 确定）
   // 「播放信息」只读浮层（官方 `lt_video_info`；没有转码统计接口，展示本地信息）。
   bool m_infoPanel = false;
   // issue #104：转码视频编码偏好（`pref_video_encoder`：空 = 自动 / "hevc" / "h264"）。

@@ -252,7 +252,26 @@ std::vector<ServerStore::Entry> ServerStore::Load() const
       Entry entry;
       const size_t bar = line.find('|');
       entry.host = bar == std::string::npos ? line : line.substr(0, bar);
-      entry.name = bar == std::string::npos ? std::string() : line.substr(bar + 1);
+      if (bar == std::string::npos)
+      {
+        entry.name.clear();
+      }
+      else
+      {
+        // 行格式：host|name 或 host|name|0（0 = mDNS 发现后保存，非手动添加）。
+        // 旧版本只写 host|name，读作手动添加（fromLocal 默认 true）。
+        const std::string tail = line.substr(bar + 1);
+        const size_t flag = tail.rfind('|');
+        if (flag != std::string::npos && tail.substr(flag + 1) == "0")
+        {
+          entry.name = tail.substr(0, flag);
+          entry.fromLocal = false;
+        }
+        else
+        {
+          entry.name = tail;
+        }
+      }
       entries.push_back(std::move(entry));
     }
     if (newline == std::string::npos)
@@ -262,7 +281,7 @@ std::vector<ServerStore::Entry> ServerStore::Load() const
   return entries;
 }
 
-void ServerStore::Add(std::string_view host, std::string_view name)
+void ServerStore::Add(std::string_view host, std::string_view name, bool fromLocal)
 {
   const std::string normalized = NormalizeHost(host);
   if (normalized.empty())
@@ -277,6 +296,7 @@ void ServerStore::Add(std::string_view host, std::string_view name)
   Entry entry;
   entry.host = normalized;
   entry.name = std::string(name);
+  entry.fromLocal = fromLocal;
   entries.insert(entries.begin(), std::move(entry));
   if (entries.size() > static_cast<size_t>(kMaxServers))
     entries.resize(kMaxServers);
@@ -306,6 +326,9 @@ void ServerStore::Save(std::vector<Entry> const& entries) const
     raw += entries[i].host;
     raw += '|';
     raw += entries[i].name;
+    // 手动添加保持旧格式（host|name）；非手动（mDNS 发现后保存）追加 |0。
+    if (!entries[i].fromLocal)
+      raw += "|0";
   }
   m_storage.SetString(kKeyKnownServers, raw);
 }

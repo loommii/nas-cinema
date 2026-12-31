@@ -360,7 +360,8 @@ namespace FnTv::KodiBridge
             // mutable：MediaInfo() 是 const 的读快照，也要用 try_lock 避开 Open/Close。
             mutable std::mutex m_renderMutex;
             std::atomic<bool> m_canRender{false};
-            // 用户选择的倍速（1.0 = 原速）。只在 SetSpeed 里更新，Resume 用它恢复：
+            // 用户选择的倍速（1.0 = 原速）。只在 UI 线程写：OpenAsync 开新会话时复位、
+            // SetSpeed 选档时更新；worker 的 Resume 只读它做暂停恢复：
             // CVideoPlayer::Pause() 是「暂停/1x 切换」，暂停再恢复会丢倍速。
             std::atomic<float> m_userSpeed{1.0f};
             // 系统暂停（窗口失活）是否记了这一笔。只在 worker 上读写 —— 判断「是否真的在播」
@@ -1009,6 +1010,12 @@ namespace FnTv::KodiBridge
 
             SetState(PlaybackState::Opening);
 
+            // 新会话的 m_userSpeed 复位必须在 UI 线程、投递 DoOpen 之前完成：
+            // 调用方在 OpenAsync 返回后会立刻 SetSpeed 下发恢复的倍速（同一条 UI 线程写
+            // m_userSpeed），若复位留在 worker 的 DoOpen 里，worker 可能晚于那次写入把它
+            // 清回 1.0，随后 Resume() 读到的就是 1.0x（暂停恢复掉速）。
+            m_userSpeed.store(1.0f);
+
             // 投到 worker：OpenFile 是阻塞的（解封装 + 探测 + 起播同步，可能几百 ms）。
             Post([this, playbackSession, url, startMs, subtitleMode, subtitleStream, audioStream] {
                 DoOpen(playbackSession, url, startMs, subtitleMode, subtitleStream, audioStream);
@@ -1033,11 +1040,9 @@ namespace FnTv::KodiBridge
             // 先固定本次播放器代号：旧播放线程的迟到 AVStarted 仍带旧代号，UI 会丢弃。
             m_playerSession.store(sessionId);
 
-            // 每次 Open 都是新会话：倍速回到 1.0x，系统暂停记账一并清掉（上一部片的
-            // 后台暂停不能算到下一部头上）。
-            // m_userSpeed 是「本次会话内用户选的倍速」，Resume() 用它做暂停恢复；
-            // 它不跨 OpenFile 生命周期——重开（退出再进 / 切集 / 重新播放）一律重置。
-            m_userSpeed.store(1.0f);
+            // 每次 Open 都是新会话：系统暂停记账清掉（上一部片的后台暂停不能算到
+            // 下一部头上）。m_userSpeed 的复位不在这里 —— 它在 OpenAsync（UI 线程、
+            // 投递 DoOpen 之前）完成，否则会与调用方返回后立刻下发的 SetSpeed 竞态。
             m_backgroundPaused.store(false);
             // 画面比例同理：`CVideoSettings` 是进程级的，上一部片留下的 Custom zoom
             // 不能带进新片 —— 打开后按本片宽高比与当前设定值重新应用一次。

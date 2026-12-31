@@ -77,13 +77,7 @@ void SplitHostPort(std::string_view hostWithoutScheme, std::string& host, uint16
 
 std::string JoinHostPort(std::string_view host, uint16_t port)
 {
-  std::string out = StripScheme(host);
-  if (port != 0)
-  {
-    out += ':';
-    out += std::to_string(port);
-  }
-  return out;
+  return ui::JoinHostPortText(host, port);
 }
 
 namespace
@@ -130,6 +124,7 @@ public:
       ui::ServerEntry server;
       SplitHostPort(entry.host, server.host, server.port);
       server.name = entry.name;
+      server.fromLocal = entry.fromLocal;
       out.push_back(std::move(server));
     }
     return out;
@@ -137,7 +132,7 @@ public:
 
   void Add(ui::ServerEntry const& entry) override
   {
-    m_store.Add(JoinHostPort(entry.host, entry.port), entry.name);
+    m_store.Add(JoinHostPort(entry.host, entry.port), entry.name, entry.fromLocal);
   }
 
   void Remove(std::string const& host) override
