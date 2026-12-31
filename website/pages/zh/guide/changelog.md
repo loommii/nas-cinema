@@ -17,8 +17,6 @@ NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方�
 
 播放倍速现在会按影片和剧集记忆：调好倍速后，退出再进、切到同一季的下一集、切换清晰度或出错重试，都会保持原来的倍速；直播频道始终按原速播放，不记忆倍速。
 
-升级：直接从 1.8.0.0 安装即可，不用卸载，服务器和账号都会保留。
-
 ## v1.8.0.0 {#v1-8-0-0}
 
 *2026-12-31* · [下载 NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)

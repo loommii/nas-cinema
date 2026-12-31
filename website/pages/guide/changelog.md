@@ -17,8 +17,6 @@ The server picker now finds your fnOS media servers on the same local network au
 
 Playback speed is now remembered per movie or series: once you pick a speed, reopening the video, moving to another episode in the same season, switching quality, or retrying after an error keeps your choice. Live channels always play at normal speed and do not remember a speed.
 
-Upgrade: install directly from 1.8.0.0 — no uninstall needed, servers and accounts are kept.
-
 ## v1.8.0.0 {#v1-8-0-0}
 
 *2026-12-31* · [Download NasCinema-1.8.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.8.0.0/NasCinema-1.8.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.8.0.0)
