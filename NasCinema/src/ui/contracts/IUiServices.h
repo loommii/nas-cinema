@@ -151,9 +151,13 @@ class IServerDiscovery
 {
 public:
   virtual ~IServerDiscovery() = default;
-  // mDNS `_trim_media._tcp.local`（对齐 C# 版 ServerDiscovery.cs:37-39），工作线程回调
+  // mDNS `_trim_media._tcp.local`（issue #133）：官方 APK 用 NsdManager.discoverServices，
+  // 但 UWP 的 DnssdServiceWatcher 官方标注不支持，这里自建 UDP 报文，工作线程回调。
   using Callback = std::function<void(std::vector<DiscoveredServer>)>;
   virtual void DiscoverAsync(int timeoutMs, Callback cb) = 0;
+  // 追加（additive）：页面离开时立即停掉正在进行的扫描（关 socket，取消后不再回调）。
+  // 每轮扫描使用独立取消状态，取消后再次 DiscoverAsync 不会复活旧扫描；默认空实现，旧实现/mock 不需要改。
+  virtual void Cancel() {}
 };
 
 // ---------------- 聚合入口 ----------------

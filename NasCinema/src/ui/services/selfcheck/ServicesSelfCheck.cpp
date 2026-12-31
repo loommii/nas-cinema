@@ -677,6 +677,26 @@ void TestStores()
   session.UpdateToken("token-2");
   Check(session.Token() == "token-2", "UpdateToken");
 
+  // ServerStore：fromLocal 持久化（手动添加保持旧格式、发现后保存追加 |0）+ 旧格式兼容。
+  {
+    ui::services::ServerStore store(storage);
+    store.Add("http://192.168.1.20:8005", "fnv", false);
+    store.Add("http://192.168.1.21:5667", "手动", true);
+    auto entries = store.Load();
+    Check(entries.size() == 2 && entries[0].fromLocal && entries[0].name == "手动" &&
+              !entries[1].fromLocal && entries[1].name == "fnv",
+          "ServerStore 持久化 fromLocal（新条目插最前：手动=1 / 发现=0）");
+    storage.SetString(ui::services::kKeyKnownServers, "192.168.1.30:5667|老服务器");
+    entries = store.Load();
+    Check(entries.size() == 1 && entries[0].fromLocal && entries[0].name == "老服务器",
+          "旧格式 host|name 按手动添加读");
+    Check(ui::services::JoinHostPort("http://192.168.1.10:45346", 45346) ==
+              "192.168.1.10:45346",
+          "JoinHostPort：host 已带端口不再重复拼");
+    Check(ui::services::JoinHostPort("192.168.1.10", 45346) == "192.168.1.10:45346",
+          "JoinHostPort：裸 host 拼上端口");
+  }
+
 }
 
 // ---------------- 8) IVodApi（假传输层） ----------------
@@ -2186,8 +2206,9 @@ void TestMdns()
   const auto query = ui::services::BuildMdnsPtrQuery();
   Check(query.size() > 12, "PTR 查询非空", std::to_string(query.size()));
   Check(query[4] == 0 && query[5] == 1, "QDCOUNT=1");
-  Check(query.back() == 1 && query[query.size() - 2] == 0 && query[query.size() - 3] == 12,
-        "TYPE=PTR / CLASS=IN");
+  Check(query[query.size() - 4] == 0 && query[query.size() - 3] == 12, "TYPE=PTR");
+  Check(query[query.size() - 2] == 0x80 && query.back() == 1,
+        "QCLASS=0x8001（IN + QU：要求单播回源端口）");
 
   // 合成一个响应：1 个问题（提供可被压缩指针引用的服务名）+ PTR/SRV/A 三条应答。
   std::vector<uint8_t> packet(12, 0);
@@ -2279,6 +2300,159 @@ void TestMdns()
     Check(servers[0].name == "fnOS", "服务名 Base64 解码", servers[0].name);
     Check(servers[0].host == "192.168.1.10", "A 记录 IPv4（压缩指针）", servers[0].host);
     Check(servers[0].port == 45346, "SRV 端口", std::to_string(servers[0].port));
+  }
+
+  // 解名兜底：合法 Base64 解码、非法/控制字符/空返回空串（页面显示「未命名服务器」）。
+  Check(ui::services::DecodeMdnsServerName("Zm52._trim_media._tcp.local") == "fnv",
+        "Base64 解码 fnv");
+  Check(ui::services::DecodeMdnsServerName("!!!._trim_media._tcp.local").empty(),
+        "非法 Base64 → 空串");
+  Check(ui::services::DecodeMdnsServerName("AQI=._trim_media._tcp.local").empty(),
+        "控制字符 → 空串");
+  Check(ui::services::DecodeMdnsServerName("").empty(), "空实例名 → 空串");
+
+  // host:port 统一拼接（IVodApi.h）：保留 SRV 端口、已带端口不重复拼。
+  Check(ui::JoinHostPortText("192.168.1.20", 8005) == "192.168.1.20:8005",
+        "JoinHostPortText：带 SRV 端口");
+  Check(ui::JoinHostPortText("192.168.1.20", 0) == "192.168.1.20",
+        "JoinHostPortText：port=0 不加冒号");
+  Check(ui::JoinHostPortText("", 8005).empty(), "JoinHostPortText：空 host 返回空");
+
+  // 多实例 / TXT 忽略 / 缺 A 跳过 / 同名不同端口保留 / 解名失败留空名。
+  {
+    std::vector<uint8_t> p2(12, 0);
+    p2[7] = 10; // ANCOUNT=10
+    auto w16 = [&p2](int v) {
+      p2.push_back(static_cast<uint8_t>(v >> 8));
+      p2.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto w32 = [&p2](uint32_t v) {
+      p2.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+      p2.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+      p2.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+      p2.push_back(static_cast<uint8_t>(v & 0xFF));
+    };
+    auto wname = [&p2](std::string const& name) {
+      size_t start = 0;
+      while (start <= name.size())
+      {
+        const size_t dot = name.find('.', start);
+        const std::string label = name.substr(
+            start, dot == std::string::npos ? std::string::npos : dot - start);
+        p2.push_back(static_cast<uint8_t>(label.size()));
+        p2.insert(p2.end(), label.begin(), label.end());
+        if (dot == std::string::npos)
+          break;
+        start = dot + 1;
+      }
+      p2.push_back(0);
+    };
+    auto beginRec = [&](std::string const& owner, int type) {
+      wname(owner);
+      w16(type);
+      w16(1);
+      w32(120);
+      const size_t at = p2.size();
+      w16(0);
+      return at;
+    };
+    auto endRec = [&p2](size_t at) {
+      const size_t len = p2.size() - (at + 2);
+      p2[at] = static_cast<uint8_t>(len >> 8);
+      p2[at + 1] = static_cast<uint8_t>(len & 0xFF);
+    };
+    const std::string svc = "_trim_media._tcp.local";
+    const std::string instA = "Zm52._trim_media._tcp.local";   // fnv
+    const std::string instB = "!!!._trim_media._tcp.local";    // 非法 Base64
+    const std::string instC = "Zm9v._trim_media._tcp.local";   // foo，缺 A
+    {
+      size_t at = beginRec(svc, 12);
+      wname(instA);
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(instA, 33);
+      w16(0);
+      w16(0);
+      w16(8005);
+      wname("nas-a.local");
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(instA, 16); // TXT（应被忽略）
+      p2.push_back(3);
+      p2.push_back('a');
+      p2.push_back('=');
+      p2.push_back('b');
+      endRec(at);
+    }
+    {
+      size_t at = beginRec("nas-a.local", 1);
+      p2.push_back(192);
+      p2.push_back(168);
+      p2.push_back(1);
+      p2.push_back(20);
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(svc, 12);
+      wname(instB);
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(instB, 33);
+      w16(0);
+      w16(0);
+      w16(45346);
+      wname("nas-b.local");
+      endRec(at);
+    }
+    {
+      size_t at = beginRec("nas-b.local", 1);
+      p2.push_back(192);
+      p2.push_back(168);
+      p2.push_back(1);
+      p2.push_back(21);
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(svc, 12);
+      wname(instC);
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(instC, 33);
+      w16(0);
+      w16(0);
+      w16(1234);
+      wname("nas-c.local");
+      endRec(at);
+    }
+    {
+      size_t at = beginRec(instA, 33); // 同名第二个端口
+      w16(0);
+      w16(0);
+      w16(8006);
+      wname("nas-a.local");
+      endRec(at);
+    }
+    const std::string v2(reinterpret_cast<const char*>(p2.data()), p2.size());
+    auto multi = ui::services::ParseMdnsResponse(v2);
+    Check(multi.size() == 3, "多实例/TXT/缺A/同名不同端口 → 3 台",
+          std::to_string(multi.size()));
+    auto find = [&multi](std::string const& host, uint16_t port) -> ui::DiscoveredServer const* {
+      for (auto const& s : multi)
+        if (s.host == host && s.port == port)
+          return &s;
+      return nullptr;
+    };
+    const auto* a1 = find("192.168.1.20", 8005);
+    const auto* a2 = find("192.168.1.20", 8006);
+    const auto* b1 = find("192.168.1.21", 45346);
+    Check(a1 && a1->name == "fnv", "实例 A 8005 解名 fnv");
+    Check(a2 && a2->name == "fnv", "同名不同端口 8006 保留");
+    Check(b1 && b1->name.empty(), "非法 Base64 实例保留且名字为空");
+    Check(find("192.168.1.22", 1234) == nullptr, "缺 A 记录的实例被跳过");
   }
 
   Check(ui::services::ParseMdnsResponse("").empty(), "空报文返回空");

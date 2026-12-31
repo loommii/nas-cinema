@@ -89,6 +89,8 @@ public:
   {
     std::string host;
     std::string name;
+    // 手动添加（true）还是 mDNS 发现后保存（false）。旧存储行没有该字段，按 true 读。
+    bool fromLocal = true;
 
     std::string Display() const { return name.empty() ? host : name; }
   };
@@ -97,7 +99,7 @@ public:
 
   std::vector<Entry> Load() const;
   // host 会先 NormalizeHost；同 host（忽略大小写）先删后插到最前；最多 8 条。
-  void Add(std::string_view host, std::string_view name);
+  void Add(std::string_view host, std::string_view name, bool fromLocal = true);
   // 契约 IServerBook::Remove 需要；C# 版没有删除入口，这里只删本地列表（不影响登录态）。
   void Remove(std::string_view host);
 

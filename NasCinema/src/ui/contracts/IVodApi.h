@@ -106,6 +106,34 @@ inline bool SameHost(std::string_view a, std::string_view b)
   return true;
 }
 
+// host[:port] 拼接的唯一实现（屏层与 services 共用，避免各写一份分叉）：
+// 先规范化去 scheme/尾斜杠；空 host 或 port=0 原样返回；host 已带数字端口时不重复拼
+// （否则 ServerAdd 传来的 http://ip:port 会变成 ip:port:port）。
+inline std::string JoinHostPortText(std::string_view host, uint16_t port)
+{
+  std::string out = NormalizeHostText(host);
+  if (out.empty() || port == 0)
+    return out;
+  const size_t colon = out.rfind(':');
+  if (colon != std::string::npos && colon + 1 < out.size())
+  {
+    bool digits = true;
+    for (size_t i = colon + 1; i < out.size(); ++i)
+    {
+      if (!std::isdigit(static_cast<unsigned char>(out[i])))
+      {
+        digits = false;
+        break;
+      }
+    }
+    if (digits)
+      return out;
+  }
+  out += ':';
+  out += std::to_string(port);
+  return out;
+}
+
 // ---------------- 条目查询的封闭类型 ----------------
 // 值来自官方 `ItemTags.type` / `MediaAlbumModel.category`。查询侧用枚举，屏不用自己拼
 // "TV"/"LiveChannel" 这类大小写敏感的字符串；服务端响应里的 `MediaItem.type` 仍是字符串
@@ -941,6 +969,9 @@ struct ServerEntry
   std::string host;
   uint16_t port = 0;
   std::string user;
+  // 追加（issue #133）：手动添加（true）还是 mDNS 发现后保存（false）。
+  // 对齐官方 VIDEO_SERVER_KEY.isFromLocal：选择服务器页只预填手动添加项，卡片角标也只给它们。
+  bool fromLocal = true;
 };
 
 class IServerBook

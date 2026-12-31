@@ -113,8 +113,8 @@ std::vector<uint8_t> BuildMdnsPtrQuery(std::string_view serviceType)
   packet[4] = 0;
   packet[5] = 1; // QDCOUNT = 1
   WriteName(packet, serviceType);
-  WriteU16(packet, 12); // TYPE = PTR
-  WriteU16(packet, 1);  // CLASS = IN
+  WriteU16(packet, 12);     // TYPE = PTR
+  WriteU16(packet, 0x8001); // CLASS = IN + QU（要求单播应答回源端口）
   return packet;
 }
 
@@ -224,9 +224,9 @@ std::string DecodeMdnsServerName(std::string_view serviceName)
   const std::string raw(serviceName.substr(0, dot));
   std::string decoded;
   if (!Base64Decode(raw, decoded) || decoded.empty())
-    return std::string(serviceName);
+    return std::string();
   if (!IsValidUtf8(decoded) || ContainsControlChar(decoded))
-    return std::string(serviceName);
+    return std::string();
   return decoded;
 }
 

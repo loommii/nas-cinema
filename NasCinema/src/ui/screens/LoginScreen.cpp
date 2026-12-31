@@ -94,8 +94,8 @@ public:
       // ConnectDeviceActivity）；校验屏压在登录页上，失效/取消仍可回到登录流程。
       if (BeginServerCredentialCheck(Host(), pending))
         return;
-      SetHost(ctx, pending.host);
-      if (!pending.name.empty()) m_serverName = pending.name;
+      // 来源屏（服务器列表/添加服务器）已带 /sys/config 校验过的名字，SetHost 不再重复请求。
+      SetHost(ctx, pending.host, pending.name);
     }
 
     if (m_needServerList)
@@ -288,29 +288,32 @@ private:
 
   bool CaretVisible() const { return m_blink < 0.5; }
 
-  void SetHost(ScreenContext& ctx, std::string host)
+  void SetHost(ScreenContext& ctx, std::string host, std::string knownName = {})
   {
     host = NormalizeScreenHost(std::move(host));
     if (host.empty()) return;
     m_host = std::move(host);
     m_needServerList = false;
     m_initialFocus = "login-tab-qr";
-    m_serverName.clear();
+    m_serverName = std::move(knownName);
     m_qrState = QrState::Idle;
 
-    auto token = m_token;
-    const unsigned epoch = m_epoch;
-    MessageQueue* queue = &Host().Messages();
-    const std::string requestHost = m_host;
-    ctx.vod.GetServerConfigAsync(requestHost, [this, queue, token, epoch, requestHost](
-                                                  ApiResult result, std::string name) {
-      queue->Post(0, [this, token, epoch, requestHost, result, name = std::move(name)]() {
-        if (!token->alive || epoch != m_epoch || requestHost != m_host) return;
-        if (result.transportOk && result.code == 0 && !name.empty()) m_serverName = name;
+    if (m_serverName.empty())
+    {
+      auto token = m_token;
+      const unsigned epoch = m_epoch;
+      MessageQueue* queue = &Host().Messages();
+      const std::string requestHost = m_host;
+      ctx.vod.GetServerConfigAsync(requestHost, [this, queue, token, epoch, requestHost](
+                                                    ApiResult result, std::string name) {
+        queue->Post(0, [this, token, epoch, requestHost, result, name = std::move(name)]() {
+          if (!token->alive || epoch != m_epoch || requestHost != m_host) return;
+          if (result.transportOk && result.code == 0 && !name.empty()) m_serverName = name;
+        });
       });
-    });
+    }
 
-    FnTv::Log("UI 登录：服务器 %s", m_host.c_str());
+    FnTv::Log("UI 登录：服务器 %s（%s）", m_host.c_str(), m_serverName.c_str());
     StartQr(ctx);
   }
 

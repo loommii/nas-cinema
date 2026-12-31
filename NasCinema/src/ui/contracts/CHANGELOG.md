@@ -3,6 +3,25 @@
 > 只追加。每次改动接口都必须在此记一条：改了什么、为什么、对实现方的影响。
 > 契约规则见 `NasCinema/src/kodi/contracts/README.md`（与 UI 契约同一套纪律）。
 
+- **2026-12-31（PR #135 评审修复）`IVodApi.h` 新增 inline `JoinHostPortText`；`IServerDiscovery::Cancel()` 语义收敛**
+  - `IVodApi.h` 在 `NormalizeHostText` 旁新增 `JoinHostPortText(host, port)`：统一去 scheme/尾斜杠、
+    host 已带数字端口不重复拼、空 host / port=0 原样返回；`ui/screens/ServerListScreen.cpp` 与
+    `ui/services/SessionFacade.cpp`（`JoinHostPort`）改用它；删除无生产调用的 `ui/services/Mdns.h`
+    `FormatMdnsHostPort` 及对应自测断言。
+  - `IServerDiscovery::Cancel()` 按契约落实：`ui/services/ServerDiscoveryUwp.cpp` 每轮扫描使用独立
+    取消令牌，取消后跳过回调，旧扫描不会被下一轮 `DiscoverAsync` 复位复活。
+
+- **2026-12-31（局域网自动发现收尾，issue #133）`IServerDiscovery` 追加 `Cancel()`、`ServerEntry` 追加 `fromLocal`（additive）**
+  - `IUiServices.h` 的 `IServerDiscovery` 新增 `virtual void Cancel() {}`（默认空实现）：
+    `ServerListScreen::OnLeave` 调它立即停掉正在进行的 mDNS 扫描（关 socket，迟到回调不再落地）。
+    实现方：`ui/services/ServerDiscoveryUwp.cpp`（置取消位、唤醒等待循环）；mock 不需要改。
+  - `IVodApi.h` 的 `ServerEntry` 追加 `bool fromLocal = true`（对齐官方 `isFromLocal`）：
+    列表页只预填手动添加的历史服务器（发现后保存的不预填）、卡片显示「手动添加」角标。
+    实现方：`ui/services/Stores.{h,cpp}`（`ServerStore` 行尾追加 `|0` 表示非手动，旧格式按手动读）、
+    `ui/services/SessionFacade.cpp`（`ServerBookImpl` 透传 `fromLocal`；`JoinHostPort` 已带端口时不再重复拼）、
+    `ui/screens/ServerListScreen.cpp`（预填过滤/发现落库 `fromLocal=false`/角标）、
+    `ui/selfcheck/screens/ScreensSelfCheck.cpp`（FakeServerBook 补字段与按 host:port 去重）。
+
 - **2026-12-30（播放页设置「高级」可做部分，issue #130）`IPlaybackBridge` 追加声道/图像显示两个纯虚接口**
   - `IPlaybackBridge.h` 新增 `SetAudioChannelMode(int officialValue)`（0 立体声强制 2ch / 1 环绕声跟随设备）
     与 `SetVideoDisplayMode(int officialValue)`（0 自动 / 1 SDR / 2 HDR；3 杜比视界按 0 处理）。

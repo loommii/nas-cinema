@@ -6,8 +6,18 @@ Release notes for every version of NAS Cinema. Sideload packages can be download
 
 ## Current versions {#current-versions}
 
-- **Microsoft Store**: v1.2.4.0 (available); v1.8.0.0 has been submitted to Microsoft and the Store will update automatically once it passes
-- **Open source / sideload**: v1.8.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+- **Microsoft Store**: v1.8.0.0 (available)
+- **Open source / sideload**: v1.9.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+
+## v1.9.0.0 {#v1-9-0-0}
+
+*2026-12-31* · [Download NasCinema-1.9.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.9.0.0/NasCinema-1.9.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.9.0.0)
+
+The server picker now finds your fnOS media servers on the same local network automatically, so your NAS shows up as soon as you open the page — just select it and sign in instead of typing the address by hand. A spinner appears next to the title while scanning, manually added servers carry a "手动添加" tag in the corner, and tapping a server checks the connection first: if it cannot connect, you stay on the page with a message.
+
+Playback speed is now remembered per movie or series: once you pick a speed, reopening the video, moving to another episode in the same season, switching quality, or retrying after an error keeps your choice. Live channels always play at normal speed and do not remember a speed.
+
+Upgrade: install directly from 1.8.0.0 — no uninstall needed, servers and accounts are kept.
 
 ## v1.8.0.0 {#v1-8-0-0}
 
@@ -19,7 +29,7 @@ Audio channel offers Stereo and Surround: Stereo mixes multichannel sources down
 
 Video display offers Auto, SDR and HDR: SDR always outputs SDR and tone-maps HDR sources; Auto and HDR play HDR10 sources in HDR10 when your display supports it and fall back to SDR otherwise. Changing either option resumes from where you are — no need to find your spot again — and the choice is saved globally for all videos. The unsupported Audio passthrough and Dolby Vision entries are greyed out and cannot be selected.
 
-NAS Cinema is also now available on the Microsoft Store, so Xbox users can search for "NAS 影院" in the console store and install it without enabling developer mode. The Store currently offers v1.2.4.0; v1.8.0.0 has been submitted to Microsoft and the Store will update automatically once it passes — to try the 1.8.0 features now, download the sideload package below.
+NAS Cinema is also now available on the Microsoft Store, so Xbox users can search for "NAS 影院" in the console store and install it without enabling developer mode. The Store has now updated to v1.8.0.0 — you can also download the sideload package below.
 
 Upgrade: install directly from 1.7.5.0 — no uninstall needed, servers and accounts are kept.
 
