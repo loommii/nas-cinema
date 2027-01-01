@@ -305,11 +305,16 @@ void ServerStore::Add(std::string_view host, std::string_view name, bool fromLoc
 
 void ServerStore::Remove(std::string_view host)
 {
+  // 落盘条目是 Add 归一化后的完整地址（含 http:// 前缀）；调用方给的常是裸 host:port
+  // （IServerBook::Remove 契约），两边都归一化后再比，否则永远删不掉。
+  const std::string normalized = NormalizeHost(host);
+  if (normalized.empty())
+    return;
   auto entries = Load();
   const auto before = entries.size();
   entries.erase(std::remove_if(entries.begin(), entries.end(),
                                [&](Entry const& entry) {
-                                 return EqualsIgnoreCase(entry.host, host);
+                                 return EqualsIgnoreCase(NormalizeHost(entry.host), normalized);
                                }),
                 entries.end());
   if (entries.size() != before)

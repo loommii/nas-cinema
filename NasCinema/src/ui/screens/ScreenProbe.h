@@ -92,6 +92,12 @@ public:
   virtual std::string DebugState() const { return {}; }
   // 自测专用：注入键盘遮挡区顶边（设计画布单位），验证屏的让位坐标计算。
   virtual void DebugInjectOccluded(float topY) { (void)topY; }
+  // 自测专用：模拟 #60 E1 从列表直接请求移除确认（转发屏的正式公开入口 RequestRemoveServer）。
+  virtual bool DebugRequestRemoveServer(size_t index)
+  {
+    (void)index;
+    return false;
+  }
 };
 
 } // namespace ui::screens

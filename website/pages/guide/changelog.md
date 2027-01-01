@@ -7,7 +7,17 @@ Release notes for every version of NAS Cinema. Sideload packages can be download
 ## Current versions {#current-versions}
 
 - **Microsoft Store**: v1.8.0.0 (available)
-- **Open source / sideload**: v1.9.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+- **Open source / sideload**: v1.9.1.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+
+## v1.9.1.0 {#v1-9-1-0}
+
+*2027-01-01* · [Download NasCinema-1.9.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.9.1.0/NasCinema-1.9.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.9.1.0)
+
+When a server fails to connect, a connection-failed dialog now appears: choose OK to stay on the server list, or choose Remove Server to delete a manually added server (you will be asked to confirm first).
+
+Fixed a bug where removing a manually added server could leave it in the list. While a connection check is still in progress, the app now tells you to wait instead of letting you open the add-server page mid-check.
+
+Upgrade: install directly from 1.9.0.0 — no uninstall needed, servers and accounts are kept.
 
 ## v1.9.0.0 {#v1-9-0-0}
 

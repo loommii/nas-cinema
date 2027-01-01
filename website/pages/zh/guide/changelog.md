@@ -7,7 +7,17 @@ NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方�
 ## 当前版本 {#current-versions}
 
 - **微软商店**：v1.8.0.0（已上架）
-- **开源 / 侧载版**：v1.9.0.0（[GitHub Releases](https://github.com/loommii/nas-cinema/releases) 已发布）
+- **开源 / 侧载版**：v1.9.1.0（[GitHub Releases](https://github.com/loommii/nas-cinema/releases) 已发布）
+
+## v1.9.1.0 {#v1-9-1-0}
+
+*2027-01-01* · [下载 NasCinema-1.9.1.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v1.9.1.0/NasCinema-1.9.1.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v1.9.1.0)
+
+点击服务器连接失败时，现在会弹出「连接失败」窗口：选「确定」留在服务器列表，手动添加过的服务器还可以点「移除服务器」删掉它（移除前会再确认一次）。
+
+修复了移除手动添加的服务器后列表里仍然残留的问题；连接校验还没结束时，也会提示正在连接，避免在等待时误进添加服务器页面。
+
+升级：直接从 1.9.0.0 安装即可，不用卸载，服务器和账号都会保留。
 
 ## v1.9.0.0 {#v1-9-0-0}
 

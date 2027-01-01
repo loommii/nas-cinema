@@ -695,6 +695,37 @@ void TestStores()
           "JoinHostPort：host 已带端口不再重复拼");
     Check(ui::services::JoinHostPort("192.168.1.10", 45346) == "192.168.1.10:45346",
           "JoinHostPort：裸 host 拼上端口");
+
+    // issue #134：IServerBook::Remove 传裸 host:port，落盘条目带 scheme，必须归一化后比较。
+    storage.SetString(ui::services::kKeyKnownServers,
+                      "http://192.168.1.40:5667|带协议\n192.168.1.41:5667|裸地址");
+    store.Remove("192.168.1.40:5667");
+    entries = store.Load();
+    Check(entries.size() == 1 && entries[0].name == "裸地址",
+          "ServerStore::Remove 归一化 host：裸 host:port 能删掉带 http:// 的条目");
+    store.Remove("192.168.1.41:5667");
+    Check(store.Load().empty(), "ServerStore::Remove 裸地址旧条目也能删");
+  }
+
+  // issue #137 P3：真实 IServerBook::Remove（ServerBookImpl）→ SplitHostPort → ServerStore::Remove 串联。
+  {
+    MemoryStorage bookStorage;
+    TestServices bookServices(bookStorage);
+    bookStorage.SetString(ui::services::kKeyKnownServers,
+                          "http://192.168.1.60:5667|甲\nhttp://192.168.1.61:8005|乙");
+    auto book = ui::CreateServerBook(bookServices);
+    Check(book != nullptr && book->List().size() == 2,
+          "ServerBook 链路：初始读出 2 台带 scheme 落盘条目");
+    // ServerListScreen::ConfirmRemoveServer 传给 IServerBook::Remove 的是裸 host:port。
+    book->Remove("192.168.1.60:5667");
+    Check(book->List().size() == 1 && book->List()[0].host == "192.168.1.61" &&
+              book->List()[0].port == 8005,
+          "ServerBook::Remove 裸 host:port 经 SplitHostPort/JoinHostPort 删掉目标条目");
+    Check(ui::services::ServerStore(bookStorage).Load().size() == 1,
+          "ServerBook::Remove 已同步落盘到 ServerStore");
+    book->Remove("http://192.168.1.61:8005");
+    Check(book->List().empty() && ui::services::ServerStore(bookStorage).Load().empty(),
+          "ServerBook::Remove 带 scheme 地址同样可删并清空落盘");
   }
 
 }
