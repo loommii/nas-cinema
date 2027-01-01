@@ -80,6 +80,12 @@ int g_failures = 0;
 bool g_failNextVod = false;
 // issue #61：status/check 夹具（0=valid，1=valid=false，2=transport 失败，3=code=-2）与调用记录。
 int g_checkTokenMode = 0;
+// issue #134：/sys/config 夹具（0=成功，1=业务失败 code=5000，2=transport 失败）。
+int g_serverConfigMode = 0;
+// issue #137：挂起 /sys/config 回调，模拟网络延迟若干秒后才落地。
+bool g_serverConfigHold = false;
+std::function<void()> g_serverConfigPending;
+std::vector<std::string> g_serverConfigHosts;
 struct CheckTokenCall
 {
   std::string host;
@@ -913,7 +919,7 @@ public:
   {
     for (auto it = m_entries.begin(); it != m_entries.end(); ++it)
     {
-      if (it->host == host)
+      if (SameHost(ui::JoinHostPortText(it->host, it->port), host))
       {
         m_entries.erase(it);
         return;
@@ -2046,10 +2052,37 @@ public:
     result.code = 0;
     if (cb) cb(result);
   }
-  void GetServerConfigAsync(std::string const&,
+  void GetServerConfigAsync(std::string const& host,
                             std::function<void(ApiResult, std::string)> cb) override
   {
-    if (cb) cb(ApiResult{true, 0, {}, false}, "测试服务器");
+    g_serverConfigHosts.push_back(host);
+    if (!cb) return;
+    if (g_serverConfigHold)
+    {
+      const int mode = g_serverConfigMode;
+      g_serverConfigPending = [cb = std::move(cb), mode]() mutable {
+        if (mode == 1)
+          cb(ApiResult{true, 5000, "invalid sign", false}, "");
+        else if (mode == 2)
+          cb(ApiResult{false, -1, "连接失败", false}, "");
+        else
+          cb(ApiResult{true, 0, {}, false}, "测试服务器");
+      };
+      return;
+    }
+    if (g_serverConfigMode == 1)
+    {
+      // 业务失败：HTTP 200 + code!=0（服务端断网/网关抖动样例）。
+      cb(ApiResult{true, 5000, "invalid sign", false}, "");
+      return;
+    }
+    if (g_serverConfigMode == 2)
+    {
+      // 传输失败：连不上服务器（黑洞端口/超时）。
+      cb(ApiResult{false, -1, "连接失败", false}, "");
+      return;
+    }
+    cb(ApiResult{true, 0, {}, false}, "测试服务器");
   }
   void GetFavoriteSumAsync(std::function<void(ApiResult, int)> cb) override
   {
@@ -2814,8 +2847,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.9.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.9.0.0"; }
+  // 值与清单当前版本一致（1.9.1.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "1.9.1.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -3217,6 +3250,419 @@ int main()
             listState.find("stub-history:5667") == listState.rfind("stub-history:5667"),
         "与 ServerStore 同 host:port 去重，只保留一张卡");
   RenderPng(host, drawContext, device.Get(), context.Get(), target, L"01-server-list.png");
+
+  // issue #134：校验失败弹官方 ConnectFailDialog（替换原 2 秒 Toast）；移除确认共用 RemoveServerDialog。
+  {
+    auto debugState = [&host]() {
+      auto* p = Probe(host);
+      return p ? p->DebugState() : std::string();
+    };
+    auto hasFocusId = [&host](std::string const& id) {
+      for (auto const& e : host.Focus().Entries())
+        if (e.id == id) return true;
+      return false;
+    };
+    auto openServer = [&](std::string const& id) {
+      host.Focus().SetFocusById(id);
+      Settle(host, input, drawContext, context.Get(), target);
+      PushKey(input, Key::Enter);
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      // 布局与焦点解析发生在 Render 里：不渲染一帧，弹窗条目还没注册、焦点也还没落地。
+      Settle(host, input, drawContext, context.Get(), target);
+    };
+    auto parseRect = [&debugState](char const* key, float& x, float& y, float& w, float& h) {
+      x = y = w = h = 0.0f;
+      const std::string state = debugState();
+      const size_t at = state.find(key);
+      if (at != std::string::npos)
+        std::sscanf(state.c_str() + at + std::strlen(key), "%f,%f,%f,%f", &x, &y, &w, &h);
+    };
+    const size_t bookBefore = host.Context().servers.List().size();
+    Check(bookBefore == 1, "簿记初始只有 1 台手动历史服务器（stub-history）");
+
+    // 1) 发现卡（fromLocal=false）校验失败：弹窗、文案、无「移除服务器」、默认焦点「确定」。
+    g_serverConfigMode = 1;
+    openServer("srv-192.168.1.10:45346");
+    std::string st = debugState();
+    Check(st.find("dialog=connect-fail") != std::string::npos,
+          "校验失败弹 ConnectFailDialog（不再是 2 秒 Toast）");
+    Check(st.find("dlghinttext=无法连接服务器 fnOS-Demo ，请检查后重试。") != std::string::npos,
+          "弹窗文案：名字两侧各留一个空格");
+    Check(host.Focus().FocusedId() == "srv-dlg-ok", "弹窗默认焦点在「确定」");
+    Check(!hasFocusId("srv-dlg-remove"), "发现卡（fromLocal=false）不显示「移除服务器」");
+    {
+      float cx, cy, cw, ch, tx, ty, tw, th, hx, hy, hw, hh, px, py, pw, ph;
+      parseRect("dlgcard=", cx, cy, cw, ch);
+      parseRect("dlgtitle=", tx, ty, tw, th);
+      parseRect("dlghintrect=", hx, hy, hw, hh);
+      parseRect("dlgprimary=", px, py, pw, ph);
+      Check(std::fabs(cx - 693.0f) < 0.6f && std::fabs(cw - 534.0f) < 0.6f,
+            "弹窗 534 宽、水平居中（x=693）");
+      Check(std::fabs((cy + ch * 0.5f) - 540.0f) < 0.6f, "弹窗在 1080 画布垂直居中");
+      Check(std::fabs(ty - (cy + 32.0f)) < 0.6f, "标题顶 = 卡片顶 + 32（padding）");
+      Check(std::fabs(hy - (ty + th + 24.0f)) < 0.6f, "提示顶 = 标题底 + 24");
+      Check(hh > 60.0f, "提示超宽（内宽 470）折成多行（无 maxLines，官方允许换行）");
+      Check(std::fabs(py - (hy + hh + 52.0f)) < 0.6f && std::fabs(ph - 68.0f) < 0.6f &&
+                std::fabs(pw - 470.0f) < 0.6f,
+            "确定按钮 470×68，距提示 52");
+      Check(std::fabs((cy + ch) - (py + ph + 32.0f)) < 0.6f, "底部内边距 32（按钮底 + 32 = 卡片底）");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"33-server-list-connect-fail.png");
+
+    // 确定：关闭弹窗，留在服务器列表，焦点回卡片，簿记/会话不变。
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "「确定」后仍留在选择影视服务器页");
+    Check(debugState().find("dialog=none") != std::string::npos, "「确定」关闭弹窗");
+    Check(host.Focus().FocusedId() == "srv-192.168.1.10:45346", "关闭后焦点回点开的卡片");
+    Check(host.Context().servers.List().size() == bookBefore, "失败不写簿记（确定后条目数不变）");
+
+    // 2) 无名卡文案：名称为空时不带名字（也没有两侧空格）。
+    openServer("srv-192.168.1.12:5666");
+    st = debugState();
+    Check(st.find("dialog=connect-fail") != std::string::npos, "无名发现卡同样弹连接失败弹窗");
+    Check(st.find("dlghinttext=无法连接服务器，请检查后重试。") != std::string::npos,
+          "名称为空：文案不带名字（「无法连接服务器，请检查后重试。」）");
+    {
+      float hx, hy, hw, hh;
+      parseRect("dlghintrect=", hx, hy, hw, hh);
+      Check(hh < 60.0f, "空名文案单行（实测宽 < 470 内宽）");
+    }
+    // B 关闭弹窗（项目 B=返回约定）：留在本页而不是退屏。
+    PushKey(input, Key::B);
+    Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0,
+          "弹窗打开时 B 只关弹窗，不退出服务器列表");
+    Check(debugState().find("dialog=none") != std::string::npos, "B 关闭连接失败弹窗");
+
+    // 3) 传输失败（连不上 / 超时）：同样弹窗。
+    g_serverConfigMode = 2;
+    openServer("srv-192.168.1.10:45346");
+    Check(debugState().find("dialog=connect-fail") != std::string::npos,
+          "传输失败（transportOk=false）同样弹窗");
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(debugState().find("dialog=none") != std::string::npos, "传输失败弹窗「确定」可关");
+
+    // 4) 手动历史卡（fromLocal=true）：带名字文案 + 「移除服务器」；上下键在弹窗按钮间移动。
+    //    夹具里的 stub-history 会被 mDNS 同名发现（官方 C1947oZ 规则去掉「手动添加」标记），
+    //    所以另加一张不会被重扫覆盖的手动卡 stub-manual，重新进页让 OnEnter 预填它。
+    host.Context().servers.Add(ServerEntry{"手动待删", "stub-manual", 5667, "", true});
+    PushKey(input, Key::B);
+    Step(host, input);
+    host.Nav().FinishTransition();
+    Settle(host, input, drawContext, context.Get(), target);
+    host.Focus().SetFocusById("login-select");
+    Settle(host, input, drawContext, context.Get(), target);
+    PushKey(input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "返回服务器列表准备验手动卡");
+    g_serverConfigMode = 1;
+    openServer("srv-stub-manual:5667");
+    st = debugState();
+    Check(st.find("dialog=connect-fail") != std::string::npos, "手动历史卡校验失败弹窗");
+    Check(st.find("dlghinttext=无法连接服务器 手动待删 ，请检查后重试。") != std::string::npos,
+          "手动卡文案带名字与两侧空格");
+    Check(host.Focus().FocusedId() == "srv-dlg-ok", "手动卡弹窗默认焦点「确定」");
+    Check(hasFocusId("srv-dlg-remove"), "手动历史卡（fromLocal=true）显示「移除服务器」");
+    {
+      float cx, cy, cw, ch, px, py, pw, ph, sx, sy, sw, sh;
+      parseRect("dlgcard=", cx, cy, cw, ch);
+      parseRect("dlgprimary=", px, py, pw, ph);
+      parseRect("dlgsecondary=", sx, sy, sw, sh);
+      Check(std::fabs(sy - (py + ph + 6.0f)) < 0.6f && std::fabs(sh - 68.0f) < 0.6f &&
+                std::fabs(sw - 470.0f) < 0.6f,
+            "「移除服务器」按钮与确定同尺寸、间距 6");
+      Check(std::fabs((cy + ch) - (sy + sh + 32.0f)) < 0.6f,
+            "双按钮卡片底部内边距 32");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"34-server-list-connect-fail-manual.png");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "srv-dlg-remove", "弹窗 DOWN：焦点到「移除服务器」");
+    TapKey(host, input, Key::DPadUp);
+    Check(host.Focus().FocusedId() == "srv-dlg-ok", "弹窗 UP：焦点回「确定」");
+    TapKey(host, input, Key::DPadDown);
+
+    // 5) 移除确认（RemoveServerDialog）：默认焦点「确定移除」，取消/B 回到连接失败弹窗。
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    st = debugState();
+    Check(st.find("dialog=remove-server") != std::string::npos,
+          "「移除服务器」打开 RemoveServerDialog");
+    Check(st.find("dlghinttext=确定移除 手动待删 ?") != std::string::npos,
+          "移除确认文案「确定移除 %s ?」");
+    Check(host.Focus().FocusedId() == "srv-remove-confirm", "移除确认默认焦点「确定移除」");
+    Check(hasFocusId("srv-remove-cancel"), "移除确认有「取消」按钮");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"35-server-list-remove-confirm.png");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "srv-remove-cancel", "移除确认 DOWN：焦点到「取消」");
+    TapKey(host, input, Key::B);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(debugState().find("dialog=connect-fail") != std::string::npos,
+          "移除确认 B/取消：回到连接失败弹窗");
+    Check(host.Focus().FocusedId() == "srv-dlg-remove", "取消后焦点回「移除服务器」");
+    Check(host.Context().servers.List().size() == bookBefore + 1, "取消不移除（簿记条目数不变）");
+
+    // 6) 确认移除：簿记条目减少、卡片消失、会话不受影响。
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "srv-remove-confirm", "再次进入移除确认默认焦点「确定移除」");
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    st = debugState();
+    Check(st.find("dialog=none") != std::string::npos, "确认移除后弹窗关闭");
+    Check(host.Context().servers.List().size() == bookBefore, "确认移除后 ServerBook 条目减少 1");
+    Check(st.find("servers=4") != std::string::npos &&
+              st.find("stub-manual:5667") == std::string::npos,
+          "被移除的手动卡从列表消失");
+    Check(host.Focus().FocusedId() == "srv-stub-history:5667", "移除后焦点落到原位补上的卡片");
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0, "移除后仍在选择影视服务器页");
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"36-server-list-removed.png");
+    g_serverConfigMode = 0;
+  }
+
+  // issue #137：P1 跨屏回调守卫 / m_connecting 拦截 srv-add / 模态防御同步，
+  // P2 独立移除确认来源与取消去向解耦，P3 折行与取消按钮 Enter 用例。
+  {
+    auto debugState = [&host]() {
+      auto* p = Probe(host);
+      return p ? p->DebugState() : std::string();
+    };
+    auto settle = [&]() {
+      Settle(host, input, drawContext, context.Get(), target);
+    };
+    auto findCardIndex = [&debugState](std::string const& hostPort) -> int {
+      const std::string st = debugState();
+      const size_t k = st.find("cards=");
+      if (k == std::string::npos) return -1;
+      const std::string cards = st.substr(k + 6);
+      size_t pos = 0;
+      int idx = 0;
+      while (pos <= cards.size())
+      {
+        size_t end = cards.find(';', pos);
+        if (end == std::string::npos) break;
+        std::string_view item(cards.data() + pos, end - pos);
+        if (item.find(hostPort + "|") == 0) return idx;
+        pos = end + 1;
+        ++idx;
+      }
+      return -1;
+    };
+    auto deliverHeld = [&]() {
+      g_serverConfigHold = false;
+      if (g_serverConfigPending)
+      {
+        auto fn = std::move(g_serverConfigPending);
+        g_serverConfigPending = nullptr;
+        fn();
+      }
+      for (int i = 0; i < 4; ++i) Step(host, input);
+      settle();
+    };
+    auto pushServerAddDirect = [&]() {
+      host.Nav().Push("server-add", ScreenParams{});
+      host.Nav().FinishTransition();
+      settle();
+    };
+
+    // 1) P1a + m_connecting 拦截 srv-add + g_serverConfigHosts 只请求被点卡片。
+    g_serverConfigHold = true;
+    g_serverConfigMode = 1; // 业务失败
+    const size_t cfgBefore = g_serverConfigHosts.size();
+    host.Focus().SetFocusById("srv-192.168.1.10:45346");
+    settle();
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    Check(debugState().find("connecting=1") != std::string::npos,
+          "issue137: 点击卡片后进入 connecting 状态");
+    Check(g_serverConfigHosts.size() == cfgBefore + 1 &&
+              g_serverConfigHosts.back() == "192.168.1.10:45346",
+          "issue137 P3: g_serverConfigHosts 只对被点卡片 host 发起一次 /sys/config");
+
+    host.Focus().SetFocusById("srv-add");
+    settle();
+    TapKey(host, input, Key::Enter);
+    settle();
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0,
+          "issue137 P1: m_connecting 期间 srv-add 激活被拦截（仍在 server-list）");
+
+    pushServerAddDirect();
+    Check(std::strcmp(host.CurrentScreenName(), "server-add") == 0 &&
+              host.Focus().FocusedId() == "add-host",
+          "issue137 P1: 回调落地前 server-add 已在栈顶且焦点就绪");
+    deliverHeld();
+    Check(std::strcmp(host.CurrentScreenName(), "server-add") == 0,
+          "issue137 P1: 非栈顶失败回调落地后 server-add 仍在栈顶");
+    Check(!host.Focus().HasModal() && host.Focus().FocusedId() == "add-host",
+          "issue137 P1: 非栈顶失败回调未 PushModal，焦点未被清空");
+    host.Focus().SetFocusById("add-port");
+    settle();
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "add-connect",
+          "issue137 P1: 回调落地后 server-add 方向键/焦点移动正常（无死锁）");
+    TapKey(host, input, Key::B);
+    host.Nav().FinishTransition();
+    settle();
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0 &&
+              debugState().find("dialog=none") != std::string::npos &&
+              debugState().find("connecting=0") != std::string::npos,
+          "issue137 P1: 从 server-add 返回后无残留连接失败弹窗");
+
+    // 2) P1b：成功回调在非栈顶落地不得 Pop server-add、不写簿记/不留 PendingServer。
+    g_serverConfigHold = true;
+    g_serverConfigMode = 0;
+    const size_t bookSizeBeforeSlow = host.Context().servers.List().size();
+    host.Focus().SetFocusById("srv-192.168.1.10:45346");
+    settle();
+    TapKey(host, input, Key::Enter);
+    Step(host, input);
+    pushServerAddDirect();
+    deliverHeld();
+    Check(std::strcmp(host.CurrentScreenName(), "server-add") == 0 &&
+              !host.Focus().FocusedId().empty(),
+          "issue137 P1: 慢成功回调在非栈顶落地不误 Pop server-add，焦点仍可用");
+    Check(host.Context().servers.List().size() == bookSizeBeforeSlow &&
+              !ui::screens::Pending().valid,
+          "issue137 P1: 非栈顶慢成功回调不写 ServerBook、不留 PendingServer");
+    TapKey(host, input, Key::B);
+    host.Nav().FinishTransition();
+    settle();
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0,
+          "issue137 P1: P1b 用例结束回到 server-list");
+
+    // 3) 本屏在栈顶时正常失败弹窗仍可用，B 正常关闭且清模态。
+    g_serverConfigMode = 1;
+    host.Focus().SetFocusById("srv-192.168.1.10:45346");
+    settle();
+    TapKey(host, input, Key::Enter);
+    settle();
+    Check(debugState().find("dialog=connect-fail") != std::string::npos &&
+              host.Focus().HasModal() && host.Focus().FocusedId() == "srv-dlg-ok",
+          "issue137 P1: 栈顶正常失败回调仍弹 ConnectFail 且焦点在确定上");
+    // 外部直接把模态栈弹掉（不经 CloseDialog）：Frame 防御同步应自动复位 m_dialogKind。
+    host.Focus().PopModal();
+    for (int i = 0; i < 3; ++i) Step(host, input);
+    settle();
+    Check(debugState().find("dialog=none") != std::string::npos &&
+              !host.Focus().HasModal(),
+          "issue137 P1: 外部 PopModal 后防御同步自动复位 m_dialogKind（不失联）");
+
+    // 4) P2 + P3：外部独立入口、取消按钮 Enter / B、fromLocal 限制、词优先折行。
+    host.Context().servers.Add(
+        ServerEntry{"Office Backup Server", "stub-e1remove", 5667, "", true});
+    TapKey(host, input, Key::B);
+    host.Nav().FinishTransition();
+    settle();
+    host.Focus().SetFocusById("login-select");
+    settle();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    host.Nav().FinishTransition();
+    settle();
+    Check(std::strcmp(host.CurrentScreenName(), "server-list") == 0 &&
+              Probe(host) != nullptr,
+          "issue137 P2: 重进列表准备独立移除用例");
+
+    auto* sp = Probe(host);
+    const int manualIdx = findCardIndex("stub-e1remove:5667");
+    const int discIdx = findCardIndex("192.168.1.12:5666");
+    Check(manualIdx >= 0 && discIdx >= 0, "issue137 P2: 找到手动测试卡与非手动发现卡");
+    const size_t bookBeforeE1 = host.Context().servers.List().size();
+
+    // 原路径（连接失败 → 移除服务器 → 取消按钮 Enter）：仍回连接失败，同时验词优先折行。
+    g_serverConfigMode = 1;
+    host.Focus().SetFocusById("srv-stub-e1remove:5667");
+    settle();
+    TapKey(host, input, Key::Enter);
+    for (int i = 0; i < 4; ++i) Step(host, input);
+    settle();
+    Check(debugState().find("dialog=connect-fail") != std::string::npos,
+          "issue137: 手动英文多词名卡校验失败弹窗");
+    int wrapLines = 0;
+    const size_t lcAt = debugState().find("dlglinecount=");
+    if (lcAt != std::string::npos) std::sscanf(debugState().c_str() + lcAt + std::strlen("dlglinecount="), "%d", &wrapLines);
+    Check(wrapLines >= 2 && debugState().find("dlgleadspace=0") != std::string::npos,
+          "issue137 P3: WrapHintLines 折成多行且折行后行首无空格");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "srv-dlg-remove", "issue137: DOWN 到移除服务器按钮");
+    TapKey(host, input, Key::Enter);
+    settle();
+    Check(debugState().find("dialog=remove-server") != std::string::npos &&
+              host.Focus().FocusedId() == "srv-remove-confirm",
+          "issue137: 连接失败弹窗内进移除确认（默认焦点确定移除）");
+    TapKey(host, input, Key::DPadDown);
+    Check(host.Focus().FocusedId() == "srv-remove-cancel", "issue137: DOWN 到取消按钮");
+    TapKey(host, input, Key::Enter);
+    settle();
+    Check(debugState().find("dialog=connect-fail") != std::string::npos &&
+              host.Focus().FocusedId() == "srv-dlg-remove",
+          "issue137 P3: 取消按钮按 Enter 走 activate 回调，原路径取消回连接失败");
+    TapKey(host, input, Key::B);
+    settle();
+    Check(debugState().find("dialog=none") != std::string::npos &&
+              !host.Focus().HasModal(),
+          "issue137: 关回原弹窗并清模态");
+
+    // 独立入口（模拟 #60 E1 列表长按）：非 fromLocal 拒绝、取消按钮 Enter 回列表不弹连接失败。
+    const size_t cfgBeforeE1 = g_serverConfigHosts.size();
+    Check(!sp->DebugRequestRemoveServer(discIdx),
+          "issue137 P2: 非手动卡（fromLocal=false）独立移除入口拒绝打开");
+    Check(sp->DebugRequestRemoveServer(static_cast<size_t>(manualIdx)),
+          "issue137 P2: 外部独立入口 RequestRemoveServer 直接打开成功");
+    settle();
+    Check(debugState().find("dialog=remove-server") != std::string::npos &&
+              host.Focus().HasModal() &&
+              host.Focus().FocusedId() == "srv-remove-confirm" &&
+              g_serverConfigHosts.size() == cfgBeforeE1,
+          "issue137 P2: 独立移除框打开即处于模态且零 /sys/config 请求");
+    TapKey(host, input, Key::DPadDown);
+    TapKey(host, input, Key::Enter); // 取消按钮
+    settle();
+    Check(debugState().find("dialog=none") != std::string::npos &&
+              debugState().find("dialog=connect-fail") == std::string::npos &&
+              !host.Focus().HasModal() &&
+              std::strcmp(host.CurrentScreenName(), "server-list") == 0 &&
+              host.Focus().FocusedId() == "srv-stub-e1remove:5667" &&
+              findCardIndex("stub-e1remove:5667") >= 0 &&
+              host.Context().servers.List().size() == bookBeforeE1,
+          "issue137 P2: 独立入口取消按钮回列表（不弹连接失败、不移除、卡片未删）");
+
+    // 独立入口 B 取消同样回列表不弹连接失败。
+    Check(sp->DebugRequestRemoveServer(static_cast<size_t>(manualIdx)),
+          "issue137 P2: 重开独立移除框测 B 取消");
+    settle();
+    TapKey(host, input, Key::B);
+    settle();
+    Check(debugState().find("dialog=none") != std::string::npos &&
+              !host.Focus().HasModal() &&
+              host.Context().servers.List().size() == bookBeforeE1 &&
+              g_serverConfigHosts.size() == cfgBeforeE1,
+          "issue137 P2: 独立入口 B 取消回列表（不弹连接失败、零请求）");
+
+    // 独立入口「确定移除」：正常删簿记与卡片并 PopModal，不残留模态层。
+    Check(sp->DebugRequestRemoveServer(static_cast<size_t>(manualIdx)),
+          "issue137 P2: 重开独立移除框测确定移除");
+    settle();
+    TapKey(host, input, Key::Enter);
+    settle();
+    Check(debugState().find("dialog=none") != std::string::npos &&
+              !host.Focus().HasModal() &&
+              findCardIndex("stub-e1remove:5667") == -1 &&
+              host.Context().servers.List().size() == bookBeforeE1 - 1 &&
+              g_serverConfigHosts.size() == cfgBeforeE1,
+          "issue137 P2: 独立入口确定移除正常删卡并关模态（无请求）");
+    g_serverConfigMode = 0;
+  }
 
   // 添加服务器 + 文本输入流程。
   host.Focus().SetFocusById("srv-add");
