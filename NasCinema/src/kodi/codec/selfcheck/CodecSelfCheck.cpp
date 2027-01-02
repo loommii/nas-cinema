@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // codec 层自测驱动（t5 交付物）。桌面控制台程序，不进 UWP 工程
 // （入口在 obj/codec-selftest/CodecSelfCheckMain.cpp，理由见 demux/selfcheck 的说明）。
+// 注（#144 评审）：本自测在仓库内没有构建入口（入口与对象清单只在本地 tmp/issue103），未接入
+// 持续验证。若恢复维护：链接源清单需含 #142 起新增的 DVDAudioCodecPassthrough.cpp、AEStreamInfo.cpp、
+// PackerMAT.cpp、BitstreamReader.cpp（DVDFactoryCodec 5 参调用的直通链）。
 //
 // 验证三件事（任务验收）：
 //   1. 解码 tmp/probe-test.mp4 全程，输出帧数 = 容器报告帧数
@@ -501,7 +504,8 @@ int Run(const std::string& file, bool forceSoftware, bool verbose)
     std::printf("[WARN] rewind for audio pass failed\n");
 
   CDVDStreamInfo audioHints(*audioStream, true);
-  auto audioCodec = CDVDFactoryCodec::CreateAudioCodec(audioHints, *processInfo);
+  auto audioCodec = CDVDFactoryCodec::CreateAudioCodec(audioHints, *processInfo, false, true,
+                                                       CAEStreamInfo::STREAM_TYPE_NULL);
   if (!audioCodec)
   {
     std::printf("[FAIL] audio codec open failed\n");

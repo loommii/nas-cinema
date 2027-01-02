@@ -3,8 +3,10 @@
 // 源：xbmc/utils/DolbyVisionRpu.cpp，归类 b（原样复制）。
 //
 // 本项目未编入 libdovi（没有定义 HAVE_LIBDOVI）：ExtractAv1Rpu 返回空，AV1 的 RPU 导出不生效；
-// HevcRpuToNal 不依赖 libdovi，HEVC 的 RPU 导出可用（前提是 ProcessInfo 放行
-// WantsDolbyVisionRpu——本项目当前恒 false，见 player/ProcessInfo.h）。
+// HevcRpuToNal 不依赖 libdovi，HEVC 的 RPU 导出可用（是否导出由 ProcessInfo::WantsDolbyVisionRpu 决定：
+// 上游 Windows 构建 = 设置项 videoplayer.usemfdolbyvision && 系统 DV effect 可用；本仓自 #143 起
+// 由 WinSystem::SyncDolbyVisionRpuAllowed() 注入 —— 「图像显示」为 0 自动 / 3 杜比视界 档且系统 DV
+// effect MFT 可用时为 true，其余为 false。见 player/ProcessInfo.h 与 render/WinSystem.cpp）。
 
 #include "kodi/codec/DolbyVisionRpu.h"
 

@@ -7,7 +7,19 @@ Release notes for every version of NAS Cinema. Sideload packages can be download
 ## Current versions {#current-versions}
 
 - **Microsoft Store**: v1.8.0.0 (available)
-- **Open source / sideload**: v2.0.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+- **Open source / sideload**: v2.1.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+
+## v2.1.0.0 {#v2-1-0-0}
+
+*2027-01-03* · [Download NasCinema-2.1.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v2.1.0.0/NasCinema-2.1.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v2.1.0.0)
+
+Audio passthrough is here: movies with multichannel tracks such as Dolby Digital or DTS can now send the original audio straight to an AVR or soundbar for decoding, instead of the console mixing everything down to two channels first. Under Advanced there is a new Audio passthrough setting with Auto, Force on and Off. Auto turns it on only when the device supports it; Force on helps when an AVR or soundbar is already connected but auto-detection misses it. If passthrough cannot start or fails mid-playback, output falls back to regular PCM so you never lose sound; it pauses at non-1x speeds and resumes when you return to 1.0x.
+
+Dolby Vision output arrives on Xbox: Image display under Advanced gains a fourth option, Dolby Vision, to output in Dolby Vision on supported TVs; Auto, SDR and HDR stay as before. When the device or source does not support it, playback falls back to a standard picture instead of going black.
+
+Note: lighting up an AVR over audio passthrough and real Dolby Vision output were limited by the test setup (no HDMI AVR or Dolby Vision TV here), so they are not verified on real hardware and will be checked in a later release. If picture or sound looks wrong, switch back to Auto or send feedback.
+
+Upgrade: install directly from 2.0.0.0 — no uninstall needed, servers and accounts are kept.
 
 ## v2.0.0.0 {#v2-0-0-0}
 

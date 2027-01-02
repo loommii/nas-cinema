@@ -78,6 +78,9 @@ public:
   double GetCurrentRefreshRate() const override;
   bool IsHdrOutputActive() const override;
   bool IsHDRDisplaySettingEnabled() override;
+  // #143：Dolby Vision 能力探测与输出切换（上游 WinSystemWin10.cpp:310-400）
+  CHDRCapabilities GetDisplayHDRCapabilities() const override;
+  bool SetDolbyVisionOutput(bool enabled) override;
 
   bool IsTransferPQ() override;
   void SetHdrColorSpace(const DXGI_COLOR_SPACE_TYPE colorSpace) override;
@@ -134,6 +137,16 @@ private:
   // 这里按「当前分辨率+刷新率存在 HDR10 模式」判定；失败一次后整场按 SDR 走。
   bool m_hdrCapable = false;
   bool m_hdrWarned = false;
+  // #143：DV 输出状态（上游 WinSystemWin10.h:165-172）。
+  // m_dolbyVisionPreviousHdrState：进 DV 输出前 HDR 是否为开；关闭 DV 时据此恢复 Eotf2084/None。
+  bool m_dolbyVisionPreviousHdrState{false};
+  // 当前显示模式不支持 DV 输出时不重试，直到模式改变（解锁「每帧枚举模式 + 异步切模式」）
+  struct UnsupportedDolbyVisionMode
+  {
+    uint32_t width{0};
+    uint32_t height{0};
+    double refreshRate{0.0};
+  } m_unsupportedDolbyVisionMode;
   // 能力判定的明细（当前输出 + 2084 模式统计）。ProbeHdrCapability 只负责填这里，
   // 打印统一走 LogHdrCapabilityOnce —— 否则每次 UpdateResolutions 都会刷一条。
   mutable std::string m_hdrDetail;
@@ -147,10 +160,12 @@ private:
   mutable bool m_loggedHdrActive = false;
 };
 
-// issue #130 图像显示模式（全局进程级，由播放桥在每次会话打开前写入）：
-//   0 = 自动（Kodi 基线：按显示器 HDR 能力与片源动态切换）
+// issue #130 / #143 图像显示模式（全局进程级，由播放桥在每次会话打开前写入；官方四档）：
+//   0 = 自动（Kodi 基线：按显示器 HDR 能力与片源动态切换；设备支持时可走杜比视界）
 //   1 = SDR（不向 HDR 切换；HDR 片源走输出 shader 的 tone mapping）
-//   2 = HDR（允许 HDR10；显示器无 HDR 能力时自动退回 SDR。本地只映射 HDR10，故与自动等效）
+//   2 = HDR（允许 HDR10；显示器无 HDR 能力时自动退回 SDR；不启用杜比视界）
+//   3 = 杜比视界（允许 Dolby Vision 输出：系统 DV 渲染 effect + 显示 DV 低延迟均可用时，
+//                 DV 片源经 effect 输出 display-referred RGB 并切 DolbyVisionLowLatency）
 // 渲染器只在 Configure / 每帧 ProcessHDR 读取，改值后须重开播放才会走新的 Configure。
 void SetVideoDisplayMode(int mode);
 int GetVideoDisplayMode();

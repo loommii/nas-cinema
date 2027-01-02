@@ -3,18 +3,23 @@
 // ActiveAEStream.{h,cpp}（GPL-2.0-or-later），归类 b（大幅剪裁的「单流」引擎）。
 #pragma once
 
-// B 方案：单流、无混音、无直通、无编码器的简化 AE。
+// B 方案：单流、无混音的简化 AE（PCM 与 RAW 直通两条路径）。
+// 2.1.0（#142）按上游 22.0 接回直通：RAW（IEC61937）→ CAESinkWASAPI，携带 CAEBitstreamPacker 打包与
+// SyncStream 直通分支；PCM 仍走 CAESinkXAudio。MODE_TRANSCODE（EAC3 转码）上游默认关，本仓不启用
+// （AEEncoderFFmpeg 已移植备用）。
 //
 // 与上游逐项一致的部分：
 //   · A/V 误差 = playingPts − clock，其中 playingPts = buf.timestamp − delay（ActiveAE.cpp:1974-1982）
 //   · SyncStream 状态机 SYNC_START→MUTE→ADJUST→INSYNC（:2372-2563）与 30ms/100ms 阈值
-//   · 垫静音/跳帧（:2440-2519）
-//   · CalcResampleRatio（ActiveAEStream.cpp:179-205）+ SetRR → swr_set_compensation
-// 剪掉：多流混音、sounds、编码器/直通（MODE_RAW/TRANSCODE）、音量淡入淡出、限幅器、
-//       atempo 变调重采样、sink 切换/设备枚举（→ audio/AESinkXAudio）。
+//   · 垫静音/跳帧（:2440-2519）；RAW 直通按整包 pause/丢包（:2650-2733）
+//   · CalcResampleRatio（ActiveAEStream.cpp:179-205）+ SetRR → swr_set_compensation；atempo（AETempoFilter）
+//   · 直通判据 SupportsRaw / SupportsFormat（:3034-3068 / ActiveAESink.cpp:100-160）
+// 剪掉：多流混音、sounds、音量淡入淡出、限幅器、MODE_TRANSCODE、
+//       多设备切换/完整设备枚举（只按流格式在 XAudio2 / WASAPI 之间选 sink）。
 //
 // 时钟关系：主时钟是 IClock（CDVDClock），AE 只读它，sink 只提供延迟。
 
+#include "kodi/audio/AEDeviceInfo.h"
 #include "kodi/audio/AEResampler.h"
 #include "kodi/audio/AETempoFilter.h"
 #include "kodi/contracts/Audio.h"
@@ -28,11 +33,14 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
 
 class CAESinkXAudio;
+class CAESinkWASAPI;
+class CAEBitstreamPacker;
 
 // 一帧待输出的 PCM（对应 Kodi CSampleBuffer 的最小子集）
 struct CSampleBuffer
@@ -41,6 +49,17 @@ struct CSampleBuffer
   unsigned int frames{0};  // 本缓冲总帧数
   unsigned int offset{0};  // 已经送给 sink 的帧数
   int64_t timestamp{0};    // µs（DVD_TIME_BASE），0 = 未知
+  // #142 S4c（RAW 直通）：静音/延迟突发（上游 CSampleBuffer::pkt->pause_burst_ms）；
+  // Process 送 sink 前经 m_packer->PackPause 打成 IEC61937 包
+  bool rawPause{false};
+  double rawPauseMs{0.0};
+};
+
+// #142 S4c：RAW 直通输入包（一个压缩帧 = 一份；字节数 = m_inFormat 的 frames，frameSize=1）
+struct CRawPacket
+{
+  std::vector<uint8_t> data;
+  double ptsUs{0.0};
 };
 
 // 同步状态快照（Kodi CAESyncInfo 的内部字段；契约里的 CAESyncInfo 只有枚举）
@@ -199,8 +218,29 @@ public:
   // 生产路径不会调用（sink 自己按设备默认声道数协商）。
   void SetSinkDeviceChannelsForTest(int channels);
 
+  // 自测用（#144 评审补测）：替换 CreateSinkFor 的产物（假 sink），用于 RAW 端到端假 sink 用例
+  // （OpenStream(RAW) → AddData → ProduceOutput → Process → sink）。生产路径不调用。
+  void SetSinkFactoryForTest(
+      std::function<std::unique_ptr<IAudioDeviceSink>(const AEAudioFormat&)> factory);
+
   // 自测用：sink 是否已建好（sink 由引擎线程初始化，调用方不能假设 OpenStream 后立刻可用）
   bool IsSinkReady() const { return m_sinkReady; }
+
+  // #142（22.0 ActiveAE.cpp:3034-3073）：CAudioSinkAE::GetPassthroughStreamType 问「该直通格式能不能开」。
+  // 判据 = 全局直通档位（官方三档）+ 该类型允许（m_settings）+ WASAPI 设备能力
+  // （CAESinkWASAPI::EnumerateDevicesEx 缓存；仅「自动」档查）。
+  bool SupportsRaw(AEAudioFormat& format);
+  bool UsesDtsCoreFallback();
+
+  // #142 S5：官方「音频直通」三档（对齐官方 `PlayerAudioPassSwitchModel`）：
+  //   0 = 关闭（默认） / 1 = 自动（按设备能力探测） / 2 = 强制开启（跳过设备能力探测，
+  //   sink 打开失败由播放器回退 PCM）。
+  // 进程级全局设置（与 CAESinkXAudio::SetPreferredChannels 同模式：桥写、引擎读）；
+  // 本仓同一时刻只有一个播放器实例，不需要 Kodi 的 CSettings 全局框架。
+  static void SetGlobalPassthroughMode(int mode);
+  static int GetGlobalPassthroughMode();
+  // #142 S5：RAW sink 打开失败的上报（播放器取走后回退 PCM，官方 1206 fallback 等价）。
+  bool ConsumePassthroughFailure();
 
 protected:
   void Process() override;
@@ -259,6 +299,13 @@ public:
 
 protected:
   std::chrono::milliseconds GetErrorInterval();
+  // #142 S4b：按输出格式选 sink（RAW → WASAPI；PCM → XAudio2）
+  std::unique_ptr<IAudioDeviceSink> CreateSinkFor(const AEAudioFormat& format);
+  CAESinkXAudio* XAudioSink(); // 自测/诊断钩子用；当前 sink 不是 XAudio 时返回 nullptr
+  // 上游 ActiveAESink::SupportsFormat(device, format)：设备能力表判断（#142 S4b）
+  bool SupportsFormat(const std::string& device, AEAudioFormat& format);
+  // 上游 ActiveAE.cpp:2556-2560：RAW 且 TrueHD 直通（SyncStream 的时钟跟随判定用）
+  bool IsTrueHDPassthrough() const;
   double GetStreamBufferedTime() const; // s：输出 FIFO + 输入暂存 + 重采样器内部（队尾之前的所有音频）
   // 墙钟 → 媒体时间的换算系数（= 用户倍速）。延迟必须按媒体时间报告给播放器。
   double MediaTimeRatio() const;
@@ -268,11 +315,48 @@ protected:
   double GetQueueAheadOfFront() const;
   void ResetPipeline();
 
-  std::unique_ptr<CAESinkXAudio> m_sink;
+  // #142 S4b：PCM（XAudio2）/ 直通（WASAPI）两套 sink，按流格式在 OpenStream 选择
+  std::unique_ptr<IAudioDeviceSink> m_sink;
+  // #144（评审 P2-4）：OpenStream 选好的新 sink 先放这里，由引擎线程在 Process() 里完成
+  // 「旧 sink 收尾 → 新 sink 接管 → Initialize」。sink 的 Deinitialize/销毁不能在调用方线程做
+  // （XAudio2 voice 线程亲和性 / CoUninitialize 线程约束，见 CloseStream 注释）。
+  std::unique_ptr<IAudioDeviceSink> m_pendingSink;
+  // 自测用（#144）：非空时 CreateSinkFor 改用它（假 sink 注入；生产为 null）
+  std::function<std::unique_ptr<IAudioDeviceSink>(const AEAudioFormat&)> m_sinkFactoryForTest;
   IClock* m_clock{nullptr};
+
+  // ---- #142 S4c：RAW（直通）路径 ----
+  bool m_rawMode{false};          // 当前流是 AE_FMT_RAW（直通）
+  bool m_needIecPack{true};       // RAW 是否由引擎打 IEC61937 包（本仓 WASAPI 设备 m_wantsIECPassthrough=true）
+  std::unique_ptr<CAEBitstreamPacker> m_packer;
+  std::deque<CRawPacket> m_rawQueue;
+  double m_rawQueuedMs{0.0};      // m_rawQueue 的总时长（ms，按 CAEStreamInfo::GetDuration）
+
+  // 音频输出设置（上游 CSettings 的直通子集；开/关由 SetGlobalPassthroughMode 三档控制）
+  struct AudioOutSettings
+  {
+    bool ac3passthrough{true};
+    bool eac3passthrough{true};
+    bool dtspassthrough{true};
+    bool truehdpassthrough{true};
+    bool dtshdpassthrough{true};
+    bool usesdtscorefallback{true}; // audiooutput.usesdtscorefallback（Kodi 默认 true）
+    std::string passthroughdevice{"default"};
+  };
+  AudioOutSettings m_settings;
+  // WASAPI 设备能力缓存（SupportsFormat 用；首次 SupportsRaw 成功进入时才枚举，避免无谓的 WinRT/COM 探测）
+  bool m_wasapiDevicesEnumerated{false};
+  AEDeviceInfoList m_wasapiDevices;
 
   AEAudioFormat m_inFormat;
   AEAudioFormat m_outFormat;
+  // #144（第三轮评审 P1）：最后一次交给 sink 的「请求格式」（上游 CActiveAESink::m_requestedFormat
+  // 的等价物）。sink 会把传入的 AEAudioFormat& 原地回填成链路格式：CAESinkWASAPI::InitializeExclusive
+  // 对直通会把 m_dataFormat 改成 AE_FMT_S16NE 并改写 sampleRate/frameSize/channelLayout，且改写发生
+  // 在 AudioClientInitialize 之前（失败返回时调用方入参也已被改写）。m_outFormat 保存回填后的结果；
+  // 重建 sink（Flush / 错误重建）必须以本成员为入口重新发起请求，不能拿被回填过的 m_outFormat，
+  // 否则直通会被当作 PCM 打开（IEC 字节灌进 PCM 流），RAW 判据（失败回退 / 错误阈值）也会失效。
+  AEAudioFormat m_sinkRequestFormat;
   std::unique_ptr<CAEResampler> m_resampler;
 
   // 倍速（保持音调）：时钟速度偏离 1 超过 1% 时，变速交给 atempo 滤镜，swr 驻 1.0 只做纠偏。
@@ -302,6 +386,7 @@ protected:
   mutable CCriticalSection m_critSection;
 
   std::atomic<bool> m_open{false};
+  std::atomic<bool> m_passthroughFailed{false}; // #142 S5：RAW sink Initialize 失败（等播放器取走）
   std::atomic<bool> m_paused{true};
   std::atomic<bool> m_draining{false};
   std::atomic<bool> m_drained{false};
@@ -329,6 +414,10 @@ protected:
   CEvent m_dataEvent; // AddData / 暂停切换时唤醒引擎线程
   // sink 生命周期（只在引擎线程里动手）
   std::atomic<bool> m_sinkNeedsInit{false};
+  // #144（评审 P1-2）：AddPackets 返回错误（copied > 请求帧数，如 WASAPI 的 INT_MAX）的连续次数。
+  // 上游 ActiveAESink.cpp:1167-1177 的 `written > maxFrames` → m_extError 的等价物：
+  // 每次错误丢弃当前输出包并重建 sink；连续失败达上限时直通上报失败（播放器回退 PCM）。
+  unsigned int m_sinkErrorCount{0};
   // sink 的 voice 只能在引擎线程销毁（线程亲和性 + CoUninitialize 必须回同一线程）。
   // CloseStream 由播放线程调用，所以只置标志，由 Process() 真正 Deinitialize。
   std::atomic<bool> m_sinkNeedsDeinit{false};

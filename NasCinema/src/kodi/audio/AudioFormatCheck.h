@@ -25,10 +25,22 @@ inline int BytesPerSample(AEDataFormat format)
     case AE_FMT_S32LE:
     case AE_FMT_S32BE:
     case AE_FMT_S32NE:
+    case AE_FMT_S24BE4:
+    case AE_FMT_S24LE4:
+    case AE_FMT_S24NE4:
+    case AE_FMT_S24NE4MSB:
     case AE_FMT_FLOAT:
       return 4;
+    case AE_FMT_S24BE3:
+    case AE_FMT_S24LE3:
+    case AE_FMT_S24NE3:
+      return 3;
     case AE_FMT_DOUBLE:
       return 8;
+    case AE_FMT_RAW:
+      // 直通帧按「字节」计（DVDAudioCodecPassthrough 里 m_frameSize = 1、nb_frames = 字节数）；
+      // 不是 PCM 样本宽度，但同样需要一个非零值让 IsValidAudioFormat 放行。
+      return 1;
     default:
       return 0;
   }

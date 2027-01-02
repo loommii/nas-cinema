@@ -572,7 +572,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, const CDVDCodecOptions& o
   m_options = options;
 
   // 22.0：Dolby Vision RPU 导出开关（上游 :342-346）。只在 ProcessInfo 放行时导出
-  // （本项目 ProcessInfo::WantsDolbyVisionRpu 默认 false，见 player/ProcessInfo.h）。
+  // （本仓自 #143 起由 WinSystem 按「图像显示」档（0 自动 / 3 杜比视界）与系统 DV effect 可用性
+  // 注入 WantsDolbyVisionRpu，见 player/ProcessInfo.h 与 render/WinSystem.cpp；未启用时为 false）。
   const int doviProfile = hints.dovi.dv_profile;
   m_exportDoviRpu =
       (doviProfile == 5 || doviProfile == 7 || doviProfile == 8 || doviProfile == 10) &&

@@ -6,7 +6,7 @@
 **2.0.0 起基线为 Kodi 22.0rc2-Piers（#138 S4c）**：`IFileTypes.h` 的枚举改名（`enum class IOControl` /
 `FileProperty` / `CacheBufferMode`，删 `READ_CHUNKED`）、`FileCache` 的源 seek 失败状态机
 （`m_seekError` / `m_sourcePositionValid`，Read/Seek 在源 seek 失败后返回 -1 + `SetLastError`）、
-`IoControl` 新签名已对齐；细节见 `tmp/issue138/PROGRESS.md` S4c 小节。
+`IoControl` 新签名已对齐（#138 S4c）。
 
 | Kodi 源 | 本目录 | 移植类别 | 说明 |
 |---|---|---|---|

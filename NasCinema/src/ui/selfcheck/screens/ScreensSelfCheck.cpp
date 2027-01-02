@@ -1317,14 +1317,22 @@ public:
     m_log.push_back("audioch:" + std::to_string(officialValue));
     m_audioChannelMode = officialValue == 0 ? 0 : 1;
   }
+  void SetAudioPassthroughMode(int officialValue) override
+  {
+    m_log.push_back("audiopass:" + std::to_string(officialValue));
+    m_audioPassthroughMode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+  }
   void SetVideoDisplayMode(int officialValue) override
   {
     m_log.push_back("display:" + std::to_string(officialValue));
-    m_videoDisplayMode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+    // #143：四档（0 自动 / 1 SDR / 2 HDR / 3 杜比视界）；其它值按 0
+    m_videoDisplayMode =
+        officialValue == 1 ? 1 : (officialValue == 2 ? 2 : (officialValue == 3 ? 3 : 0));
   }
   void SetHardDecodeAvailable(bool available) { m_hardDecodeAvailable = available; }
   bool LastForceSoftwareDecode() const { return m_forceSoftwareDecode; }
   int AudioChannelMode() const { return m_audioChannelMode; }
+  int AudioPassthroughMode() const { return m_audioPassthroughMode; }
   int VideoDisplayMode() const { return m_videoDisplayMode; }
   void SeekTo(int64_t positionMs) override
   {
@@ -1494,8 +1502,10 @@ private:
   int m_lastAspectRatio = -1;
   // 解码方式夹具状态（issue #103）：SetDecodingMode 为最近一次请求，硬解不可用模拟自动回落。
   bool m_forceSoftwareDecode = false;
-  // 高级设置夹具状态（issue #130）：声道（0 立体声 / 1 环绕声，缺省环绕声）与图像显示（0 自动 / 1 SDR / 2 HDR）。
+  // 高级设置夹具状态（issue #130 / #142）：声道（0 立体声 / 1 环绕声，缺省环绕声）、
+  // 音频直通（0 关闭 / 1 自动 / 2 强制开启，缺省关闭）与图像显示（0 自动 / 1 SDR / 2 HDR）。
   int m_audioChannelMode = 1;
+  int m_audioPassthroughMode = 0;
   int m_videoDisplayMode = 0;
   bool m_hardDecodeAvailable = true;
   bool m_mediaDecodePending = false;
@@ -2847,8 +2857,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（2.0.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "2.0.0.0"; }
+  // 值与清单当前版本一致（2.1.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "2.1.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 
@@ -5713,6 +5723,35 @@ int main()
     TapKey(host, input, Key::Enter);
     Settle(host, input, drawContext, context.Get(), target);
     Check(bridge.VideoDisplayMode() == 0, "图像显示：切回自动(0)");
+    // ---- #143：图像显示第 4 档「杜比视界」解禁（官方 PlayerVideoDisplaySwitchModel 四档最后一档）----
+    host.Focus().SetFocusById("player-adv-opt-0-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::DPadDown);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-0-3",
+          "图像显示：DOWN×3 到「杜比视界」行（第 4 档已解禁、可聚焦）");
+    {
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      Check(bridge.VideoDisplayMode() == 3, "图像显示：桥收到 SetVideoDisplayMode(3=杜比视界)");
+      Check(playerProbe->DebugState().find(" display=3 ") != std::string::npos,
+            "图像显示：状态 display=3");
+      std::string stored;
+      services.Storage().GetString("player_video_display", stored);
+      Check(stored == "3", "图像显示：全局落盘 player_video_display=3");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"39b-player-advanced-display-dolbyvision.png");
+    // 切回自动，避免影响后续用例。
+    host.Focus().SetFocusById("player-adv-opt-0-0");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(bridge.VideoDisplayMode() == 0, "图像显示：杜比视界切回自动(0)（用例复位）");
     // 声道：焦点落中列「声道」行 → 右列选项默认落当前档「环绕声」(index 1) → 左到立体声 → A。
     host.Focus().SetFocusById("player-adv-1");
     Settle(host, input, drawContext, context.Get(), target);
@@ -5749,6 +5788,51 @@ int main()
     Check(bridge.AudioChannelMode() == 1 &&
               playerProbe->DebugState().find(" audioch=1 ") != std::string::npos,
           "声道：切回环绕声(1)（用例复位）");
+  }
+  // ---- issue #142：高级 →「音频直通」三档（官方 PlayerAudioPassSwitchModel：自动 1 / 强制开启 2 / 关闭 0，缺省关闭）----
+  {
+    Check(playerProbe->DebugState().find(" pass=0 ") != std::string::npos &&
+              bridge.AudioPassthroughMode() == 0,
+          "音频直通：缺省关闭(0)");
+    host.Focus().SetFocusById("player-adv-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(playerProbe->DebugState().find(" advtab=2") != std::string::npos,
+          "音频直通：中列焦点落到「音频直通」→ 右列换直通选项（advtab=2）");
+    // RIGHT 进右列，落当前档「关闭」（列表顺序 自动/强制开启/关闭 → index 2）。
+    TapKey(host, input, Key::DPadRight);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-2-2",
+          "音频直通：RIGHT 进右列，落在当前档「关闭」");
+    // UP 到「强制开启」→ A：写全局 + 通知桥 + 保进度重开。
+    TapKey(host, input, Key::DPadUp);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(host.Focus().FocusedId() == "player-adv-opt-2-1", "音频直通：UP 到「强制开启」行");
+    {
+      const auto opensBefore =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      TapKey(host, input, Key::Enter);
+      Settle(host, input, drawContext, context.Get(), target);
+      const auto opensAfter =
+          std::count(bridge.Log().begin(), bridge.Log().end(), std::string("open"));
+      Check(opensAfter == opensBefore + 1, "音频直通：切档保进度重开（非热切）");
+      Check(bridge.AudioPassthroughMode() == 2,
+            "音频直通：桥收到 SetAudioPassthroughMode(2=强制开启)");
+      Check(playerProbe->DebugState().find(" pass=2 ") != std::string::npos,
+            "音频直通：状态 pass=2");
+      std::string stored;
+      services.Storage().GetString("player_audio_passthrough", stored);
+      Check(stored == "2", "音频直通：全局落盘 player_audio_passthrough=2");
+    }
+    RenderPng(host, drawContext, device.Get(), context.Get(), target,
+              L"39c-player-advanced-passthrough.png");
+    // 切回关闭，避免影响后续用例。
+    host.Focus().SetFocusById("player-adv-opt-2-2");
+    Settle(host, input, drawContext, context.Get(), target);
+    TapKey(host, input, Key::Enter);
+    Settle(host, input, drawContext, context.Get(), target);
+    Check(bridge.AudioPassthroughMode() == 0 &&
+              playerProbe->DebugState().find(" pass=0 ") != std::string::npos,
+          "音频直通：切回关闭(0)（用例复位）");
   }
   // 复位到播放信息 tile，保持后续 UP 导航用例的起点不变。
   host.Focus().SetFocusById("player-set-2");
@@ -7832,8 +7916,10 @@ int main()
     // 复位全局偏好，避免影响后续用例（下一次进入播放页会从存储重读并下发桥）。
     services.Storage().SetString("player_video_display", "0");
     services.Storage().SetString("player_audio_channel", "1");
+    services.Storage().SetString("player_audio_passthrough", "0");
     services.Storage().SetString("player_decode_test-movie", "0");
     bridge.SetAudioChannelMode(1);
+    bridge.SetAudioPassthroughMode(0);
     bridge.SetVideoDisplayMode(0);
     bridge.SetDecodingMode(false);
     g_playInfoSubtitleGuidOverride.clear();

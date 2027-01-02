@@ -7,11 +7,15 @@
 //   · CalcResampleRatio：积分项限幅 ±0.04
 //   · GetErrorInterval：atempo 生效时不放大 3 倍
 //   · ResetPipeline（Flush）：清 m_resampleIntegral 与 m_errorInterval
-// 未移植：设备切换/低延迟模式（lowLatencyMode ≈ 目标水位 ramp-up）/混音子电平 sublevel/直通编码器
-// 等——本引擎是单流固定 sink 的精简版（见 ActiveAE.h 头注释）。
+// 未移植：设备切换/低延迟模式（lowLatencyMode ≈ 目标水位 ramp-up）/混音子电平 sublevel 等 ——
+// 本引擎是单流固定 sink 的精简版（见 ActiveAE.h 头注释）。#142 起已移植直通数据路径（IEC61937 打包 +
+// WASAPI 直通 sink）；未移植的转码路径是上游 audiooutput.ac3transcode（MODE_TRANSCODE / AEEncoderFFmpeg，
+// 上游默认关，本仓不启用）。
 
 #include "kodi/audio/ActiveAE.h"
 
+#include "kodi/audio/AEBitstreamPacker.h"
+#include "kodi/audio/AESinkWASAPI.h"
 #include "kodi/audio/AESinkXAudio.h"
 #include "kodi/audio/AudioFormatCheck.h"
 #include "kodi/audio/AudioSinkAE.h"
@@ -37,6 +41,10 @@ constexpr double kMaxCacheSeconds = 0.4;
 // sink 缓存；起播闸门只看 cacheTotal，水位不能混进来，否则门槛再被抬高一倍。
 constexpr double kMaxWaterSeconds = 0.2;
 constexpr size_t kMaxOutBuffers = 10;    // 输出 FIFO 上限（10 × 20ms = 200ms）
+// #144（评审 P1-2）：sink AddPackets 连续返回错误（copied > 请求帧数，如 WASAPI 的 INT_MAX）时
+// 丢弃该包并重建 sink；达到该次数仍失败则直通上报失败（回退 PCM）。上游 ActiveAESink 的
+// m_extError 同样是「失败即弃用当前输出、由引擎重建 sink」，这里补上次数上限避免无限重试。
+constexpr unsigned int kMaxSinkReopenRetries = 4;
 } // namespace
 
 CActiveAE::CActiveAE() : CThread("ActiveAE")
@@ -68,6 +76,8 @@ void CActiveAE::Shutdown()
 
   CloseStream();
 
+  // #144（评审 P2-4）：引擎已停（StopThread 在上面），这里直接收尾是既有约定。
+  m_pendingSink.reset();
   if (m_sink)
   {
     m_sink->Deinitialize();
@@ -122,38 +132,72 @@ bool CActiveAE::OpenStream(const AEAudioFormat& inputFormat)
         m_inFormat.m_channelLayout.Count() * KodiAudio::BytesPerSample(m_inFormat.m_dataFormat);
   }
 
-  // sink 侧格式：48 kHz / float / 与片源相同声道数。
-  // sink 不在这里初始化：XAudio2 的 voice 有线程亲和性，所有 sink 调用都在
-  // Process()（引擎线程）里做（见头文件 m_sinkNeedsInit 的说明）。
+  // #142 S4c：RAW（直通）分支——上游 ActiveAE::ApplySettingsToFormat 的 MODE_RAW（ActiveAE.cpp:1807-1813）
+  // 不做 PCM 重采样/atempo，格式随输入走；IEC61937 打包在 ProduceOutput 前按上游 ActiveAESink 做。
+  m_rawMode = (m_inFormat.m_dataFormat == AE_FMT_RAW);
   m_outFormat = m_inFormat;
-  m_outFormat.m_dataFormat = AE_FMT_FLOAT;
-  m_outFormat.m_sampleRate = 48000;
-  m_outFormat.m_frames = static_cast<unsigned int>(m_outFormat.m_sampleRate * 0.02); // 20 ms，与 sink 一致
-  m_outFormat.m_frameSize =
-      m_outFormat.m_channelLayout.Count() * 4; // float
-
-  if (!m_sink)
-    m_sink = std::make_unique<CAESinkXAudio>();
-
-  m_resampler = std::make_unique<CAEResampler>();
-  if (!m_resampler->Init(m_inFormat, m_outFormat))
+  if (!m_rawMode)
   {
-    CLog::LogF(LOGERROR, "CActiveAE::OpenStream - resampler init failed");
+    // sink 侧格式：48 kHz / float / 与片源相同声道数。
+    // sink 不在这里初始化：XAudio2 的 voice 有线程亲和性，所有 sink 调用都在
+    // Process()（引擎线程）里做（见头文件 m_sinkNeedsInit 的说明）。
+    m_outFormat.m_dataFormat = AE_FMT_FLOAT;
+    m_outFormat.m_sampleRate = 48000;
+    m_outFormat.m_frames = static_cast<unsigned int>(m_outFormat.m_sampleRate * 0.02); // 20 ms，与 sink 一致
+    m_outFormat.m_frameSize =
+        m_outFormat.m_channelLayout.Count() * 4; // float
+  }
+
+  // #142 S4b：按输出格式选 sink（RAW 直通 → WASAPI；PCM → XAudio2）。
+  // #144（评审 P2-4）：不在调用方线程拆/装旧 sink —— 旧 sink 的 Deinitialize/销毁与新 sink 的
+  // 接管/Initialize 全部交给 Process（引擎线程），与 CloseStream 的线程亲和性约定一致
+  // （XAudio2 voice 亲和性 / CoUninitialize 必须回原线程；在调用方线程 Deinit 曾触发 0xC0000005）。
+  m_pendingSink = CreateSinkFor(m_outFormat);
+  m_sinkReady = false;
+
+  if (m_rawMode)
+  {
+    // 上游 CActiveAESink::OpenSink（ActiveAESink.cpp:929-945）：直通且设备要 IEC 封装时建打包器，
+    // 并把「送 sink 的格式」改成 IEC61937 链路参数（GetOutputRate/GetOutputChannelMap）。
+    // 本仓直通只走 WASAPI（CAESinkWASAPI 枚举出的设备恒 m_wantsIECPassthrough=true）。
+    m_needIecPack = true;
+    m_packer = std::make_unique<CAEBitstreamPacker>();
+    m_outFormat.m_sampleRate = CAEBitstreamPacker::GetOutputRate(m_inFormat.m_streamInfo);
+    m_outFormat.m_channelLayout = CAEBitstreamPacker::GetOutputChannelMap(m_inFormat.m_streamInfo);
+
     m_resampler.reset();
-    return false;
+    m_tempoFilter.reset();
+    m_atempo = 1.0;
+    m_rawQueue.clear();
+    m_rawQueuedMs = 0.0;
+  }
+  else
+  {
+    m_resampler = std::make_unique<CAEResampler>();
+    if (!m_resampler->Init(m_inFormat, m_outFormat))
+    {
+      CLog::LogF(LOGERROR, "CActiveAE::OpenStream - resampler init failed");
+      m_resampler.reset();
+      return false;
+    }
+
+    // 倍速滤镜：输入/输出格式都用输出格式（48 kHz float 交织）——重采样已经由 swr
+    // 在前级做完，atempo 只需要在同格式上变速。Kodi 的 atempo 缓冲池也建在 outputFormat 上
+    // （`CActiveAEStreamBuffers` 的 `m_atempoBuffers(std::make_unique<CAEBufferPoolAtempo>(outputFormat))`）。
+    m_tempoFilter = std::make_unique<CAETempoFilter>();
+    if (!m_tempoFilter->Initialize(m_outFormat.m_dataFormat, m_outFormat.m_sampleRate,
+                                   m_outFormat.m_channelLayout.Count()))
+    {
+      CLog::LogF(LOGWARNING, "CActiveAE::OpenStream - tempo filter 初始化失败，倍速将回退到 swr（会变调）");
+      m_tempoFilter.reset();
+    }
+    m_atempo = 1.0;
   }
 
-  // 倍速滤镜：输入/输出格式都用输出格式（48 kHz float 交织）——重采样已经由 swr
-  // 在前级做完，atempo 只需要在同格式上变速。Kodi 的 atempo 缓冲池也建在 outputFormat 上
-  // （`CActiveAEStreamBuffers` 的 `m_atempoBuffers(std::make_unique<CAEBufferPoolAtempo>(outputFormat))`）。
-  m_tempoFilter = std::make_unique<CAETempoFilter>();
-  if (!m_tempoFilter->Initialize(m_outFormat.m_dataFormat, m_outFormat.m_sampleRate,
-                                 m_outFormat.m_channelLayout.Count()))
-  {
-    CLog::LogF(LOGWARNING, "CActiveAE::OpenStream - tempo filter 初始化失败，倍速将回退到 swr（会变调）");
-    m_tempoFilter.reset();
-  }
-  m_atempo = 1.0;
+  // #144（第三轮评审 P1）：在 raw/pcm 的输出格式都定稿后记录「交给 sink 的请求格式」。
+  // sink 初始化会原地回填 m_outFormat（WASAPI 直通甚至会把 m_dataFormat 改成 S16NE），
+  // 重建时必须从这份未回填的请求格式重新发起（见成员注释与 Process 的 m_sinkNeedsInit 分支）。
+  m_sinkRequestFormat = m_outFormat;
 
   ResetPipeline();
 
@@ -163,6 +207,8 @@ bool CActiveAE::OpenStream(const AEAudioFormat& inputFormat)
   m_paused = true;
   m_draining = false;
   m_drained = false;
+  m_passthroughFailed = false;
+  m_sinkErrorCount = 0;
   m_open = true;
   m_sinkNeedsInit = true;
   m_sinkWantPaused = true;
@@ -179,10 +225,8 @@ bool CActiveAE::OpenStream(const AEAudioFormat& inputFormat)
 
 void CActiveAE::CloseStream()
 {
-  bool wasOpen = false;
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
-    wasOpen = m_open;
     m_open = false;
     // 关流时必须同时清掉「待初始化」：否则引擎线程会在 CloseStream 之后把 sink 再建一次。
     // 主机日志实测：`Closing audio device` 之后又出现 `AESinkXAudio: initialized` +
@@ -190,9 +234,19 @@ void CActiveAE::CloseStream()
     m_sinkNeedsInit = false;
     ResetPipeline();
     m_syncState = CAESyncInfo::SYNC_OFF;
+    m_rawMode = false;
+    m_packer.reset();
+    m_passthroughFailed = false;
+    m_sinkErrorCount = 0;
+    // #144（评审 P2-4）：打开后还没被引擎线程接管的新 sink 直接丢弃（未 Initialize，无资源）；
+    // 引擎线程看到 pendingSink 为空就不会再接管。
+    m_pendingSink.reset();
   }
 
-  if (wasOpen && m_sink)
+  // #144（第三轮评审 P2）：收尾不再以「打开状态（wasOpen）」为条件 —— 引擎运行期因 sink 失败
+  // 自行把 m_open 置 false 时（init 失败 / 连续 INT_MAX 达阈值），旧 sink 里可能仍留着已初始化
+  // 或部分初始化的资源，仍须交给引擎线程 Deinitialize 并复位 m_sinkReady。
+  if (m_sink)
   {
     // XAudio2 的 voice 有线程亲和性，且 CoUninitialize 必须回到 CoInitialize 的那个线程：
     // 引擎线程还活着就交给它（置标志），否则（Shutdown 已 StopThread）在这里直接销毁。
@@ -212,6 +266,10 @@ void CActiveAE::ResetPipeline()
   m_inData.clear();
   m_inFrames = 0;
   m_outFifo.clear();
+  m_rawQueue.clear();
+  m_rawQueuedMs = 0.0;
+  if (m_packer)
+    m_packer->Reset();
   m_nextOutPts = 0;
   m_needPtsBase = true; // seek/flush 之后时间轴由下一条数据重新建立（见 AddData）
   m_framesSubmitted = 0;
@@ -250,6 +308,26 @@ unsigned int CActiveAE::AddData(const uint8_t* const* data,
     return 0;
 
   std::unique_lock<CCriticalSection> lock(m_critSection);
+
+  if (m_rawMode)
+  {
+    // #142 S4c：RAW 直通的 AddData（上游 ActiveAEStream::AddData 的 rawPktComplete 路径,
+    // ActiveAEStream.cpp:295-316：每个压缩帧立即成包缓冲）。本仓 frameSize=1：frames/offset 都是字节。
+    // 缓存上限按包时长（上游 m_streamFreeBuffers 按池容量，等价 MAX_WATER 级）；满了返回 0 让上层重试。
+    const double durMs = std::max(1.0, m_inFormat.m_streamInfo.GetDuration());
+    if (m_rawQueuedMs >= kMaxCacheSeconds * 1000.0)
+      return 0;
+
+    CRawPacket pkt;
+    pkt.data.assign(data[0] + offset, data[0] + offset + frames);
+    pkt.ptsUs = ptsUs;
+    m_rawQueue.push_back(std::move(pkt));
+    m_rawQueuedMs += durMs;
+
+    m_dataAvailable = true;
+    m_dataEvent.Set();
+    return frames;
+  }
 
   // 内部暂存上限（对应上游 m_inputBuffers 的 MAX_CACHE_LEVEL 窗口）；满了返回 0，
   // 让播放线程稍后再来（不阻塞）。它必须与 GetStreamCacheTotal 同源：起播闸门比的是
@@ -346,23 +424,42 @@ void CActiveAE::FlushStream()
 
 void CActiveAE::DrainStream()
 {
+  // #144（第三轮评审 P2）：流已关闭/失败终止（m_open=false）时 Process 不再消费队列
+  // （见 Process 的 `if (!m_open || m_paused || !m_sinkReady)`），队列永远排不空 —— 不能按
+  // 正常排空语义空等满 3s（CVideoPlayerAudio::CloseStream 的 Drain + Destroy(true) 会连调两次，
+  // 持 AudioSinkAE 锁卡约 6s）。已关闭的流排空无意义，立即返回。
+  if (!m_open.load())
+  {
+    m_drained = true;
+    return;
+  }
+
   m_draining = true;
   m_dataEvent.Set();
 
+  bool closed = false;
   XbmcThreads::EndTime<> timeout(3000ms);
   while (!timeout.IsTimePast())
   {
     bool empty;
     {
       std::unique_lock<CCriticalSection> lock(m_critSection);
-      empty = m_outFifo.empty() && m_inFrames == 0;
+      if (!m_open)
+      {
+        // 等待期间引擎因 sink 失败把流关了：排队已不可能被消费，不再空等
+        closed = true;
+        break;
+      }
+      empty = m_outFifo.empty() && m_inFrames == 0 && (!m_rawMode || m_rawQueue.empty());
+      if (m_rawMode && !m_outFifo.empty())
+        empty = false;
     }
     if (empty)
       break;
     KODI::TIME::Sleep(5ms);
   }
 
-  if (m_sink && m_sink->IsInitialized())
+  if (!closed && m_sink && m_sink->IsInitialized())
     m_sink->Drain();
 
   m_drained = true;
@@ -389,6 +486,17 @@ double CActiveAE::MediaTimeRatio() const
 
 double CActiveAE::GetStreamBufferedTime() const
 {
+  if (m_rawMode)
+  {
+    // #142 S4c：RAW 没有 swr/atempo 积压；输入按包时长，输出 FIFO 是 IEC61937 帧（outRate=GetOutputRate）。
+    double mediaSeconds = m_rawQueuedMs / 1000.0;
+    double outFrames = 0.0;
+    for (const auto& buffer : m_outFifo)
+      outFrames += buffer.frames > buffer.offset ? static_cast<double>(buffer.frames - buffer.offset) : 0.0;
+    mediaSeconds += outFrames / std::max(1u, m_outFormat.m_sampleRate);
+    return mediaSeconds;
+  }
+
   const unsigned int inRate = std::max(1u, m_inFormat.m_sampleRate);
   const unsigned int outRate = std::max(1u, m_outFormat.m_sampleRate);
   const double c = MediaTimeRatio();
@@ -476,16 +584,24 @@ CAEStats CActiveAE::GetEngineStats()
 void CActiveAE::SetSinkDeviceChannelsForTest(int channels)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
-  if (!m_sink)
+  if (!XAudioSink())
     m_sink = std::make_unique<CAESinkXAudio>();
-  m_sink->SetDeviceChannelsForTest(channels);
+  XAudioSink()->SetDeviceChannelsForTest(channels);
+}
+
+void CActiveAE::SetSinkFactoryForTest(
+    std::function<std::unique_ptr<IAudioDeviceSink>(const AEAudioFormat&)> factory)
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  m_sinkFactoryForTest = std::move(factory);
 }
 
 int64_t CActiveAE::GetSinkPlayedFrames()
 {
-  if (!m_sink || !m_sinkReady)
+  CAESinkXAudio* x = XAudioSink();
+  if (!x || !m_sinkReady)
     return 0;
-  return m_sink->GetPlayedFrames();
+  return x->GetPlayedFrames();
 }
 
 CAESyncStatus CActiveAE::GetStreamSyncStatus()
@@ -596,6 +712,32 @@ void CActiveAE::UpdateAtempo()
 
 bool CActiveAE::ProduceOutput()
 {
+  if (m_rawMode)
+  {
+    // #142 S4c：RAW 不重采样。每个压缩包经 CAEBitstreamPacker 打 IEC61937 包后成输出缓冲
+    // （对应上游 CActiveAESink::OutputSamples 的 m_needIecPack 分支, ActiveAESink.cpp:1087-1113）。
+    if (m_outFifo.size() >= kMaxOutBuffers || m_rawQueue.empty() || !m_packer)
+      return false;
+
+    CRawPacket pkt = std::move(m_rawQueue.front());
+    m_rawQueue.pop_front();
+    m_rawQueuedMs = std::max(0.0, m_rawQueuedMs - std::max(1.0, m_inFormat.m_streamInfo.GetDuration()));
+
+    m_packer->Reset();
+    m_packer->Pack(m_outFormat.m_streamInfo, pkt.data.data(), static_cast<int>(pkt.data.size()));
+    const unsigned int size = m_packer->GetSize();
+    if (size == 0)
+      return false;
+
+    CSampleBuffer buffer;
+    buffer.data.assign(m_packer->GetBuffer(), m_packer->GetBuffer() + size);
+    buffer.frames = size / std::max(1u, m_outFormat.m_frameSize);
+    buffer.offset = 0;
+    buffer.timestamp = static_cast<int64_t>(pkt.ptsUs);
+    m_outFifo.push_back(std::move(buffer));
+    return true;
+  }
+
   if (!m_resampler || m_inFrames == 0)
     return false;
 
@@ -791,9 +933,11 @@ CSampleBuffer* CActiveAE::SyncStream()
   }
 
   // 22.0：无重采样时播放器在误差超限后会把时钟挪向音频，因此「音频起步晚」不跳帧（跳掉会
-  // 丢开头），交给播放器时钟去追；上限 500ms。本工程不做直通（上游另有 !IsTrueHDPassthrough()）。
+  // 丢开头），交给播放器时钟去追；上限 500ms。TrueHD 直通时不让音频时钟跟随时钟
+  // （上游 !IsTrueHDPassthrough()；#142 起本仓也有直通，TrueHD 直通时 IsTrueHDPassthrough 为 true）。
   constexpr double MAX_LATE_START_MS = 500.0;
-  const bool clockFollowsAudio = !m_resampleMode;
+  // #142 S4c：上游另有 !IsTrueHDPassthrough()（ActiveAE.cpp:2654）：TrueHD 直通时不让音频时钟跟随时钟
+  const bool clockFollowsAudio = !m_resampleMode && !IsTrueHDPassthrough();
   const auto keepAudible = [&](double syncError)
   {
     return std::fabs(syncError) <= threshold ||
@@ -835,21 +979,67 @@ CSampleBuffer* CActiveAE::SyncStream()
   }
 
   // 22.0：误差还在取平均时，那些注定不会被跳掉的样本保持可闻（静音只在将跳帧时生效）。
-  // 本工程不做直通（上游另有 m_mode != MODE_RAW 条件）。
+  // #142 S4c：RAW 直通不适用（上游 m_mode != MODE_RAW 条件；直通静音会打断接收端已锁定的码流）。
   double errorSoFar{0.0};
-  const bool audible = m_syncError.GetSoFar(errorSoFar) && keepAudible(errorSoFar);
+  const bool audible = !m_rawMode && m_syncError.GetSoFar(errorSoFar) && keepAudible(errorSoFar);
   if (m_syncState == CAESyncInfo::SYNC_MUTE && !audible)
   {
     if (!m_outFifo.empty())
     {
       CSampleBuffer& buf = m_outFifo.front();
-      std::fill(buf.data.begin(), buf.data.end(), 0);
+      if (m_rawMode)
+      {
+        // 上游 ActiveAE.cpp:2655-2659：RAW 静音 = 把该包换成一段 pause burst（时长 = 流的一帧时长）
+        buf.rawPause = true;
+        buf.rawPauseMs = m_inFormat.m_streamInfo.GetDuration();
+        buf.data.clear();
+        buf.frames = 0;
+        buf.offset = 0;
+      }
+      else
+      {
+        std::fill(buf.data.begin(), buf.data.end(), 0);
+      }
     }
     return nullptr;
   }
 
   if (m_syncState == CAESyncInfo::SYNC_ADJUST)
   {
+    if (m_rawMode)
+    {
+      // #142 S4c：上游 ActiveAE.cpp:2673-2733 的 MODE_RAW 分支——按整包处理：
+      // 正误差（audio ahead）垫一段 pause burst（≤ 一包时长）；负误差（audio behind）跳整包。
+      const double durationMs = std::max(1.0, m_inFormat.m_streamInfo.GetDuration());
+      m_silence = CSampleBuffer{};
+      if (error > 0)
+      {
+        m_silence.rawPause = true;
+        m_silence.rawPauseMs = std::min(error, durationMs);
+        m_syncError.Correction(-m_silence.rawPauseMs);
+        error -= m_silence.rawPauseMs;
+        if (m_silence.rawPauseMs <= 0.0)
+          m_silence = CSampleBuffer{};
+      }
+      else if (!m_outFifo.empty())
+      {
+        if (-error > durationMs / 2)
+        {
+          m_syncError.Correction(durationMs);
+          error += durationMs;
+          // #144（评审 P1-1）：上游 ActiveAE.cpp:2705-2714 的 RAW 负误差只把该包标成空包
+          // （nb_samples = 0），不把缓冲从队列里拿走。本仓 S4c 写成了 pop_front()，而 Process
+          // 随后仍取 `&m_outFifo.front()` —— FIFO 只有一包时就成了空 deque 上的 front()（崩溃）。
+          // 改回上游语义：把队首置空（offset = frames），由 Process 顶部「队首送完就弹出」的
+          // 循环在下一轮统一弹掉。
+          CSampleBuffer& buf = m_outFifo.front();
+          buf.offset = buf.frames;
+          m_stats.skippedFrames += 1;
+        }
+      }
+    }
+    else
+    {
     // error 是媒体毫秒，垫静音/跳帧的帧数是设备帧：设备帧 = 媒体秒 / c × outRate。
     const double frameScale = static_cast<double>(m_outFormat.m_sampleRate) / MediaTimeRatio();
     if (error > 0)
@@ -909,6 +1099,7 @@ CSampleBuffer* CActiveAE::SyncStream()
         }
       }
     }
+    } // !m_rawMode
 
     if (std::fabs(error) < 30)
     {
@@ -931,6 +1122,8 @@ CSampleBuffer* CActiveAE::SyncStream()
       }
     }
 
+    if (m_rawMode)
+      return m_silence.rawPause ? &m_silence : nullptr;
     return m_silence.frames > 0 ? &m_silence : nullptr;
   }
 
@@ -964,6 +1157,23 @@ void CActiveAE::Process()
         m_sinkNeedsDeinit = false;
       }
 
+      // #144（评审 P2-4）：OpenStream 只把新 sink 放进 m_pendingSink，旧 sink 的收尾与新 sink 的
+      // 接管都在这里（引擎线程）做；顺带清掉可能残留的 m_sinkNeedsDeinit —— 否则下一轮会把刚
+      // 换上的新 sink 又 Deinitialize 掉（CloseStream 置标志、引擎还没来得及消费时就会发生）。
+      if (m_pendingSink)
+      {
+        if (m_sink)
+        {
+          if (m_sink->IsInitialized())
+            m_sink->Deinitialize();
+          m_sink.reset();
+        }
+        m_sink = std::move(m_pendingSink);
+        m_sinkNeedsDeinit = false;
+        m_sinkReady = false;
+        m_sinkErrorCount = 0;
+      }
+
       // 只有流是打开状态才建 sink（CloseStream 已清标志，这里再兜一层，防止竞态下建出没人用的 voice）
       if (m_sinkNeedsInit && m_sink && m_open)
       {
@@ -971,21 +1181,41 @@ void CActiveAE::Process()
           m_sink->Deinitialize();
 
         std::string device;
-        if (!m_sink->Initialize(m_outFormat, device))
+        // #142 S4b：直通（WASAPI）设备名（上游 audiooutput.passthroughdevice，默认 "default"；
+        // 本仓 PCM 走 XAudio，device 仍为空串）。#144（第三轮评审 P1）：RAW 判据统一用 m_rawMode
+        // （不被 sink 回填影响），不用可能被改写成 S16NE 的 m_outFormat.m_dataFormat。
+        if (m_rawMode)
+          device = m_settings.passthroughdevice;
+        // #144（第三轮评审 P1）：每次重建都从「请求格式」（m_sinkRequestFormat，上游
+        // m_requestedFormat 的等价物）重新发起 —— CAESinkWASAPI 会把直通流的 m_dataFormat 原地
+        // 改成 AE_FMT_S16NE（发生在 AudioClientInitialize 之前，失败时也已生效）。拿被回填过的
+        // m_outFormat 重建会按 PCM 格式打开独占流（IEC 字节灌进 PCM 流），并让下面的回退判据失真。
+        AEAudioFormat sinkRequest = m_sinkRequestFormat;
+        if (!m_sink->Initialize(sinkRequest, device))
         {
           CLog::LogF(LOGERROR, "CActiveAE::Process - sink init failed");
+          // #142 S5：直通（RAW）sink 打开失败 → 记账，播放器据此回退 PCM（官方 1206 fallback）
+          if (m_rawMode)
+            m_passthroughFailed = true;
           m_open = false;
         }
         else
         {
+          // sink 回填后的链路/设备格式（上游 m_sinkFormat）：PCM 的设备声道、直通的 IEC 链路参数
+          m_outFormat = sinkRequest;
           m_sinkCacheTotal = m_sink->GetCacheTotal();
           m_sinkReady = true;
+          // 注意：这里不清 m_sinkErrorCount —— 重建成功 ≠ 送包恢复，只有真的送出数据
+          // （copied > 0）才清零；否则「错误→重建→再来一次」会让连续失败计数永远归零、
+          // 达不了阈值（假 sink 自测实测到 10 次错误都只计到 1）。
           m_sink->Pause(); // 等播放控制发 Resume
           m_sinkActuallyPaused = true;
 
           // sink 会按设备回填声道布局（立体声设备 + 6ch 片源时这里就变成 2ch）。
           // 与 Kodi 一样：AE 负责把流格式重采样/下混到设备格式，所以布局变了要重建重采样器。
-          if (m_outFormat.m_channelLayout.Count() != m_inFormat.m_channelLayout.Count())
+          // #142 S4c：RAW 直通不重采样（outFormat 的声道布局是 IEC61937 链路的 2ch，不是下混）。
+          if (!m_rawMode &&
+              m_outFormat.m_channelLayout.Count() != m_inFormat.m_channelLayout.Count())
           {
             CLog::LogF(LOGINFO,
                        "CActiveAE - device format {} ch / {} Hz (stream {} ch / {} Hz): rebuilding resampler",
@@ -1057,7 +1287,8 @@ void CActiveAE::Process()
         {
           m_lastStatusLog = nowDiag;
           const int64_t frontTs = m_outFifo.empty() ? 0 : m_outFifo.front().timestamp;
-          const int64_t played = m_sinkReady ? m_sink->GetPlayedFrames() : 0;
+          const int64_t played =
+              (m_sinkReady && XAudioSink()) ? XAudioSink()->GetPlayedFrames() : 0;
           CLog::LogF(LOGDEBUG,
                      "ActiveAE diag: sinkDelay={:.3f} fifo={} fifoFrames={} in={} buffered={:.3f} frontTs={:.1f}ms played={} clk={:.1f}ms sync={} rr={:.5f} err={:.1f} sil={} skip={}",
                      m_sinkDelay, m_outFifo.size(),
@@ -1093,29 +1324,91 @@ void CActiveAE::Process()
 
           // 缓冲水位过高时先不产出新数据（Kodi MAX_WATER_LEVEL 的等价物）
           CSampleBuffer* extra = SyncStream();
-          CSampleBuffer* out = extra ? extra : &m_outFifo.front();
-
-          unsigned int copied = 0;
-          if (out->frames > out->offset)
+          // #144（评审 P1-1）防御：SyncStream 之后 FIFO 必须仍非空（RAW 丢整包已改为把队首置空
+          // 而不 pop，见 SyncStream）；真出现「没有额外缓冲且 FIFO 已空」时本轮不送包，
+          // 下一轮由 ProduceOutput 补包 —— 绝不对空 deque 取 front()。
+          if (extra || !m_outFifo.empty())
           {
-            uint8_t* plane = out->data.data();
-            copied = m_sink->AddPackets(&plane, out->frames - out->offset, out->offset);
-          }
+            CSampleBuffer* out = extra ? extra : &m_outFifo.front();
 
-          // 只有「有数据要送但 sink 收不下」才算欠载；没有输出缓冲时不算
-          if (copied == 0 && out->frames > out->offset)
-            m_stats.underruns++;
-
-          if (copied > 0)
-          {
-            out->offset += copied;
-            m_framesSubmitted += copied;
-            if (out->offset >= out->frames)
+            // #142 S4c：RAW 的静音/延迟突发（rawPause）先经 PackPause 打成 IEC61937 包（上游
+            // CActiveAESink::OutputSamples:1100-1108），打完以后按普通输出缓冲走下面的送包流程。
+            if (out->rawPause)
             {
+              if (m_packer && out->rawPauseMs > 0.0)
+              {
+                const bool burst = false; // 上游 m_extStreaming（直播）恒 false
+                m_packer->PackPause(m_outFormat.m_streamInfo,
+                                    static_cast<unsigned int>(out->rawPauseMs), burst);
+                const unsigned int size = m_packer->GetSize();
+                out->data.assign(m_packer->GetBuffer(), m_packer->GetBuffer() + size);
+                out->frames = size / std::max(1u, m_outFormat.m_frameSize);
+              }
+              else
+              {
+                out->data.clear();
+                out->frames = 0;
+              }
+              out->offset = 0;
+              out->rawPause = false;
+            }
+
+            unsigned int copied = 0;
+            const unsigned int requested = out->frames > out->offset ? out->frames - out->offset : 0;
+            if (requested > 0)
+            {
+              uint8_t* plane = out->data.data();
+              copied = m_sink->AddPackets(&plane, requested, out->offset);
+            }
+
+            // #144（评审 P1-2）：上游 ActiveAESink.cpp:1167-1177 的 `written > maxFrames` 错误分支。
+            // sink 用「返回值大于请求帧数」当错误哨兵（CAESinkWASAPI 失败/超时返回 INT_MAX 并置
+            // m_isDirty）。不能当已消费帧数：不累加 offset/m_framesSubmitted，丢弃当前输出包
+            // （上游 framesOrPackets = frames，RAW = 1 包），让引擎线程重建 sink；连续失败达上限
+            // 时直通上报失败，播放器走既有 ConsumePassthroughFailure 回退 PCM。
+            if (copied > requested)
+            {
+              CLog::LogF(LOGERROR, "CActiveAE::Process - sink returned error ({} > {}), reopening sink",
+                         copied, requested);
+              m_sinkErrorCount += 1;
               if (!extra)
                 m_outFifo.pop_front();
               else
                 m_silence.frames = 0;
+              m_sinkReady = false;
+              m_sinkNeedsInit = true;
+              if (m_sinkErrorCount >= kMaxSinkReopenRetries)
+              {
+                CLog::LogF(LOGERROR,
+                           "CActiveAE::Process - too many sink errors ({}), giving up on this sink",
+                           m_sinkErrorCount);
+                if (m_rawMode)
+                {
+                  m_passthroughFailed = true;
+                  m_open = false;
+                }
+                m_sinkErrorCount = 0; // PCM：继续重建重试（设备恢复后自愈）
+              }
+            }
+            else
+            {
+              // 只有「有数据要送但 sink 收不下」才算欠载；没有输出缓冲时不算
+              if (copied == 0 && requested > 0)
+                m_stats.underruns++;
+
+              if (copied > 0)
+              {
+                m_sinkErrorCount = 0;
+                out->offset += copied;
+                m_framesSubmitted += copied;
+                if (out->offset >= out->frames)
+                {
+                  if (!extra)
+                    m_outFifo.pop_front();
+                  else
+                    m_silence.frames = 0;
+                }
+              }
             }
           }
         }
@@ -1128,4 +1421,171 @@ void CActiveAE::Process()
   }
 
   CLog::LogF(LOGINFO, "thread end: ActiveAE");
+}
+
+// #142 S4b（上游 ActiveAE.cpp:3034-3068）：直通判定 = 设置开启 + 该类型允许 + 设备能力支持该 RAW 格式。
+// 本仓无 audiooutput.config（AE_CONFIG_FIXED）概念，跳过上游那一条；设置值在 m_settings（S5 由 UI 接）。
+bool CActiveAE::IsTrueHDPassthrough() const
+{
+  // 上游 ActiveAE.cpp:2556-2560
+  return m_rawMode && m_outFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
+}
+
+namespace
+{
+// #142 S5：官方「音频直通」三档（0 关闭 / 1 自动 / 2 强制开启；默认 0 关闭）。
+// 进程级：桥通过 CActiveAE::SetGlobalPassthroughMode 写，引擎在 SupportsRaw 读。
+std::atomic<int> g_passthroughMode{0};
+} // namespace
+
+void CActiveAE::SetGlobalPassthroughMode(int mode)
+{
+  g_passthroughMode.store(mode == 1 ? 1 : (mode == 2 ? 2 : 0));
+}
+
+int CActiveAE::GetGlobalPassthroughMode()
+{
+  return g_passthroughMode.load();
+}
+
+bool CActiveAE::ConsumePassthroughFailure()
+{
+  return m_passthroughFailed.exchange(false);
+}
+
+bool CActiveAE::SupportsRaw(AEAudioFormat& format)
+{
+  // 官方「音频直通」三档（#142 S5）：关闭直接否；自动按设备能力；强制开启跳过设备能力探测。
+  const int passthroughMode = GetGlobalPassthroughMode();
+  if (passthroughMode == 0)
+    return false;
+
+  // check if the format is enabled in settings
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_AC3 && !m_settings.ac3passthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_512 && !m_settings.dtspassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_1024 && !m_settings.dtspassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTS_2048 && !m_settings.dtspassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_CORE && !m_settings.dtspassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3 && !m_settings.eac3passthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD && !m_settings.truehdpassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD && !m_settings.dtshdpassthrough)
+    return false;
+  if (format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA && !m_settings.dtshdpassthrough)
+    return false;
+
+  // 强制开启：不信设备能力表直接尝试（打开失败由播放器收到 m_passthroughFailed 后回退 PCM）
+  if (passthroughMode == 2)
+    return true;
+
+  return SupportsFormat(m_settings.passthroughdevice, format);
+}
+
+// 上游 ActiveAE.cpp:3070-3073：m_settings.usesdtscorefallback（Kodi 默认 true）。
+bool CActiveAE::UsesDtsCoreFallback()
+{
+  return m_settings.usesdtscorefallback;
+}
+
+// #142 S4b：按输出格式选 sink（上游由 CAESinkFactory+ActiveAESink 设备列表完成；本仓只有两个 sink，
+// 且直通只能走 WASAPI（XAudio m_onlyPCM）、PCM 只走 XAudio）。
+std::unique_ptr<IAudioDeviceSink> CActiveAE::CreateSinkFor(const AEAudioFormat& format)
+{
+  // #144（评审补测）：自测注入的假 sink 优先（生产路径 m_sinkFactoryForTest 为空）
+  if (m_sinkFactoryForTest)
+    return m_sinkFactoryForTest(format);
+  if (format.m_dataFormat == AE_FMT_RAW)
+    return std::make_unique<CAESinkWASAPI>();
+  return std::make_unique<CAESinkXAudio>();
+}
+
+CAESinkXAudio* CActiveAE::XAudioSink()
+{
+  return dynamic_cast<CAESinkXAudio*>(m_sink.get());
+}
+
+// 上游 ActiveAESink.cpp:100-160 SupportsFormat(device, format) 的判定逻辑（逐段照搬）：
+// 设备串在本仓只可能是 "default" 或设备 id（没有 "WASAPI:name|friendly" 前缀）；
+// 设备能力列表来自 CAESinkWASAPI::EnumerateDevicesEx（按需枚举一次后缓存）。
+bool CActiveAE::SupportsFormat(const std::string& device, AEAudioFormat& format)
+{
+  if (!m_wasapiDevicesEnumerated)
+  {
+    CAESinkWASAPI::EnumerateDevicesEx(m_wasapiDevices, true);
+    m_wasapiDevicesEnumerated = true;
+  }
+
+  // 上游设备串可能带 "driver:" 前缀（"WASAPI:default"）；本仓 settings.passthroughdevice 直接存设备名，
+  // 兼容剥掉 "WASAPI:" 前缀的写法
+  std::string devName = device;
+  const std::string prefix = "WASAPI:";
+  if (devName.rfind(prefix, 0) == 0)
+    devName.erase(0, prefix.size());
+
+  for (auto& info : m_wasapiDevices)
+  {
+    if (info.m_deviceName != devName)
+      continue;
+
+    bool isRaw = format.m_dataFormat == AE_FMT_RAW;
+    bool formatExists = false;
+
+    // PCM sample rate
+    unsigned int samplerate = format.m_sampleRate;
+
+    if (isRaw && info.m_wantsIECPassthrough)
+    {
+      switch (format.m_streamInfo.m_type)
+      {
+        case CAEStreamInfo::STREAM_TYPE_EAC3:
+          samplerate = 192000;
+          break;
+
+        case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+          if (format.m_streamInfo.m_sampleRate == 48000 ||
+              format.m_streamInfo.m_sampleRate == 96000 ||
+              format.m_streamInfo.m_sampleRate == 192000)
+            samplerate = 192000;
+          else
+            samplerate = 176400;
+          break;
+
+        case CAEStreamInfo::STREAM_TYPE_DTSHD:
+        case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+          samplerate = 192000;
+          break;
+
+        default:
+          break;
+      }
+      formatExists = std::find(info.m_streamTypes.begin(), info.m_streamTypes.end(),
+                               format.m_streamInfo.m_type) != info.m_streamTypes.end();
+    }
+    else if (isRaw && !info.m_wantsIECPassthrough)
+    {
+      samplerate = 48000;
+      formatExists = std::find(info.m_streamTypes.begin(), info.m_streamTypes.end(),
+                               format.m_streamInfo.m_type) != info.m_streamTypes.end();
+    }
+    else // PCM case
+    {
+      formatExists = std::find(info.m_dataFormats.begin(), info.m_dataFormats.end(),
+                               format.m_dataFormat) != info.m_dataFormats.end();
+    }
+
+    // check if samplerate is available
+    if (formatExists)
+    {
+      return std::find(info.m_sampleRates.begin(), info.m_sampleRates.end(), samplerate) !=
+             info.m_sampleRates.end();
+    }
+    return false;
+  }
+  return false;
 }

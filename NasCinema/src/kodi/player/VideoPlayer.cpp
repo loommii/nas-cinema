@@ -1371,10 +1371,11 @@ void CVideoPlayer::HandlePlaySpeed()
         }
       }
       // 直播流：按音频队列水位微调时钟速度
-      // （22.0 在条件里加了 !IsPassthrough()：直通包小、队列水位没意义；本项目不做出直通，恒满足）
+      // 22.0：跳过直通——直通包很小、瞬间排空，GetLevel() 长期接近 0，会立刻 SetSpeedAdjust(-0.05)
+      // 且永远到不了 >10 的恢复阈值，导致 -50ms/s 的时钟漂移（VideoPlayer.cpp:2278-2283）
       else if (m_pInputStream && m_pInputStream->IsRealtime())
       {
-        if (m_CurrentAudio.id >= 0)
+        if (m_CurrentAudio.id >= 0 && !IsPassthrough())
         {
           double adjust = -1.0; // 未决定的标记值
           if (m_clock.GetSpeedAdjust() >= 0 && audioLevel < 5)
@@ -2541,6 +2542,11 @@ bool CVideoPlayer::HasVideo() const
 bool CVideoPlayer::HasAudio() const
 {
   return m_HasAudio;
+}
+
+bool CVideoPlayer::IsPassthrough() const
+{
+  return m_VideoPlayerAudio && m_VideoPlayerAudio->IsPassthrough();
 }
 
 bool CVideoPlayer::CanSeek() const

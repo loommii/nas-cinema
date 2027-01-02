@@ -11,16 +11,142 @@
 #include "kodi/render/dx/DecoderBuffer.h"
 #include "kodi/render/dx/DeviceResources.h"
 #include "kodi/render/dx/DirectXHelper.h"
+#include "kodi/render/dx/DolbyVisionEffect.h"
 #include "kodi/render/dx/RenderContext.h"
 #include "kodi/render/WinSystem.h"
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 using namespace Microsoft::WRL;
+
+namespace
+{
+// ---- #143：Dolby Vision 辅助（22.0rc2 RendererBase.cpp:31-50 / RendererShaders.cpp:26-62）----
+
+// 22.0rc2 RendererBase.cpp:31-40：allowedhdrformats 含 DOLBY_VISION && 显示能力支持 DV。
+// 本仓无 Kodi 设置框架：用进程级「图像显示」四档（0 自动 / 1 SDR / 2 HDR / 3 杜比视界）等价——
+// 自动与杜比视界档允许 DV（是否真启用仍由显示能力 SupportsDolbyVision 决定），SDR/HDR 档不启用。
+bool CanRenderDolbyVision()
+{
+  const int mode = GetVideoDisplayMode();
+  if (mode != 0 && mode != 3)
+    return false;
+
+  auto* winSystem = DX::Windowing();
+  return winSystem && winSystem->GetDisplayHDRCapabilities().SupportsDolbyVision();
+}
+
+// 22.0rc2 RendererBase.cpp:42-50：没有 DV 输出时，DV 流按它的基底层（HDR10/SDR）对待
+bool IsHdrStream(const VideoPicture& picture, bool canRenderDolbyVision)
+{
+  if (picture.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION && canRenderDolbyVision)
+    return true;
+
+  return picture.color_primaries == AVCOL_PRI_BT2020 &&
+         (picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+          picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
+}
+
+// 22.0rc2 RendererShaders.cpp:34-37：effect 能吃的输入格式（解码器纹理或软解 YUV420P10）
+bool IsDolbyVisionEffectFormat(AVPixelFormat format)
+{
+  return format == AV_PIX_FMT_D3D11VA_VLD || format == AV_PIX_FMT_YUV420P10;
+}
+
+// 22.0rc2 RendererShaders.cpp:39-56
+CDolbyVisionEffect::StreamInfo GetStreamInfo(const DoviRpu& rpu,
+                                             AVColorSpace colorSpace,
+                                             AVColorTransferCharacteristic colorTransfer,
+                                             bool fullRange,
+                                             bool hasDisplayMetadata,
+                                             const AVMasteringDisplayMetadata& displayMetadata)
+{
+  CDolbyVisionEffect::StreamInfo stream;
+  stream.profile = rpu.profile;
+  stream.compatibilityId = rpu.compatibilityId;
+  stream.colorSpace = colorSpace;
+  stream.colorTransfer = colorTransfer;
+  stream.fullRange = fullRange;
+  if (hasDisplayMetadata && displayMetadata.has_luminance)
+    stream.maxMasteringLuminance =
+        static_cast<unsigned>(std::lround(av_q2d(displayMetadata.max_luminance)));
+  return stream;
+}
+
+// 22.0rc2 RendererShaders.cpp:58-66
+std::unique_ptr<CDolbyVisionEffect> OpenEffect(bool hdr,
+                                               float fps,
+                                               const CDolbyVisionEffect::StreamInfo& stream)
+{
+  auto effect = std::make_unique<CDolbyVisionEffect>();
+  if (!effect->Open(hdr, fps, stream))
+    return nullptr;
+  return effect;
+}
+
+// 上游 RendererShaders.cpp:341 的 convert_yuv420_p01x（platform/win32/utils/memcpy_sse2.h:316）
+// 标量等价（SSE2 版未移植；与 RendererDXVA.cpp 的上传实现同逻辑）。bpp=10：P010 左对齐 << (16-10)。
+void ConvertYuv420P01x(const uint8_t* const src[],
+                       const int srcStride[],
+                       int height,
+                       int width,
+                       uint8_t* const dst[],
+                       const int dstStride[],
+                       uint8_t bpp)
+{
+  const uint8_t shift = static_cast<uint8_t>(16 - bpp);
+
+  // Luma（上游 copy_plane(src[0], srcStride[0], height, width, dst[0], dstStride[0], bpp)）
+  {
+    size_t samples = static_cast<size_t>(width);
+    if (srcStride[0] > 0)
+      samples = std::min(samples, static_cast<size_t>(srcStride[0]) / 2);
+    if (dstStride[0] > 0)
+      samples = std::min(samples, static_cast<size_t>(dstStride[0]) / 2);
+    for (int y = 0; y < height; y++)
+    {
+      const uint16_t* s =
+          reinterpret_cast<const uint16_t*>(src[0] + static_cast<size_t>(y) * srcStride[0]);
+      uint16_t* d =
+          reinterpret_cast<uint16_t*>(dst[0] + static_cast<size_t>(y) * dstStride[0]);
+      for (size_t x = 0; x < samples; x++)
+        d[x] = static_cast<uint16_t>(s[x] << shift);
+    }
+  }
+
+  // Chroma（上游 convert_yuv420_p01x_chrome：U/V 交织进 dst[1]）
+  {
+    const size_t chromaWidth = static_cast<size_t>((width + 1) >> 1);
+    const size_t chromaHeight = static_cast<size_t>((height + 1) >> 1);
+    size_t samples = chromaWidth;
+    if (srcStride[1] > 0)
+      samples = std::min(samples, static_cast<size_t>(srcStride[1]) / 2);
+    if (srcStride[2] > 0)
+      samples = std::min(samples, static_cast<size_t>(srcStride[2]) / 2);
+    if (dstStride[1] > 0)
+      samples = std::min(samples, static_cast<size_t>(dstStride[1]) / 4);
+    for (size_t y = 0; y < chromaHeight; y++)
+    {
+      const uint16_t* u =
+          reinterpret_cast<const uint16_t*>(src[1] + static_cast<size_t>(y) * srcStride[1]);
+      const uint16_t* v =
+          reinterpret_cast<const uint16_t*>(src[2] + static_cast<size_t>(y) * srcStride[2]);
+      uint16_t* out =
+          reinterpret_cast<uint16_t*>(dst[1] + static_cast<size_t>(y) * dstStride[1]);
+      for (size_t x = 0; x < samples; x++)
+      {
+        out[x * 2] = static_cast<uint16_t>(u[x] << shift);
+        out[x * 2 + 1] = static_cast<uint16_t>(v[x] << shift);
+      }
+    }
+  }
+}
+} // namespace
 
 // ---------------------------------------------------------------- CRenderBuffer
 
@@ -134,6 +260,11 @@ CRendererBase::~CRendererBase()
 {
   auto* winSystem = DX::Windowing();
 
+  // #143（22.0rc2 RendererBase.cpp:173-176）：停播时若仍在 Dolby Vision 输出，先切回原 HDR 状态。
+  // （上游此处会走 SetDolbyVisionOutput(false) 的显示模式切换；仅 m_DolbyVisionOutput 为真才触发。）
+  if (winSystem && m_DolbyVisionOutput)
+    winSystem->SetDolbyVisionOutput(false);
+
   // 播放结束把 Windows 的 HDR 状态恢复成进入播放前的样子。AutoSwitchHDR 关闭时
   // 交换链不会被重建，所以只需要把色空间设回去。
   // t53：析构里不做同步的显示模式切换 —— ToggleHDR 要枚举模式并等异步操作（上限 10 s），
@@ -198,6 +329,8 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
   m_forceSdr = (GetVideoDisplayMode() == 1);
   m_AutoSwitchHDR = !m_forceSdr && winSystem->IsHDRDisplaySettingEnabled();
   m_hdrToggleAttempted = false;
+  // 22.0rc2 RendererBase.cpp:228-238：DV 能力探测只在 Configure 做（枚举 HDMI 显示模式太慢）
+  m_canRenderDolbyVision = CanRenderDolbyVision();
 
   if (m_forceSdr)
   {
@@ -236,9 +369,7 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
     m_initialHdrEnabled = winSystem->IsHDROutput();
     CLog::LogF(LOGDEBUG, "Storing Windows HDR state: {}", m_initialHdrEnabled ? "ON" : "OFF");
 
-    const bool streamIsHDR =
-        (picture.color_primaries == AVCOL_PRI_BT2020) &&
-        (picture.color_transfer == AVCOL_TRC_SMPTE2084 || picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
+    const bool streamIsHDR = IsHdrStream(picture, m_canRenderDolbyVision);
 
     if (streamIsHDR != winSystem->IsHDROutput())
     {
@@ -251,6 +382,29 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
         CLog::LogF(LOGWARNING, "HDR 切换失败，保持 SDR 输出（HDR 片源走输出 shader 的 tone mapping）");
       }
     }
+  }
+
+  // #143（22.0rc2 RendererShaders.cpp:158-182）：Dolby Vision effect 初始化。
+  // 本仓没有 RendererShaders，这段原本在 CRendererShaders::Configure（__super::Configure 之后），
+  // 现在放在基类 Configure 末尾 —— 子类 Configure 随后建立中间目标时用 CurrentIntermediateFormat()。
+  m_dvEffect.reset();
+  m_dvOutput = nullptr;
+  m_dvFrameIdx = UINT64_MAX;
+  m_dvUpload.Release();
+  m_dolbyVisionEffect =
+      picture.videoBuffer && picture.doviRpu &&
+      IsDolbyVisionEffectFormat(picture.videoBuffer->GetFormat());
+  if (m_dolbyVisionEffect)
+  {
+    // opened before the first ProcessHDR(), which only switches to Dolby Vision output for a
+    // working effect
+    m_dvEffect = OpenEffect(IntendToRenderAsHDR(picture), m_fps,
+                            GetStreamInfo(*picture.doviRpu, picture.color_space,
+                                          picture.color_transfer, picture.color_range == 1,
+                                          picture.hasDisplayMetadata, picture.displayMetadata));
+    m_dvEffectDolbyVisionOutput = m_DolbyVisionOutput;
+    if (!m_dvEffect)
+      DisableDolbyVisionEffect("Unable to open the Dolby Vision effect");
   }
 
   return true;
@@ -332,7 +486,17 @@ void CRendererBase::Render(CD3DTexture& target,
   CRect source = sourceRect;      // 可能被 RenderImpl 改（裁剪）
   CRect(destRect).GetQuad(&dest[0]);  // 可能被 RenderImpl 改（旋转）
 
-  RenderImpl(m_IntermediateTarget, source, dest, flags);
+  // #143（22.0rc2 RendererShaders.cpp:208-214）：DV 帧先走系统 DV effect，成功则把 effect
+  // 输出的 display-referred RGB 直接拷进中间目标并跳过 RenderImpl；否则走常规渲染路径。
+  if (RenderDolbyVision(m_IntermediateTarget, buf))
+  {
+    // 上游：DV 路径无 HQ scaler（本仓恒无）→ 直接旋转四边形（等价 RendererShaders :211）
+    ReorderDrawPoints(CRect(dest[0].x, dest[0].y, dest[2].x, dest[2].y), dest);
+  }
+  else
+  {
+    RenderImpl(m_IntermediateTarget, source, dest, flags);
+  }
 
   FinalOutput(m_IntermediateTarget, target, source, dest);
 
@@ -525,8 +689,11 @@ void CRendererBase::CheckVideoParameters()
 
   const int method = m_videoSettings.m_ToneMapMethod;
   const bool isHDRPQ = (buf->color_transfer == AVCOL_TRC_SMPTE2084 && buf->primaries == AVCOL_PRI_BT2020);
-  const bool toneMap = (isHDRPQ && m_HdrType == HDR_TYPE::HDR_NONE_SDR && method != 0);
+  // 22.0rc2 RendererBase.cpp:504：DV effect 输出已是 display-referred，不能再做 tone mapping
+  const bool toneMap = (isHDRPQ && m_HdrType == HDR_TYPE::HDR_NONE_SDR && method != 0 && !m_dolbyVisionEffect);
   const bool hlg = (m_HdrType == HDR_TYPE::HDR_HLG);
+  // 上游另有 `cms = m_colorManager->IsEnabled() && !m_dolbyVisionEffect`（:510）；本仓 CMS 未移植
+  //（m_cmsOn 恒 false），故不参与判定。
 
   if (toneMap != m_toneMapping || hlg != m_useHLGtoPQ || method != m_toneMapMethod)
   {
@@ -645,6 +812,12 @@ void CRendererBase::ProcessHDR(CRenderBuffer* rb)
   // 由 CheckVideoParameters 依据 HDR_NONE_SDR 打开。
   if (m_forceSdr)
   {
+    // 本仓 SDR 强制档位（上游无）：若仍在 DV 输出先退出（恢复原 HDR 状态）
+    if (m_DolbyVisionOutput)
+    {
+      winSystem->SetDolbyVisionOutput(false);
+      m_DolbyVisionOutput = false;
+    }
     if (m_HdrType != HDR_TYPE::HDR_NONE_SDR)
     {
       m_HdrType = HDR_TYPE::HDR_NONE_SDR;
@@ -653,12 +826,27 @@ void CRendererBase::ProcessHDR(CRenderBuffer* rb)
     return;
   }
 
+  // #143（22.0rc2 RendererBase.cpp:645-656）：只有经 DV effect 整形的帧才输出 Dolby Vision，
+  // 且显示要支持 DV（m_canRenderDolbyVision）、允许自动切 HDR 或当前已是 HDR 输出。
+  const bool useDolbyVision = rb->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION &&
+                              m_dolbyVisionEffect && rb->doviRpu && m_canRenderDolbyVision &&
+                              (m_AutoSwitchHDR || winSystem->IsHDROutput());
+  if (useDolbyVision != m_DolbyVisionOutput &&
+      winSystem->SetDolbyVisionOutput(useDolbyVision))
+    m_DolbyVisionOutput = useDolbyVision;
+
   // 流是 HDR 但输出还是 SDR：如果允许自动切换，就把显示切到 HDR。
   // t53：Render() 每帧都会调到这里，而 ToggleHDR 失败时 IsHDROutput() 永远为 false →
   // 无能力显示器上会每帧重试一次「枚举模式 + 等异步操作」，把渲染线程拖垮（实测 60 次/秒、全丢帧）。
   // 所以按渲染器实例只试一次，失败就永久退回 SDR 输出（tone mapping 由 CheckVideoParameters 打开）。
-  if (m_AutoSwitchHDR && !m_hdrToggleAttempted && rb->primaries == AVCOL_PRI_BT2020 &&
-      (rb->color_transfer == AVCOL_TRC_SMPTE2084 || rb->color_transfer == AVCOL_TRC_ARIB_STD_B67) &&
+  // 22.0：DV 输出已开（DV 帧，profile 5 的 color_transfer 不是 PQ）同样要触发自动开 HDR。
+  const bool streamIsDolbyVision =
+      m_DolbyVisionOutput && rb->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION;
+  if (m_AutoSwitchHDR && !m_hdrToggleAttempted &&
+      (streamIsDolbyVision ||
+       (rb->primaries == AVCOL_PRI_BT2020 &&
+        (rb->color_transfer == AVCOL_TRC_SMPTE2084 ||
+         rb->color_transfer == AVCOL_TRC_ARIB_STD_B67))) &&
       !winSystem->IsHDROutput())
   {
     m_hdrToggleAttempted = true;
@@ -679,7 +867,40 @@ void CRendererBase::ProcessHDR(CRenderBuffer* rb)
     return;
   }
 
-  if (rb->color_transfer == AVCOL_TRC_SMPTE2084 && rb->primaries == AVCOL_PRI_BT2020)
+  // Dolby Vision（22.0rc2 RendererBase.cpp:675-711）
+  if (m_DolbyVisionOutput && rb->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    DXGI_HDR_METADATA_HDR10 hdr10 = GetDXGIHDR10MetaData(rb);
+    if (m_HdrType == HDR_TYPE::HDR_DOLBYVISION)
+    {
+      // Set HDR10 metadata only if it differs from previous
+      if (0 != std::memcmp(&hdr10, &m_lastHdr10, sizeof(hdr10)))
+      {
+        winSystem->SetHdrMetaData(hdr10);
+        m_lastHdr10 = hdr10;
+      }
+    }
+    else
+    {
+      if (rb->hasDisplayMetadata || rb->hasLightMetadata)
+      {
+        CLog::LogF(LOGDEBUG,
+                   "Dolby Vision: submitting available HDR10 static metadata (mastering: {}, "
+                   "content light: {})",
+                   rb->hasDisplayMetadata, rb->hasLightMetadata);
+        winSystem->SetHdrMetaData(hdr10);
+        m_lastHdr10 = hdr10;
+      }
+      else
+      {
+        CLog::LogF(LOGDEBUG, "Dolby Vision: no HDR10 static metadata is present");
+      }
+      winSystem->SetHdrColorSpace(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+      m_HdrType = HDR_TYPE::HDR_DOLBYVISION;
+    }
+  }
+  // HDR10
+  else if (rb->color_transfer == AVCOL_TRC_SMPTE2084 && rb->primaries == AVCOL_PRI_BT2020)
   {
     DXGI_HDR_METADATA_HDR10 hdr10 = GetDXGIHDR10MetaData(rb);
     if (m_HdrType == HDR_TYPE::HDR_HDR10)
@@ -749,15 +970,168 @@ bool CRendererBase::IntendToRenderAsHDR(const VideoPicture& picture)
   if (GetVideoDisplayMode() == 1)
     return false;
 
-  const bool streamIsHDR =
-      (picture.color_primaries == AVCOL_PRI_BT2020) &&
-      (picture.color_transfer == AVCOL_TRC_SMPTE2084 || picture.color_transfer == AVCOL_TRC_ARIB_STD_B67);
+  // 22.0rc2 RendererBase.cpp:872-880：DV 流在可渲染 DV 时按 HDR 对待
+  const bool streamIsHDR = IsHdrStream(picture, CanRenderDolbyVision());
 
   auto* winSystem = DX::Windowing();
   const bool canDisplayHDR =
       winSystem && (winSystem->IsHDROutput() || winSystem->IsHDRDisplaySettingEnabled());
 
   return streamIsHDR && canDisplayHDR;
+}
+
+// ---- #143：Dolby Vision 输出实现（22.0rc2 RendererBase.cpp:629-640 + RendererShaders.cpp:226-345）----
+
+void CRendererBase::StopDolbyVisionOutput(CRenderBuffer* rb)
+{
+  if (!m_DolbyVisionOutput)
+    return;
+
+  auto* winSystem = DX::Windowing();
+  if (!winSystem)
+    return;
+
+  winSystem->SetDolbyVisionOutput(false);
+  m_DolbyVisionOutput = false;
+  // reapply the HDR10/SDR state for the frame being rendered
+  m_HdrType = HDR_TYPE::HDR_INVALID;
+  ProcessHDR(rb);
+}
+
+DXGI_FORMAT CRendererBase::CurrentIntermediateFormat() const
+{
+  if (IsDolbyVisionActive())
+    return m_dvEffect->GetOutputFormat();
+  return GetIntermediateTargetFormat();
+}
+
+void CRendererBase::ResetIntermediateTarget()
+{
+  // 默认：source 尺寸 + 子类给的默认格式（非 DV 路径由子类按自己的渲染结构覆盖）
+  CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, false, GetIntermediateTargetFormat());
+}
+
+void CRendererBase::DisableDolbyVisionEffect(const char* reason)
+{
+  // 22.0rc2 RendererShaders.cpp:226-238：Not retried until the next Configure(): ProcessHDR()
+  // would otherwise switch the HDMI output in and out of Dolby Vision mode.
+  CLog::LogF(LOGERROR, "{}, Dolby Vision effect disabled for this stream", reason);
+  m_dvEffect.reset();
+  m_dvOutput = nullptr;
+  m_dvFrameIdx = UINT64_MAX;
+  m_dolbyVisionEffect = false;
+  ResetIntermediateTarget();
+  auto it = m_renderBuffers.find(m_iBufferIndex);
+  if (m_iNumBuffers && it != m_renderBuffers.end() && it->second)
+    StopDolbyVisionOutput(it->second);
+}
+
+bool CRendererBase::RenderDolbyVision(CD3DTexture& target, CRenderBuffer* buf)
+{
+  // 22.0rc2 RendererShaders.cpp:240-318：ProcessHDR() keeps Dolby Vision output off for a frame
+  // without an RPU, which the P010 shader draws instead
+  if (!m_dolbyVisionEffect || !buf->doviRpu || !buf->videoBuffer)
+    return false;
+
+  // The display reports its own colour volume only once it is in Dolby Vision mode, so the
+  // effect is reopened when that changes.
+  const bool hdr = ActualRenderAsHDR();
+  if (!m_dvEffect || m_dvEffect->IsHdrOutput() != hdr ||
+      m_dvEffectDolbyVisionOutput != m_DolbyVisionOutput)
+  {
+    m_dvEffectDolbyVisionOutput = m_DolbyVisionOutput;
+    m_dvOutput = nullptr;
+    m_dvFrameIdx = UINT64_MAX;
+    m_dvEffect =
+        OpenEffect(hdr, m_fps,
+                   GetStreamInfo(*buf->doviRpu, buf->color_space, buf->color_transfer,
+                                 buf->full_range, buf->hasDisplayMetadata, buf->displayMetadata));
+    if (!m_dvEffect)
+    {
+      DisableDolbyVisionEffect("Unable to reopen the Dolby Vision effect");
+      return false;
+    }
+    CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, false, m_dvEffect->GetOutputFormat());
+  }
+
+  // a frame shown more than once must not be fed to the effect again
+  if (buf->frameIdx != m_dvFrameIdx)
+  {
+    ComPtr<ID3D11Resource> resource;
+    unsigned index = 0;
+    if (buf->videoBuffer->GetFormat() == AV_PIX_FMT_D3D11VA_VLD)
+    {
+      if (FAILED(buf->GetResource(&resource, &index)))
+      {
+        DisableDolbyVisionEffect("Unable to open the decoder texture");
+        return false;
+      }
+    }
+    else
+    {
+      if (!UploadDolbyVisionFrame(buf))
+      {
+        DisableDolbyVisionEffect("Unable to upload the frame");
+        return false;
+      }
+      resource = m_dvUpload.Get();
+    }
+
+    const LONGLONG time =
+        m_fps > 0.0f ? static_cast<LONGLONG>(buf->frameIdx / 2 * 10000000.0 / m_fps) : 0;
+    ID3D11Texture2D* output = nullptr;
+    const HRESULT hr =
+        m_dvEffect->Process(resource.Get(), index, buf->doviRpu->data, time, &output);
+    m_dvFrameIdx = buf->frameIdx;
+    if (FAILED(hr))
+    {
+      DisableDolbyVisionEffect("Dolby Vision effect processing failed");
+      return false;
+    }
+    // without new output the target keeps showing the previous one
+    if (output)
+      m_dvOutput = output;
+  }
+
+  if (!m_dvOutput)
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc;
+  m_dvOutput->GetDesc(&desc);
+  const D3D11_BOX box{
+      0, 0, 0, std::min(desc.Width, target.GetWidth()), std::min(desc.Height, target.GetHeight()),
+      1};
+  DX::DeviceResources::Get()->GetD3DContext()->CopySubresourceRegion(target.Get(), 0, 0, 0, 0,
+                                                                     m_dvOutput, 0, &box);
+  return true;
+}
+
+bool CRendererBase::UploadDolbyVisionFrame(CRenderBuffer* buf)
+{
+  // 22.0rc2 RendererShaders.cpp:320-345；FFALIGN(x, 2) 写作 (x + 1) & ~1
+  if (!m_dvUpload.Get() &&
+      !m_dvUpload.Create((m_sourceWidth + 1) & ~1u, (m_sourceHeight + 1) & ~1u, 1,
+                         D3D11_USAGE_DYNAMIC, DXGI_FORMAT_P010))
+  {
+    CLog::LogF(LOGERROR, "Unable to create the Dolby Vision upload texture");
+    return false;
+  }
+
+  D3D11_MAPPED_SUBRESOURCE map;
+  if (!m_dvUpload.LockRect(0, &map, D3D11_MAP_WRITE_DISCARD))
+    return false;
+
+  uint8_t* src[3] = {};
+  int srcStrides[3] = {};
+  buf->videoBuffer->GetPlanes(src);
+  buf->videoBuffer->GetStrides(srcStrides);
+
+  auto* data = static_cast<uint8_t*>(map.pData);
+  uint8_t* dst[] = {data, data + static_cast<size_t>(m_dvUpload.GetHeight()) * map.RowPitch};
+  const int dstStrides[] = {static_cast<int>(map.RowPitch), static_cast<int>(map.RowPitch)};
+  ConvertYuv420P01x(src, srcStrides, m_sourceHeight, m_sourceWidth, dst, dstStrides, 10);
+
+  return m_dvUpload.UnlockRect(0);
 }
 
 bool CRendererBase::Supports(ERENDERFEATURE feature) const

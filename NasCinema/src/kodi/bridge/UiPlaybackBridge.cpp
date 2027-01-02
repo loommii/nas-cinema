@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "Log.h"
+#include "kodi/audio/ActiveAE.h"
 #include "kodi/audio/AESinkXAudio.h"
 #include "kodi/codec/DVDFactoryCodec.h"
 #include "kodi/demux/DVDDemuxFFmpeg.h"
@@ -272,8 +273,9 @@ namespace FnTv::KodiBridge
             // ---- 解码方式：false = 硬解 / true = 软解；下次建视频解码器时生效 ----
             void SetDecodingMode(bool forceSoftware) override;
 
-            // ---- 高级（issue #130）：声道 / 图像显示；只记全局设置，重开播放后生效 ----
+            // ---- 高级（issue #130 / #142）：声道 / 音频直通 / 图像显示；只记全局设置，重开播放后生效 ----
             void SetAudioChannelMode(int officialValue) override;
+            void SetAudioPassthroughMode(int officialValue) override;
             void SetVideoDisplayMode(int officialValue) override;
 
             ui::IPlaybackCapability& Capability() override { return m_capability; }
@@ -1505,13 +1507,27 @@ namespace FnTv::KodiBridge
                 mode == 0 ? "立体声(2ch)" : "环绕声(跟随设备)");
         }
 
+        void UiPlaybackBridge::SetAudioPassthroughMode(int officialValue)
+        {
+            // #142：官方 `PlayerAudioPassSwitchModel` 三档（0 关闭 / 1 自动 / 2 强制开启，缺省关闭）。
+            // 写进音频引擎的进程级全局设置（CActiveAE::SetGlobalPassthroughMode），
+            // 下次 OpenStream 建码器/引擎时读取。
+            const int mode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+            CActiveAE::SetGlobalPassthroughMode(mode);
+            Log("bridge: SetAudioPassthroughMode(%s) 已记录；须重开视频流后生效",
+                mode == 1 ? "自动" : (mode == 2 ? "强制开启" : "关闭"));
+        }
+
         void UiPlaybackBridge::SetVideoDisplayMode(int officialValue)
         {
-            // 0 = 自动 / 1 = SDR / 2 = HDR；杜比视界(3) 不支持，按自动处理。
-            const int mode = officialValue == 1 ? 1 : (officialValue == 2 ? 2 : 0);
+            // #143：官方 PlayerVideoDisplaySwitchModel 四档（0 自动 / 1 SDR / 2 HDR / 3 杜比视界）；
+            // 其它值按 0。写进程级全局设置（WinSystem.cpp），同时联动 CProcessInfo 的 DV RPU
+            // 导出开关（SyncDolbyVisionRpuAllowed）；渲染器在下次 Configure 读取（重开播放生效）。
+            const int mode = officialValue == 1 ? 1
+                             : (officialValue == 2 ? 2 : (officialValue == 3 ? 3 : 0));
             ::SetVideoDisplayMode(mode);
             Log("bridge: SetVideoDisplayMode(%s) 已记录；须重开视频流后生效",
-                mode == 1 ? "SDR" : (mode == 2 ? "HDR" : "自动"));
+                mode == 1 ? "SDR" : (mode == 2 ? "HDR" : (mode == 3 ? "杜比视界" : "自动")));
         }
 
         void UiPlaybackBridge::ApplyPendingAspectRatio()

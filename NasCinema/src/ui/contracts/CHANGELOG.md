@@ -957,3 +957,13 @@
     `HTTP_ERROR_LINK_FAILURE(404, trim_error_invalid_operation)`）；错误页「重试」重新 `play/info`，若出错时
     停在转码档则按原档重建 `play/play` 会话。实现方：`kodi/bridge/UiPlaybackBridge`（`PlayerEventRelay`
     的 `onError(code)` → `NotifyError(code, "http")`）、`ui/screens/PlayerScreen`；假桥/桩不改也能编译。
+- **2027-01-02 音频直通与图像显示档位（#142 S5b、#143 S5，`IPlaybackBridge` 签名变更）**
+  - `IPlaybackBridge` 新增纯虚 `SetAudioPassthroughMode(int officialValue)`：官方 `PlayerAudioPassSwitchModel`
+    三档（0 关闭默认 / 1 自动 / 2 强制开启；其它值按 0）。实现点：`kodi/bridge/UiPlaybackBridge`（写
+    `CActiveAE::SetGlobalPassthroughMode` 并记日志）、`ui/framework/selfcheck/NullPlaybackBridge`、
+    `ui/selfcheck/screens/ScreensSelfCheck` 假桥。该功能也记在 `kodi/contracts/CHANGELOG.md`（本文件按
+    「UI 侧契约改动记这里」补记）。
+  - `SetVideoDisplayMode(int)` 取值域 0..2 扩为 0..3：新增 `3 = 杜比视界`（官方 `PlayerVideoDisplaySwitchModel`：
+    0 自动 / 1 SDR / 2 HDR / 3 杜比视界）；透传链：`UiPlaybackBridge` → `kodi/render/WinSystem` 的
+    `SetVideoDisplayMode`（存 `g_videoDisplayMode`，并同步 `CProcessInfo::SetDolbyVisionRpuAllowed`：仅 0/3 档
+    且系统 DV effect 可用时允许 DV RPU 导出）。

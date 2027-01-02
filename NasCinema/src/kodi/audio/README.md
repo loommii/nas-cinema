@@ -1,7 +1,8 @@
 # 音频链（audio/）
 
-蓝本：`tmp/参考项目/kodi-xbmc-22.0rc2-Piers`（tag `22.0rc2-Piers`；2.0.0 起基线，原 `kodi-xbmc-21.1-Omega`；#138 S7 已对齐 22.0 的晚起步移交、atempo 窗口与 swr 余量补偿）。方案是 **B 方案**：单流、无混音、无直通——
-同步数学（SyncStream / CalcResampleRatio / swr 补偿）与 Kodi 逐项一致，设备层换成 XAudio2。
+蓝本：`tmp/参考项目/kodi-xbmc-22.0rc2-Piers`（tag `22.0rc2-Piers`；2.0.0 起基线，原 `kodi-xbmc-21.1-Omega`；#138 S7 已对齐 22.0 的晚起步移交、atempo 窗口与 swr 余量补偿）。
+方案是 **B 方案**：单流、无混音；**2.1.0（#142）起支持音频直通**（WASAPI exclusive IEC61937，见「二b」）——
+同步数学（SyncStream / CalcResampleRatio / swr 补偿）与 Kodi 逐项一致，PCM 设备层是 XAudio2、直通设备层是 WASAPI。
 
 ## 一、文件
 
@@ -9,9 +10,16 @@
 |---|---|---|---|
 | `AudioFormat.cpp` | a | `Utils/{AEChannelInfo,AEAudioFormat}.cpp` | 契约里 `CAEChannelInfo`/`AEAudioFormat`/`CAEStreamInfo`/`AEDelayStatus` 的实现 |
 | `AEResampler.h/.cpp` | b | `ActiveAE/ActiveAEResampleFFMPEG.*` | swr 封装；`swr_set_compensation` 的公式按上游逐项移植（A/V 纠偏的「变速」） |
-| `AESinkXAudio.h/.cpp` | a | `Sinks/AESinkXAudio.*` | UWP 唯一 sink（XAudio2）：20 ms 端点缓冲、2 个在队缓冲、GetDelay 用 SamplesPlayed |
-| `ActiveAE.h/.cpp` | b | `Engines/ActiveAE/ActiveAE.cpp`、`ActiveAEStream.cpp` | 单流引擎 + **SyncStream 状态机** + CalcResampleRatio |
-| `AudioSinkAE.h/.cpp` | a | `cores/VideoPlayer/AudioSinkAE.*` | `CDVDAudio`：播放控制/AE 之间的桥（契约的 `IAudioSink`） |
+| `AESinkXAudio.h/.cpp` | a | `Sinks/AESinkXAudio.*` | **PCM** sink（XAudio2）：20 ms 端点缓冲、2 个在队缓冲、GetDelay 用 SamplesPlayed（只 PCM，直通不走它） |
+| `ActiveAE.h/.cpp` | b | `Engines/ActiveAE/ActiveAE.cpp`、`ActiveAEStream.cpp` | 单流引擎 + **SyncStream 状态机** + CalcResampleRatio；#142 起含 RAW 直通数据路径（打包、SyncStream 直通分支、三档判据、失败上报）与 PCM/RAW 双 sink 选择 |
+| `AudioSinkAE.h/.cpp` | a | `cores/VideoPlayer/AudioSinkAE.*` | `CDVDAudio`：播放控制/AE 之间的桥（契约的 `IAudioSink`）；含 `GetPassthroughStreamType`、`ConsumePassthroughFailure` |
+| `AEUtil.h/.cpp` | a | `Utils/AEUtil.*` | `CAEUtil` 子集：格式↔位数、流类型/格式名、AV/AA 声道映射、`GenerateSilence` |
+| `AEDeviceInfo.h/.cpp` | a | `Utils/AEDeviceInfo.*` | `CAEDeviceInfo`：设备名/格式/采样率/直通流类型/`m_wantsIECPassthrough`/`m_onlyPassthrough`/`m_onlyPCM` |
+| `AESinkFactoryWin.h/.cpp`、`AESinkFactoryWin10.cpp`、`AESinkFactoryWinRT.cpp` | a | `Sinks/windows/AESinkFactoryWin*` | WinRT 设备枚举（`DeviceInformation`）与 `ActivateAudioInterfaceAsync` 激活；IEC61937 `WAVEFORMATEXTENSIBLE` 构造；`TARGET_WINDOWS_STORE` 分支常开 |
+| `AESinkWASAPI.h/.cpp` | a | `Sinks/AESinkWASAPI.*` | **直通** sink：WASAPI exclusive IEC61937（Xbox 上 `m_onlyPassthrough`；`EnumerateDevicesEx` 探测设备支持的流类型） |
+| `AEPackIEC61937.h/.cpp`、`AEBitstreamPacker.h/.cpp`、`PackerMAT.h/.cpp`、`BitstreamReader.h/.cpp` | a | `Utils/{AEPackIEC61937,AEBitstreamPacker,PackerMAT}.*`、`utils/BitstreamReader.*` | IEC61937 打包（AC3/EAC3/DTS/DTSHD/TrueHD MAT 2.0）；`CAEBitstreamPacker` 按流类型分派 |
+| `AEStreamInfo.h/.cpp` | a | `Utils/AEStreamInfo.*` | `CAEStreamParser`（码流边界/采样率/声道解析；`CAEStreamInfo` 在契约） |
+| `AEEncoder.h`、`AEEncoderFFmpeg.h/.cpp`、`FFmpegHelpers.h` | a | `Encoders/AEEncoderFFmpeg.*`、`Interfaces/AEEncoder.h`、`cores/FFmpeg.h` 子集 | `MODE_TRANSCODE`（EAC3 转码）备用；上游默认关（`audiooutput.ac3transcode`），本仓不启用（对账表 B3 记为不适用） |
 | `selfcheck/AudioSelfCheck.cpp` | 新增 | — | 桌面自测（UWP 包里是空翻译单元） |
 | `selfcheck/StubSwresample.cpp` | 新增 | — | 桌面自测专用的 swr 替身（见下） |
 | `../player/VideoPlayerAudio.h/.cpp` | b | `VideoPlayerAudio.*` | 音频流线程：包队列、Process/ProcessDecoderOutput、SetSyncType |
@@ -34,6 +42,24 @@ demux ─► CVideoPlayerAudio（音频线程）──IAudioCodec──► DVDAu
   `CAudioSinkAE::GetClock()/GetClockSpeed()` 让 AE 读它；sink 只给 `GetDelay`。
 - 误差定义（与 Kodi `ActiveAE.cpp:1974-1982` 一致）：
   `playingPts = buf.timestamp − delay`，`error = playingPts − clock`（ms）。
+
+## 二b、音频直通（#142，2.1.0 起）
+
+对齐上游 22.0rc2 的 `windowsstore` 直通链（WASAPI IEC61937）+ 官方 APK 的三档设置：
+
+```
+demux ─► CVideoPlayerAudio ──► CDVDAudioCodecPassthrough（不解码，NeedPassthrough()=true）
+                              │ CAudioSinkAE::AddPackets
+                              ▼
+        CActiveAE RAW（m_rawQueue 按包时长限流）──ProduceOutput: CAEBitstreamPacker──► IEC61937 帧
+                              ▼
+        CAESinkWASAPI（exclusive，Xbox m_onlyPassthrough）──► HDMI/功放
+```
+
+- **S3 播放器层**：`codec/DVDAudioCodecPassthrough`、`DVDFactoryCodec::CreateAudioCodec(hint, processInfo, allowpassthrough, allowdtshddecode, ptStreamType)`、`AudioSinkAE::GetPassthroughStreamType`、`VideoPlayerAudio` 的 `allowpassthrough` / `SwitchCodecIfNeeded` / `SetSyncType(bool)` / `info.passthrough`、`VideoPlayer::IsPassthrough`（实时流时钟微调跳过直通）。
+- **S4 引擎与 sink**：`CActiveAE::SupportsRaw`/`SupportsFormat`/`UsesDtsCoreFallback`；`OpenStream` 识别 `AE_FMT_RAW`（不建 swr/atempo，`CAEBitstreamPacker` + `GetOutputRate/GetOutputChannelMap`）；`AddData` 字节流入队、`ProduceOutput` 打包、`SyncStream` 直通分支（`clockFollowsAudio && !IsTrueHDPassthrough`、SYNC_MUTE → pause 包、SYNC_ADJUST 垫 pause/丢整包）、`Process` 的 `PackPause`；`CreateSinkFor`（RAW → WASAPI，PCM → XAudio）。
+- **S5 三档 / 回退 / 倍速**：`CActiveAE::SetGlobalPassthroughMode(0 关闭默认 / 1 自动 / 2 强制开启)`（进程级静态）；`SupportsRaw` 按档位（0 否 / 1 设备能力探测 / 2 跳过探测）；RAW sink 打开失败 → `m_passthroughFailed` → `CAudioSinkAE::ConsumePassthroughFailure()` → `VideoPlayerAudio` `m_passthroughFallback` 回退 PCM（等价官方 1206 fallback）；倍速 ≠ 1（暂停不算）强制关直通、回 1.0 恢复（`OpenStream`/`SwitchCodecIfNeeded` 条件 + `PLAYER_SETSPEED` 跨边界换码器）；`IPlaybackBridge::SetAudioPassthroughMode` + `PlayerScreen` 高级「音频直通」（官方顺序 自动/强制开启/关闭，缺省关闭，LocalState `player_audio_passthrough`）。
+- **对账**：见 issue #142（上游逐文件/逐函数，全部「已照搬」或「不适用（理由）」）。**实机验证挂起**：无 HDMI AV 功放/回放设备，功放点亮与 Xbox 分流待条件具备后补验（挂起清单见 issue #142 评论与 PR #144 说明）。
 
 ## 三、第二轮修复后的状态（t9 attempt 2）
 
@@ -101,15 +127,17 @@ dataFormat 已知（不是 `AE_FMT_INVALID`）、每样本字节数 >0、采样�
 # 1) 用 ffmpeg 把素材解成 PCM（不依赖 codec 模块，它另有任务）
 ffmpeg -v error -y -i tmp\probe-test.mp4 -vn -acodec pcm_f32le -ar 44100 -ac 1 -f f32le obj\player-audio-engineer\audio\probe.f32
 
-# 2) 编成控制台程序（-DFNT_AUDIO_SELFCHECK_MAIN 打开自测；链接 xaudio2.lib / ole32.lib）
-cl /std:c++17 /permissive- /utf-8 /EHsc /W3 /DFNT_AUDIO_SELFCHECK_MAIN /I NasCinema\src /I tmp\ffmpeg-uwp-9.0.2\include ^
-   NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread}.cpp ^
+# 2) 编成控制台程序（-DFNT_AUDIO_SELFCHECK_MAIN 打开自测；链接 xaudio2.lib / ole32.lib / windowsapp.lib）
+cl /std:c++17 /permissive- /utf-8 /EHsc /W3 /DFNT_AUDIO_SELFCHECK_MAIN /DNOMINMAX /I NasCinema\src /I tmp\ffmpeg-uwp-9.0.2\include ^
+   NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread,SysInfo}.cpp ^
    NasCinema\src\kodi\clock\{DVDClock,VideoReferenceClock}.cpp ^
    NasCinema\src\kodi\demux\DVDStreamInfo.cpp ^
-   NasCinema\src\kodi\audio\{AudioFormat,AEResampler,AESinkXAudio,ActiveAE,AudioSinkAE}.cpp ^
+   NasCinema\src\kodi\audio\{AudioFormat,AEResampler,AESinkXAudio,ActiveAE,AudioSinkAE,AETempoFilter,AEUtil}.cpp ^
+   NasCinema\src\kodi\audio\{AEPackIEC61937,AEBitstreamPacker,PackerMAT,BitstreamReader}.cpp ^
+   NasCinema\src\kodi\audio\{AEDeviceInfo,AESinkFactoryWin,AESinkFactoryWin10,AESinkFactoryWinRT,AESinkWASAPI}.cpp ^
    NasCinema\src\kodi\player\{ProcessInfo,VideoPlayerAudio}.cpp ^
    NasCinema\src\kodi\audio\selfcheck\{AudioSelfCheck,StubSwresample}.cpp ^
-   /Fe:AudioSelfCheck.exe /link /SUBSYSTEM:CONSOLE xaudio2.lib ole32.lib
+   /Fe:AudioSelfCheck.exe /link /SUBSYSTEM:CONSOLE xaudio2.lib ole32.lib windowsapp.lib
 
 # 3) 跑
 AudioSelfCheck.exe probe.f32 44100 1 6
@@ -118,6 +146,12 @@ AudioSelfCheck.exe probe.f32 44100 1 6
 > `CVideoPlayerAudio` 的构造在 22.0 多了一个 `messageQueueTimeSize` 参（队列时间窗秒数，8.0 即
 > 21.1 的 18 MB 常量），自测里传 `8.0`。VideoPlayerAudio.cpp 依赖 `CDVDStreamInfo`，所以还要带
 > `demux/DVDStreamInfo.cpp` 与 `player/ProcessInfo.cpp`。
+>
+> **#142 起**（S3–S5）自测还要链入直通链的新源文件：`AEUtil`、`AEPackIEC61937`、`AEBitstreamPacker`、
+> `PackerMAT`、`BitstreamReader`、`AEDeviceInfo`、`AESinkFactoryWin`（+`Win10`/`WinRT`）、`AESinkWASAPI`、
+> `SysInfo`（`CSysInfo::IsXbox`）与 `windowsapp.lib`（WinRT 激活 API）；头文件侧 `AESinkFactoryWin.h`
+> 里 IEC61937 GUID 用 `__declspec(uuid)` 显式声明（避开 `DEFINE_GUIDSTRUCT` 与 `ksmedia.h` 的同名宏冲突）。
+> `PlayerSelfCheck` 也链入同一套音频源（它的命令见 `player/README.md` 第五节）。
 
 **注意（为什么有 `StubSwresample.cpp`）**：`tmp/ffmpeg-uwp-9.0.2/lib/*.lib` 是针对 UWP CRT 编的，
 链进桌面 exe 会缺 `__imp_*` / `BCrypt*`（本机没有桌面版 ffmpeg SDK），所以桌面自测用
@@ -158,3 +192,14 @@ AudioSelfCheck.exe probe.f32 44100 1 6
 ```
 
 三次连跑的音画偏差 p95：27.1 / 24.6 / 30.8 ms；墙钟漂移 2.8 / 9.0 / 2.8 ms；seek 后 17.2 / 84.1 / 4.6 ms。
+
+**2027-01-02（#142 S6 复测）**：`AudioSelfCheck probe.f32 44100 1 6` → **52 PASS / 0 失败**
+（原 38 项 + 14 项直通三档/失败标志判据）。
+
+**2027-01-02（#144 评审补测）**：新增 22 项 RAW 引擎假 sink 判据（`RunRawEngineChecks`：P1-1 丢整包不空 FIFO、P1-2 INT_MAX 不计已提交帧并重建/阈值回退、P2-4 OpenStream 不动旧 sink 与引擎线程接管、RAW 端到端 OpenStream→AddData→ProduceOutput 打包→Process→假 sink 收到 6144 字节 IEC 包），22/22 通过；整份自测 **74 PASS / 0 失败**（52 + 22，含真实 XAudio2 基准段）。
+
+**2027-01-02（#144 第三轮复审修复）**：`AudioSelfCheck::RunRawEngineChecks` 再增 19 项（`DummySink` 增加模拟
+`CAESinkWASAPI` 原地回填格式模式：`m_dataFormat=S16NE / frameSize=4 / frames=2880`）：重建入口仍为 `AE_FMT_RAW`、
+回填后重建失败仍回退 PCM、回填后连续 `INT_MAX` 达阈值回退 PCM、`m_open=false` 后 `DrainStream` 立即返回且
+`CloseStream` 仍收尾旧 sink。19/19 通过（整份自测 92 PASS / 1 FAIL：唯一失败为本机真实 XAudio2 时序基准抖动，
+未改动的 HEAD 基线同样复现）。

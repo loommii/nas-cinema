@@ -400,7 +400,22 @@ void CRendererDXVA::CheckVideoParameters()
     }
   }
 
-  // 中间目标 = view 尺寸，格式取转换的输出格式（10bit 交换链 → R10G10B10A2）
+  // 中间目标 = view 尺寸，格式取转换的输出格式（10bit 交换链 → R10G10B10A2）。
+  // #143：DV 帧（effect 生效且有 RPU）时改为源尺寸 + effect 输出格式（上游 RendererShaders
+  // 的中间目标口径：source 尺寸、格式 = effect 的 display-referred RGB 格式）；无 RPU 的 DV 帧
+  // 走 DXVA-HD 的 P010 兜底，回到 view 尺寸 + 转换输出格式（与普通帧同）。
+  if (IsDolbyVisionActive() && buf->doviRpu)
+    CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, false, CurrentIntermediateFormat());
+  else
+    CreateIntermediateTarget(m_viewWidth, m_viewHeight, false, m_conversion.m_outputFormat);
+}
+
+void CRendererDXVA::ResetIntermediateTarget()
+{
+  // #143：DisableDolbyVisionEffect / StopDolbyVisionOutput 时把中间目标恢复为 DXVA 的常规形态。
+  // Configure 早期（view 尚未算出/未收到 Render）跳过 —— CheckVideoParameters 每帧会接管。
+  if (m_viewWidth == 0 || m_viewHeight == 0)
+    return;
   CreateIntermediateTarget(m_viewWidth, m_viewHeight, false, m_conversion.m_outputFormat);
 }
 
