@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h，归类 b。
 //
 // 补丁（相对上游）：
 //   1. 保留 filter graph 分支（去隔行 bwdif / 旋转 transpose、vflip/hflip）；
-//      删 CDVDVideoPPFFmpeg（m_postProc）—— 默认关闭、与软解滤镜无关，不移植。
+//      删 CDVDVideoPPFFmpeg（m_postProc）—— 默认关闭、与软解滤镜无关，不移植
+//      （22.0 上游在 HAVE_LIBPOSTPROC 下改用 std::unique_ptr<IDVDVideoPP>；我们 FFmpeg 9 仍无 postproc）。
 //   2. CDVDVideoCodec/ICallbackHWAccel 由契约 contracts/VideoCodec.h 提供，本头不重复声明。
 //   3. CDVDCodecOptions 在 codec/DVDCodecs.h（上游在 DVDCodecs.h，同位置）。
 //   4. 软解缓冲（CVideoBufferFFmpeg）与池（CVideoBufferPoolFFmpeg）的声明放在本头里：
@@ -20,6 +21,7 @@
 #include "kodi/platform/CriticalSection.h"
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -124,6 +126,7 @@ public:
 
 protected:
   void Dispose();
+  CDVDVideoCodec::VCReturn HandleHwFatal();
   static enum AVPixelFormat GetFormat(struct AVCodecContext* avctx, const AVPixelFormat* fmt);
 
   int FilterOpen(const std::string& filters, bool scale);
@@ -155,6 +158,7 @@ protected:
 
   std::string m_name;
   EDecoderState m_decoderState = STATE_NONE;
+  int m_hwFailedCount = 0; // 22.0：连续 hw 失败计数（只在成功取帧时清零，仅作诊断）
   IHardwareDecoder* m_pHardware = nullptr;
   int m_iLastKeyframe = 0;
   double m_dts = DVD_NOPTS_VALUE;
@@ -174,6 +178,8 @@ protected:
   double m_DAR = 1.0;
   CDVDStreamInfo m_hints;
   CDVDCodecOptions m_options;
+  bool m_exportDoviRpu = false; // 22.0：Dolby Vision RPU 导出开关
+  std::map<int64_t, std::vector<uint8_t>> m_av1DoviRpus; // by packet pts
 
   // 对应 DVDVideoCodecFFmpeg.h:112-125：late frame 的第一层判定
   struct CDropControl

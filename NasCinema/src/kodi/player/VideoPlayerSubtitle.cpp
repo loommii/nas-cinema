@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerSubtitle.cpp（b 类：复制 + 补丁）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerSubtitle.cpp（b 类：复制 + 补丁）。
+// 22.0 对齐（#138 S5a）：连续相同 overlay 合并为 CDVDOverlayGroup；OpenStream 上报字幕解码器名
+// （ProcessInfo::ResetSubtitleCodecInfo/SetSubtitleDecoderName）；Clear/GetSize → ClearSubtitles/GetSubtitleSize。
 // 剪裁说明见头文件。
 #include "kodi/player/VideoPlayerSubtitle.h"
 
@@ -11,6 +13,7 @@
 #include "kodi/player/overlay/DVDOverlayCodecFFmpeg.h"
 #include "kodi/player/overlay/DVDOverlayCodecSSA.h"
 #include "kodi/player/overlay/DVDOverlayCodecText.h"
+#include "kodi/player/ProcessInfo.h"
 #include "kodi/player/overlay/OverlayCodecWebVTT.h"
 #include "kodi/player/subtitles/DVDFactorySubtitle.h"
 #include "kodi/player/subtitles/DVDSubtitleParser.h"
@@ -89,6 +92,23 @@ void CVideoPlayerSubtitle::Flush()
   SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_FLUSH), 0);
 }
 
+namespace
+{
+// 22.0（上游 VideoPlayerSubtitle.cpp:40-54）：一条解码包可能吐出多条同窗口 overlay（如多行 ASS
+// 分别成条），把它们合成一个 CDVDOverlayGroup 再进容器，渲染侧按组当一条字幕处理。
+std::shared_ptr<CDVDOverlayGroup> InitialiseNewOverlayGroup(std::shared_ptr<CDVDOverlay>& overlay)
+{
+  auto group{std::make_shared<CDVDOverlayGroup>()};
+  group->iPTSStartTime = overlay->iPTSStartTime;
+  group->iPTSStopTime = overlay->iPTSStopTime;
+  group->bForced = overlay->bForced;
+  group->replace = overlay->replace;
+  group->SetOverlayContainerFlushable(overlay->IsOverlayContainerFlushable());
+  group->m_overlays.emplace_back(overlay);
+  return group;
+}
+} // namespace
+
 void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority)
 {
   std::unique_lock<CCriticalSection> lock(m_section);
@@ -104,11 +124,22 @@ void CVideoPlayerSubtitle::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priori
 
       if (result == OverlayMessage::OC_OVERLAY)
       {
-        std::shared_ptr<CDVDOverlay> overlay;
-
-        while ((overlay = m_pOverlayCodec->GetOverlay()))
+        // 22.0：把同一显示窗口的连续 overlay 归成一个 CDVDOverlayGroup
+        if (std::shared_ptr<CDVDOverlay> overlay{m_pOverlayCodec->GetOverlay()}; overlay != nullptr)
         {
-          m_pOverlayContainer->ProcessAndAddOverlayIfValid(overlay);
+          auto group{InitialiseNewOverlayGroup(overlay)};
+          while ((overlay = m_pOverlayCodec->GetOverlay()) != nullptr)
+          {
+            if (*group->m_overlays.back() == *overlay)
+              group->m_overlays.emplace_back(overlay);
+            else
+            {
+              m_pOverlayContainer->ProcessAndAddOverlayIfValid(group);
+              group = InitialiseNewOverlayGroup(overlay);
+            }
+          }
+          m_pOverlayContainer->ProcessAndAddOverlayIfValid(group);
+
           if (!m_loggedOverlay)
           {
             m_loggedOverlay = true;
@@ -196,6 +227,8 @@ bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo hints)
 {
   std::unique_lock<CCriticalSection> lock(m_section);
 
+  m_processInfo.ResetSubtitleCodecInfo();
+
   // 先建新 codec，成功后再替换：失败时旧字幕来源保持不动。
   std::unique_ptr<CDVDOverlayCodec> codec = CreateOverlayCodec(hints);
   if (!codec)
@@ -207,7 +240,9 @@ bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo hints)
   CloseStream(false);
   m_streaminfo = hints;
   m_pOverlayCodec = std::move(codec);
-  CLog::Log(LOGDEBUG, "Created subtitles overlay codec: {}", m_pOverlayCodec->GetName());
+  const std::string& name = m_pOverlayCodec->GetName();
+  CLog::Log(LOGDEBUG, "Created subtitles overlay codec: {}", name);
+  m_processInfo.SetSubtitleDecoderName(name);
   return true;
 }
 
@@ -233,6 +268,7 @@ bool CVideoPlayerSubtitle::OpenHlsSubtitle(
   // 与 OpenFile/OpenStream 同款：新 codec 建好后才关掉上一条来源。
   CloseStream(false);
   m_pOverlayCodec = std::move(codec);
+  m_processInfo.SetSubtitleDecoderName(m_pOverlayCodec->GetName());
   m_overlayAdded = false;
   m_hlsStartUs = containerStartUs;
 
@@ -269,7 +305,7 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
   m_overlayAdded = false;
 
   if (!bWaitForBuffers)
-    m_pOverlayContainer->Clear();
+    m_pOverlayContainer->ClearSubtitles(); // 22.0：只清字幕，保留盘片菜单
 }
 
 void CVideoPlayerSubtitle::Process(double pts, double offset)
@@ -317,11 +353,11 @@ void CVideoPlayerSubtitle::Process(double pts, double offset)
 
     if (pts + DVD_SEC_TO_TIME(1) < m_lastPts)
     {
-      m_pOverlayContainer->Clear();
+      m_pOverlayContainer->ClearSubtitles();
       m_pSubtitleFileParser->Reset();
     }
 
-    if (m_pOverlayContainer->GetSize() >= 5)
+    if (m_pOverlayContainer->GetSubtitleSize() >= 5)
       return;
 
     std::shared_ptr<CDVDOverlay> pOverlay = m_pSubtitleFileParser->Parse(pts);
@@ -343,5 +379,5 @@ void CVideoPlayerSubtitle::Process(double pts, double offset)
 bool CVideoPlayerSubtitle::AcceptsData() const
 {
   // FIXME : This may still be causing problems + magic number :(
-  return m_pOverlayContainer->GetSize() < 5;
+  return m_pOverlayContainer->GetSubtitleSize() < 5;
 }

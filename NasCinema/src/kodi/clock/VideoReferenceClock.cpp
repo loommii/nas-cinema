@@ -9,7 +9,7 @@
 #include <cmath>
 #include <mutex>
 
-CVideoReferenceClock::CVideoReferenceClock()
+CVideoReferenceClock::CVideoReferenceClock(bool alwaysRun /* = false */) : m_alwaysRun(alwaysRun)
 {
   m_systemFrequency = CurrentHostFrequency();
   m_lastCounter = CurrentHostCounter();

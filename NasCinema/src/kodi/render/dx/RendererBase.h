@@ -56,6 +56,9 @@ public:
   AVColorPrimaries primaries = AVCOL_PRI_BT709;
   AVColorSpace color_space = AVCOL_SPC_BT709;
   AVColorTransferCharacteristic color_transfer = AVCOL_TRC_BT709;
+  // 22.0：HDR 类型与 Dolby Vision RPU（DoviRpu 见 contracts/VideoPicture.h；本渲染器暂不消费
+  // RPU，只随 CRenderBuffer 一起携带/释放，与 22.0 字段布局一致）
+  StreamHdrType hdrType = StreamHdrType::HDR_TYPE_NONE;
   bool full_range = false;
   int bits = 8;
   uint8_t texBits = 8;
@@ -66,6 +69,7 @@ public:
   AVContentLightMetadata lightMetadata = {};
   std::string stereoMode;
   uint64_t frameIdx = 0;
+  std::shared_ptr<const DoviRpu> doviRpu;
 
 protected:
   CRenderBuffer(AVPixelFormat av_pix_format, unsigned width, unsigned height);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。仅声明，无实现。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。仅声明，无实现。
 #pragma once
 
 // 解码出来的帧的载体：CVideoBuffer（GPU 纹理池）+ 硬件缓冲的能力接口 IHardwareVideoBuffer。
@@ -40,6 +40,8 @@ struct YuvImage
   unsigned int cshift_y;
   unsigned int bpp;
 };
+
+struct AVDRMFrameDescriptor;
 
 class CVideoBuffer;
 class IVideoBufferPool;
@@ -91,6 +93,11 @@ public:
                              const int (&planeOffsets)[YuvImage::MAX_PLANES])
   {
   }
+
+  // Kodi 22.0 新增的缓冲能力钩子：默认空实现，平台缓冲子类（DRM/DMA）才覆写（VideoBuffer.h:111-132）。
+  virtual void SyncStart() {}
+  virtual void SyncEnd() {}
+  virtual AVDRMFrameDescriptor* GetDescriptor() const { return nullptr; }
 
   static bool CopyPicture(YuvImage* pDst, YuvImage* pSrc);
   static bool CopyNV12Picture(YuvImage* pDst, YuvImage* pSrc);

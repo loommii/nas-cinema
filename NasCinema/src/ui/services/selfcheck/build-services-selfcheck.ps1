@@ -1,8 +1,8 @@
 ﻿# 服务层桌面自测（t67）：cl 直编控制台程序，不进 UWP 包。
 # 用法：NasCinema\src\ui\services\selfcheck\build-services-selfcheck.cmd [webp样本路径]
 #
-# 依赖：tmp\ffmpeg-uwp\{include,lib}（libavcodec.a 里必须有 ff_webp_decoder）；
-# 素材：tmp\_apktool\res\mipmap-hdpi\ic_launcher.webp（480x480 有损）与
+# 依赖：tmp\ffmpeg-uwp-9.0.2\{include,lib}（avcodec.lib 里必须有 ff_webp_decoder）；
+# 素材：tmp\参考项目\_apktool\res\mipmap-hdpi\ic_launcher.webp（480x480 有损）与
 #       tmp\svc-ref\lossless.webp（ffmpeg 生成，缺失则该段 SKIP）。
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..\..')).Path
@@ -23,9 +23,9 @@ try {
     }
   }
 
-  $ff = Join-Path $root 'tmp\ffmpeg-uwp'
-  if (-not (Test-Path (Join-Path $ff 'lib\libavcodec.a'))) {
-    Write-Host "缺少 $ff\lib\libavcodec.a（先跑播放器构建脚本准备 ffmpeg）" -ForegroundColor Red
+  $ff = Join-Path $root 'tmp\ffmpeg-uwp-9.0.2'
+  if (-not (Test-Path (Join-Path $ff 'lib\avcodec.lib'))) {
+    Write-Host "缺少 $ff\lib\avcodec.lib（先跑播放器构建脚本准备 ffmpeg）" -ForegroundColor Red
     exit 1
   }
 
@@ -54,8 +54,8 @@ try {
   )
 
   $libs = @(
-    "$ff\lib\libavcodec.a", "$ff\lib\libswresample.a", "$ff\lib\libswscale.a",
-    "$ff\lib\libavutil.a"
+    "$ff\lib\avcodec.lib", "$ff\lib\swresample.lib", "$ff\lib\swscale.lib",
+    "$ff\lib\avutil.lib"
   )
 
   $exe = Join-Path $out 'ServicesSelfCheck.exe'
@@ -67,7 +67,7 @@ try {
     @sources `
     @libs `
     /link /SUBSYSTEM:CONSOLE bcrypt.lib secur32.lib crypt32.lib ws2_32.lib d3d11.lib dxgi.lib `
-    mfplat.lib mfuuid.lib ole32.lib strmiids.lib mfreadwrite.lib wmcodecdspuuid.lib `
+    d3d12.lib mfplat.lib mfuuid.lib ole32.lib strmiids.lib mfreadwrite.lib wmcodecdspuuid.lib `
     windowsapp.lib RuntimeObject.lib
   if ($LASTEXITCODE -ne 0) { Write-Host "编译失败（$LASTEXITCODE）" -ForegroundColor Red; exit $LASTEXITCODE }
 

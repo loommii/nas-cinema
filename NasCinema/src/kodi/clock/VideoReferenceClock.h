@@ -26,7 +26,10 @@
 class CVideoReferenceClock : public IVideoReferenceClock
 {
 public:
-  CVideoReferenceClock();
+  // 22.0：构造增 bool alwaysRun（Kodi 用于 RetroPlayer 的 pacing，要求即使未同步到显示
+  // 也按 vblank 推时钟）。本工程已删 vblank 线程（见头注释），系统时钟恒在跑，
+  // 该参数只为接口对齐而保留，不改变行为。
+  explicit CVideoReferenceClock(bool alwaysRun = false);
   ~CVideoReferenceClock() override = default;
 
   // 系统 tick 轴上的「现在」。速度 1.0 时与原值等价；变速时按 m_ClockSpeed 缩放并
@@ -54,6 +57,7 @@ private:
   double m_clockSpeed{1.0};
   double m_refreshRate{0.0};
   bool m_useDisplayAsClock{false};
+  const bool m_alwaysRun{false}; // 22.0；无 vblank 线程，仅接口对齐（见构造函数注释）
 
   mutable CCriticalSection m_critSection;
 };

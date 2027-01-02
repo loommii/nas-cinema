@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega filesystem/CircularCache.cpp（GPL-2.0-or-later），归类 b。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers filesystem/CircularCache.cpp（GPL-2.0-or-later），归类 b。
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. `#include "threads/SystemClock.h"` → `"kodi/platform/TimeUtils.h"`。
 //   2. Open/Close 去掉 TARGET_WINDOWS 的 CreateFileMapping/MapViewOfFile 分支，统一用
 //      `new uint8_t[m_size]` / `delete[]`（UWP AppContainer 用不了 WOW 映射；与 Kodi POSIX 分支等价）。
 //   3. `fmt::ptr(this)` → `this`（Format.h 对指针支持 `p`）。
+//   4. 22.0 对齐（#138 S4c）：上游 CircularCache.cpp 的 diff 只有 `std::unique_lock<CCriticalSection>` →
+//      CTAD `std::unique_lock`（6 处），无语义变化，未跟（与 S2 的 CTAD 决定一致）；CircularCache.h 无 diff。
 // 其余语句序列与 Kodi 一致（`kodi-port-diff --file filesystem/CircularCache.cpp` 可复核）。
 
 #include "kodi/filesystem/CircularCache.h"

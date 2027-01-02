@@ -6,6 +6,11 @@
 //       GetLatency 用 XAUDIO2_PERFORMANCE_DATA（:218-227）。
 // 剪掉：设备枚举（MMDevice/X3DAudio/XAPO）、编码直通、USB 设备特判。
 // 偏离：AddPackets 队列满时返回 0 而不是阻塞（见头文件说明）。
+// 22.0 评估（#138 S7）：本文件是自研 UWP 精简版（固定 48k float、设备默认声道、2 个常驻
+// 池化缓冲、无按包堆分配），上游 22.0 的 KXAudio2Create 动态加载 / 采样率协商 / 设备探测缓存 /
+// BuildXAudio2Buffer + EOS 包等待（Drain 靠 StreamEnd 重置 SamplesPlayed）都不适用；
+// 我们的 Drain 等 m_framesInBuffers 归零、Deinitialize 由 DestroyVoice 同步收尾，计数器在
+// Deinitialize 清零，不存在上游要解决的 SamplesPlayed 残留与堆缓冲泄漏问题。
 
 #include "kodi/audio/AESinkXAudio.h"
 

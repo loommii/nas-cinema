@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDOverlayContainer.cpp（b 类：复制 + 补丁）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/DVDOverlayContainer.cpp（b 类：复制 + 补丁）。
+// 22.0 对齐（#138 S5a）：ProcessAndAddOverlayIfValid 的 discMenu 隔离与排序、CleanUp 的 discMenu 判等、
+// ClearSubtitles / GetSubtitleSize（std::ranges → std::find_if/count_if，项目是 C++17）。
 //
 // 剪裁：UpdateOverlayInfo 不移植（依赖 DVD 导航与 CDVDOverlaySpu，我们没有）。
 #include "kodi/player/overlay/DVDOverlayContainer.h"
@@ -25,6 +27,9 @@ void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDV
   for (int i = m_overlays.size(); i > 0;)
   {
     i--;
+    // 22.0：字幕与盘片菜单互不截断（菜单由输入流自己管理显示时长）
+    if (m_overlays[i]->IsDiscMenu() != pOverlay->IsDiscMenu())
+      continue;
     if (m_overlays[i]->iPTSStopTime)
     {
       if (!m_overlays[i]->replace)
@@ -37,7 +42,15 @@ void CDVDOverlayContainer::ProcessAndAddOverlayIfValid(const std::shared_ptr<CDV
       m_overlays[i]->iPTSStopTime = pOverlay->iPTSStartTime;
   }
 
-  m_overlays.emplace_back(pOverlay);
+  // Overlays are drawn in container order, and disc menus belong above subtitles
+  // （22.0：字幕插入到第一个盘片菜单之前，没有菜单则追加到末尾）
+  auto position = m_overlays.end();
+  if (!pOverlay->IsDiscMenu())
+    position = std::find_if(m_overlays.begin(), m_overlays.end(),
+                            [](const std::shared_ptr<CDVDOverlay>& overlay) {
+                              return overlay->IsDiscMenu();
+                            });
+  m_overlays.insert(position, pOverlay);
 }
 
 VecOverlays* CDVDOverlayContainer::GetOverlays()
@@ -75,7 +88,10 @@ void CDVDOverlayContainer::CleanUp(double pts)
       while (!bNewer && ++it2 != m_overlays.end())
       {
         const std::shared_ptr<CDVDOverlay>& pOverlay2 = *it2;
-        if (pOverlay2->bForced && pOverlay2->iPTSStartTime <= pts)
+        // There can be multiple overlays queued at same start point.
+        // Skip them to find a new start point.（22.0：只在同类之间比较，字幕与菜单互不顶替）
+        if (pOverlay2->bForced && pOverlay2->IsDiscMenu() == pOverlay->IsDiscMenu() &&
+            pOverlay2->iPTSStartTime <= pts)
           bNewer = true;
       }
 
@@ -107,9 +123,27 @@ void CDVDOverlayContainer::Clear()
   m_overlays.clear();
 }
 
+void CDVDOverlayContainer::ClearSubtitles()
+{
+  std::unique_lock<CCriticalSection> lock(*this);
+  m_overlays.erase(std::remove_if(m_overlays.begin(), m_overlays.end(),
+                                  [](const std::shared_ptr<CDVDOverlay>& ov) {
+                                    return !ov->IsDiscMenu();
+                                  }),
+                   m_overlays.end());
+}
+
 size_t CDVDOverlayContainer::GetSize()
 {
   return m_overlays.size();
+}
+
+size_t CDVDOverlayContainer::GetSubtitleSize()
+{
+  std::unique_lock<CCriticalSection> lock(*this);
+  return static_cast<size_t>(std::count_if(
+      m_overlays.begin(), m_overlays.end(),
+      [](const std::shared_ptr<CDVDOverlay>& ov) { return !ov->IsDiscMenu(); }));
 }
 
 bool CDVDOverlayContainer::ContainsOverlayType(DVDOverlayType type)

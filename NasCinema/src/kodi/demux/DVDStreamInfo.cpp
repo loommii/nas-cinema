@@ -7,10 +7,10 @@
 //   2. `FFmpegExtraData extradata` → `std::shared_ptr<uint8_t[]> extradata` +
 //      `int extradataSize`（契约已定的偏离，见 contracts/README.md 规则二）。
 //   3. 删 `cryptoSession` / `externalInterfaces`（不移植插件与 DRM 体系）。
-//   4. 删 `AVDOVIDecoderConfigurationRecord dovi`（契约的 CDemuxStreamVideo 没有该字段；
-//      Dolby Vision 只靠 hdr_type 区分，不做 RPU 二次处理）。
-//   5. 加 `codec_tag` 字段（上游在 DVDStreamInfo.h 里，契约未收录；DemuxPacket.h 的
-//      CDVDStreamInfo 也没有它，所以 .cpp 内部相关判断一并去掉）。
+//   4. `AVDOVIDecoderConfigurationRecord dovi` 于 2027-01-02（#138 S3）随契约补回
+//      （S3 的 Dolby Vision RPU 导出需要 hints.dovi）。
+//   5. `codec_tag` 字段：初版契约未收录被删；2027-01-02（#138 S5a，OverlayCodecFFmpeg 等要读
+//      hints.codec_tag）随契约补回，Clear/Equal/Assign（从 CDemuxStream::codec_fourcc 来）同步恢复。
 //
 // 语义保持：Equal(COMPARE_EXTRADATA) 比较字节内容而不是指针。
 
@@ -101,6 +101,7 @@ void CDVDStreamInfo::Clear()
   demuxerId = -1;
   source = STREAM_SOURCE_NONE;
   codecOptions = 0;
+  codec_tag = 0;
   flags = 0;
   filename.clear();
   dvd = false;
@@ -131,6 +132,7 @@ void CDVDStreamInfo::Clear()
   masteringMetadata = nullptr;
   contentLightMetadata = nullptr;
   stereo_mode.clear();
+  dovi = {};
 
   channels = 0;
   samplerate = 0;
@@ -144,7 +146,8 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
 {
   if (codec != right.codec || type != right.type ||
       ((compare & COMPARE_ID) && uniqueId != right.uniqueId) ||
-      ((compare & COMPARE_ID) && demuxerId != right.demuxerId) || flags != right.flags)
+      ((compare & COMPARE_ID) && demuxerId != right.demuxerId) || codec_tag != right.codec_tag ||
+      flags != right.flags)
     return false;
 
   if ((compare & COMPARE_EXTRADATA) &&
@@ -166,6 +169,9 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
   if (!MasteringEqual(masteringMetadata, right.masteringMetadata))
     return false;
   if (!ContentLightEqual(contentLightMetadata, right.contentLightMetadata))
+    return false;
+
+  if (std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)) != 0)
     return false;
 
   // AUDIO
@@ -191,6 +197,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   uniqueId = right.uniqueId;
   demuxerId = right.demuxerId;
   source = right.source;
+  codec_tag = right.codec_tag;
   flags = right.flags;
   filename = right.filename;
   dvd = right.dvd;
@@ -233,6 +240,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
   masteringMetadata = right.masteringMetadata;
   contentLightMetadata = right.contentLightMetadata;
   stereo_mode = right.stereo_mode;
+  dovi = right.dovi;
 
   // AUDIO
   channels = right.channels;
@@ -254,6 +262,7 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
   // （上游两者都是 int64_t；契约按「只有一个 demuxer」收窄了）
   demuxerId = static_cast<int>(right.demuxerId);
   source = right.source;
+  codec_tag = right.codec_fourcc;
   profile = right.profile;
   level = right.level;
   flags = static_cast<int>(right.flags);
@@ -297,5 +306,6 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
     masteringMetadata = stream->masteringMetaData;
     contentLightMetadata = stream->contentLightMetaData;
     stereo_mode = stream->stereo_mode;
+    dovi = stream->dovi;
   }
 }

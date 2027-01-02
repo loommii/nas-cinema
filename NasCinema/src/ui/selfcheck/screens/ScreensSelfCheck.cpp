@@ -2847,8 +2847,8 @@ public:
   IPosterLoader& Posters() override { return m_posters; }
   IAssetLoader& Assets() override { return m_assets; }
   // 自测固定一个四段式版本，用来验证「更多」页版本行与关于页版本号真的读了 AppVersion()。
-  // 值与清单当前版本一致（1.9.1.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
-  std::string AppVersion() override { return "1.9.1.0"; }
+  // 值与清单当前版本一致（2.0.0.0），否则截图里的关于页会停在旧版本上（issue #81 走查说过）。
+  std::string AppVersion() override { return "2.0.0.0"; }
   void ClearFilesForTest() { m_storage.ClearFiles(); }
   bool HasFileForTest(std::string_view name) { return m_storage.HasFile(name); }
 

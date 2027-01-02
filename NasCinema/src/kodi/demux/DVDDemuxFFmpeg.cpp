@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S4a）：IsStreaming、probe 简化、mpegts probesize=10MB、跳过 mpegts 重开优化的
+// 新判据（HEVC/VVC/DTS/TrueHD/HD 音频 tag）、ProbedStream 保存/恢复、SeekTime 越过末尾跳过、
+// AVFMT_NOTIMESTAMPS、ParsePacket 改 av_parser_parse2、CreateStreams changes 递增、AddStream 的
+// 附件帧丢弃/BPS 码率/mkv 统计帧率吸附/声道布局直读等。
+// 未移植（与上游 22.0 的差异）：章节（m_chapters / GetChapter*，我们本来就不做章节）、
+// CLanguageTag（仍用 21.1 的 std::string 语言码裁剪逻辑）、program 属性的 scan_all_pmts /
+// 指定节目未解析分支（我们的输入层没有 GetProperty）、tcp/mms 协议分支、bluray、addon、
+// StreamUtils::GetCodecName（保留本地等价实现）、SetSpeed 的 max_smooth_ff_speed 设置项。
 // 源：xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp（2570 行），归类 b。
 //
 // 按职责拆成两个编译单元，内容与上游一一对应、不增删语义：
@@ -314,7 +322,7 @@ int CDVDDemuxFFmpeg::NestedIoOpen(AVFormatContext* s, AVIOContext** pb, const ch
     self->CloseNestedIoIf(raw);
     return AVERROR(ENOMEM);
   }
-  if (input->Seek(0, SEEK_POSSIBLE) == 0)
+  if (input->Seek(0, DVDSTREAM_SEEK_POSSIBLE) == 0)
     context->seekable = 0;
   context->max_packet_size = bufferSize;
   raw->pb = context;
@@ -454,6 +462,25 @@ bool CDVDDemuxFFmpeg::Aborted()
   return false;
 }
 
+bool CDVDDemuxFFmpeg::IsStreaming() const
+{
+  if (m_pInput && m_pInput->IsStreaming())
+    return true;
+
+  if (m_pFormatContext && m_pFormatContext->iformat)
+  {
+    auto names = StringUtils::Split(m_pFormatContext->iformat->name, ",");
+    return std::any_of(names.begin(), names.end(),
+                       [](const std::string& name)
+                       {
+                         return name == "hls" || name == "applehttp" || name == "dash" ||
+                                name == "rtsp" || name == "live_flv";
+                       });
+  }
+
+  return false;
+}
+
 int CDVDDemuxFFmpeg::GetFatalError() const
 {
   const int fromSelf = m_fatalHttpStatus.load(std::memory_order_relaxed);
@@ -570,7 +597,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
         m_playlistInput ? m_playlistInput : m_pInput;
 
     bool seekable = true;
-    if (sourceInput->Seek(0, SEEK_POSSIBLE) == 0)
+    if (sourceInput->Seek(0, DVDSTREAM_SEEK_POSSIBLE) == 0)
       seekable = false;
 
     int bufferSize = 4096;
@@ -596,52 +623,9 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
 
     if (iformat == nullptr)
     {
-      // 让 ffmpeg 自己探格式（上游 :376-382）
-      const bool trySPDIFonly = (m_pInput->GetContent() == "audio/x-spdif-compressed");
-
-      if (!trySPDIFonly)
-        av_probe_input_buffer(m_ioContext, &iformat, strFile.c_str(), nullptr, 0, 0);
-
-      // spdif / dts-in-wav 的二次探测（上游 :389-446）。只在仍需要时才走。
-      if (trySPDIFonly || (iformat && strcmp(iformat->name, "wav") == 0))
-      {
-        AVProbeData pd;
-        const int probeBufferSize = 32768;
-        std::unique_ptr<uint8_t[]> probe_buffer(
-            new uint8_t[probeBufferSize + AVPROBE_PADDING_SIZE]);
-
-        pd.buf = probe_buffer.get();
-        pd.filename = strFile.c_str();
-        pd.buf_size = avio_read(m_ioContext, pd.buf, probeBufferSize);
-        if (pd.buf_size <= 0)
-        {
-          CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::Open - error reading from input stream, {}",
-                    RedactUrl(strFile));
-          return false;
-        }
-        memset(pd.buf + pd.buf_size, 0, AVPROBE_PADDING_SIZE);
-        avio_seek(m_ioContext, 0, SEEK_SET);
-
-        if (trySPDIFonly || (iformat && strcmp(iformat->name, "wav") == 0))
-        {
-          const AVInputFormat* iformat2 = av_find_input_format("spdif");
-          if (iformat2 && iformat2->read_probe(&pd) > AVPROBE_SCORE_MAX / 4)
-          {
-            iformat = iformat2;
-          }
-          else
-          {
-            iformat2 = av_find_input_format("dts");
-            if (iformat2 && iformat2->read_probe(&pd) > AVPROBE_SCORE_MAX / 4)
-              iformat = iformat2;
-            else if (trySPDIFonly)
-            {
-              CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::Open - not spdif or dts file, falling back");
-              return false;
-            }
-          }
-        }
-      }
+      // 22.0：删掉了 spdif / dts-in-wav 的二次探测（上游 :407-410 整块删除），
+      // 直接让 ffmpeg 探格式。
+      av_probe_input_buffer(m_ioContext, &iformat, strFile.c_str(), nullptr, 0, 0);
 
       if (!iformat)
       {
@@ -732,6 +716,10 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
   if (iformat && (strcmp(iformat->name, "mjpeg") == 0) && m_ioContext->seekable == 0)
     av_opt_set_int(m_pFormatContext, "analyzeduration", 500000, 0);
 
+  // 22.0：mpegts 的 probe 窗口翻倍（上游 :495-498）
+  if (iformat && strcmp(iformat->name, "mpegts") == 0)
+    av_opt_set_int(m_pFormatContext, "probesize", 10000000, 0);
+
   bool skipCreateStreams = false;
 
   // 上游 :520-524 的防御性检查
@@ -739,19 +727,45 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
     CLog::LogF(LOGERROR, "Detected number of streams is greater than zero but AVStream array is "
                          "empty. Please report this bug.");
 
-  // mpegts + 非 hevc 时先不建流，等拿到 PAT/PMT（上游 :526-541）
-  if (iformat && (strcmp(iformat->name, "mpegts") == 0) && !fileinfo &&
-      m_pFormatContext->nb_streams > 0 && m_pFormatContext->streams != nullptr &&
-      m_pFormatContext->streams[0]->codecpar->codec_id != AV_CODEC_ID_HEVC)
+  // 22.0（上游 :507-570）：这些编码需要完整分析 —— HEVC/VVC 重开或短 probe 会丢参数，
+  // DTS/TrueHD 的声道与扩展信息在短 probe 下不可靠。命中就放弃「先不建流、重开一次」的优化。
+  // 偏差：上游按 program 属性筛只查目标节目的流；我们没有 GetProperty("program")，查全部流。
+  bool skipTsOptimization = false;
+  bool isMpegTs = iformat && strcmp(iformat->name, "mpegts") == 0;
+  bool isMpegTsWithStreams =
+      isMpegTs && m_pFormatContext->nb_streams > 0 && m_pFormatContext->streams != nullptr;
+  if (isMpegTsWithStreams)
+  {
+    static constexpr int kHdAudioStreamTypes[] = {0x82, 0x83, 0x85, 0x86, 0xA2};
+    for (unsigned int idx = 0; idx < m_pFormatContext->nb_streams; idx++)
+    {
+      const AVCodecParameters* codecpar = m_pFormatContext->streams[idx]->codecpar;
+      if (codecpar->codec_id == AV_CODEC_ID_HEVC || codecpar->codec_id == AV_CODEC_ID_VVC ||
+          codecpar->codec_id == AV_CODEC_ID_DTS || codecpar->codec_id == AV_CODEC_ID_TRUEHD)
+      {
+        skipTsOptimization = true;
+        break;
+      }
+      if (codecpar->codec_id == AV_CODEC_ID_NONE && codecpar->codec_type != AVMEDIA_TYPE_VIDEO &&
+          std::find(std::begin(kHdAudioStreamTypes), std::end(kHdAudioStreamTypes),
+                    static_cast<int>(codecpar->codec_tag)) != std::end(kHdAudioStreamTypes))
+      {
+        skipTsOptimization = true;
+        break;
+      }
+    }
+  }
+
+  // Live/realtime excluded: the full probe would stall playback start by seconds.
+  bool forceFullAnalysis = skipTsOptimization && !pInput->IsRealtime();
+
+  if (isMpegTsWithStreams && !fileinfo && !forceFullAnalysis)
   {
     av_opt_set_int(m_pFormatContext, "analyzeduration", 500000, 0);
     m_checkTransportStream = true;
     skipCreateStreams = true;
   }
-  else if (!iformat || ((strcmp(iformat->name, "mpegts") != 0) ||
-                        ((strcmp(iformat->name, "mpegts") == 0) &&
-                         m_pFormatContext->nb_streams > 0 && m_pFormatContext->streams != nullptr &&
-                         m_pFormatContext->streams[0]->codecpar->codec_id == AV_CODEC_ID_HEVC)))
+  else if (!isMpegTs || forceFullAnalysis)
   {
     m_streaminfo = true;
   }
@@ -802,6 +816,9 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
 
   m_initialProgramNumber = UINT_MAX;
 
+  // 22.0：下面的 mpegts 重开跳过了 avformat_find_stream_info()，先把首次 probe 的流参数放回去
+  RestoreProbedStreamParameters();
+
   // mpegts 且还没见到 pat/pmt 时推迟建流（上游 :603-649）
   if (!skipCreateStreams || m_pFormatContext->nb_programs > 0)
   {
@@ -843,15 +860,152 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<IInputStream>& pInput, bool fil
   if (m_checkTransportStream && m_streaminfo)
   {
     const int64_t duration = m_pFormatContext->duration;
+    SaveProbedStreamParameters();
     std::shared_ptr<IInputStream> pInputStream = m_pInput;
     Dispose();
     m_reopen = true;
-    if (!Open(pInputStream, false))
+    const bool opened = Open(pInputStream, false);
+    ClearProbedStreamParameters();
+    if (!opened)
       return false;
     m_pFormatContext->duration = duration;
   }
 
   return true;
+}
+
+// 22.0 新增（上游 DVDDemuxFFmpeg.cpp:1683-1818）：mpegts 重开时保存/恢复首次 probe 的流参数。
+// 只在重开路径上调用；Open() 里 m_streams 为空，没有可沿用的东西。
+
+void CDVDDemuxFFmpeg::SaveProbedStreamParameters()
+{
+  ClearProbedStreamParameters();
+
+  if (!m_pFormatContext)
+    return;
+
+  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+  {
+    const AVStream* st = m_pFormatContext->streams[i];
+    if (!st || !st->codecpar)
+      continue;
+
+    ProbedStream probed;
+    probed.codecpar.reset(avcodec_parameters_alloc());
+    if (!probed.codecpar)
+      continue;
+
+    if (avcodec_parameters_copy(probed.codecpar.get(), st->codecpar) < 0)
+      continue;
+
+    probed.rFrameRate = st->r_frame_rate;
+    probed.avgFrameRate = st->avg_frame_rate;
+    probed.sampleAspectRatio = st->sample_aspect_ratio;
+    m_probedStreams[static_cast<int>(i)] = std::move(probed);
+  }
+}
+
+void CDVDDemuxFFmpeg::RestoreProbedStreamParameters()
+{
+  if (m_probedStreams.empty() || !m_pFormatContext)
+    return;
+
+  unsigned int restored = 0;
+
+  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
+  {
+    const auto it = m_probedStreams.find(static_cast<int>(i));
+    if (it == m_probedStreams.end())
+      continue;
+
+    AVStream* st = m_pFormatContext->streams[i];
+    const AVCodecParameters* probed = it->second.codecpar.get();
+    if (!st || !st->codecpar || !probed)
+      continue;
+
+    if (st->codecpar->codec_type != probed->codec_type ||
+        st->codecpar->codec_id != probed->codec_id)
+    {
+      CLog::LogF(LOGDEBUG, "stream {} changed across the re-open, keeping the current parameters",
+                 i);
+      continue;
+    }
+
+    if (probed->codec_type == AVMEDIA_TYPE_VIDEO && (probed->width == 0 || probed->height == 0))
+    {
+      CLog::LogF(LOGDEBUG, "stream {} was not fully probed, leaving it to the demuxer", i);
+      continue;
+    }
+
+    // Only fill in what the re-open does not know, and never extradata or ch_layout:
+    // ResetVideoStreams() clears extradata so that TransportStreamVideoState() waits for the
+    // demuxer to find it again, which is what starts playback on an i-frame; a restored ch_layout
+    // outlives the channel count the demuxer resets from the PMT, which IsProgramChange() then
+    // reads as a change and rebuilds the streams for nothing.
+    AVCodecParameters* cur = st->codecpar;
+
+    if (cur->profile == AV_PROFILE_UNKNOWN)
+      cur->profile = probed->profile;
+    if (cur->level == AV_LEVEL_UNKNOWN)
+      cur->level = probed->level;
+    if (cur->format < 0) // AV_PIX_FMT_NONE / AV_SAMPLE_FMT_NONE
+      cur->format = probed->format;
+    if (cur->bit_rate == 0)
+      cur->bit_rate = probed->bit_rate;
+    if (cur->bits_per_coded_sample == 0)
+      cur->bits_per_coded_sample = probed->bits_per_coded_sample;
+    if (cur->bits_per_raw_sample == 0)
+      cur->bits_per_raw_sample = probed->bits_per_raw_sample;
+
+    if (cur->codec_type == AVMEDIA_TYPE_VIDEO)
+    {
+      if (cur->width == 0 || cur->height == 0)
+      {
+        cur->width = probed->width;
+        cur->height = probed->height;
+      }
+      if (cur->sample_aspect_ratio.num == 0)
+        cur->sample_aspect_ratio = probed->sample_aspect_ratio;
+      if (cur->field_order == AV_FIELD_UNKNOWN)
+        cur->field_order = probed->field_order;
+      if (cur->color_range == AVCOL_RANGE_UNSPECIFIED)
+        cur->color_range = probed->color_range;
+      if (cur->color_primaries == AVCOL_PRI_UNSPECIFIED)
+        cur->color_primaries = probed->color_primaries;
+      if (cur->color_trc == AVCOL_TRC_UNSPECIFIED)
+        cur->color_trc = probed->color_trc;
+      if (cur->color_space == AVCOL_SPC_UNSPECIFIED)
+        cur->color_space = probed->color_space;
+      if (cur->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
+        cur->chroma_location = probed->chroma_location;
+
+      if (st->r_frame_rate.num == 0 || st->r_frame_rate.den == 0)
+        st->r_frame_rate = it->second.rFrameRate;
+      if (st->avg_frame_rate.num == 0 || st->avg_frame_rate.den == 0)
+        st->avg_frame_rate = it->second.avgFrameRate;
+      if (st->sample_aspect_ratio.num == 0)
+        st->sample_aspect_ratio = it->second.sampleAspectRatio;
+    }
+    else if (cur->codec_type == AVMEDIA_TYPE_AUDIO)
+    {
+      if (cur->sample_rate == 0)
+        cur->sample_rate = probed->sample_rate;
+      if (cur->block_align == 0)
+        cur->block_align = probed->block_align;
+      if (cur->frame_size == 0)
+        cur->frame_size = probed->frame_size;
+    }
+
+    restored++;
+  }
+
+  CLog::LogF(LOGDEBUG, "restored the probed parameters of {} of {} streams after the re-open",
+             restored, m_probedStreams.size());
+}
+
+void CDVDDemuxFFmpeg::ClearProbedStreamParameters()
+{
+  m_probedStreams.clear();
 }
 
 // 对应 DVDDemuxFFmpeg.cpp:676-704
@@ -1240,7 +1394,7 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
   // 当然不支持 Range seek；真正的 seek 能力在 ffmpeg 的 hls 解复用器里
   // （按分片索引跳转，av_seek_frame → hls_read_seek）。沿用上游这条检查会把
   // 转码流的 seek 全部拒掉，表现就是切档后进度回 0（t110 实机）。
-  if (!m_bHls && !m_pInput->Seek(0, SEEK_POSSIBLE))
+  if (!m_bHls && !m_pInput->Seek(0, DVDSTREAM_SEEK_POSSIBLE))
   {
     CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::SeekTime - input stream reports it is not seekable");
     return false;
@@ -1285,21 +1439,49 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
   int ret;
   {
     std::unique_lock<CCriticalSection> lock(m_critSection);
-    ret = av_seek_frame(m_pFormatContext, m_seekStream, seek_pts,
-                        backwards ? AVSEEK_FLAG_BACKWARD : 0);
+
+    // 22.0（上游 :1377-1420）：mp3 与 .sup 上面没加 start_time，阈值也不加
+    int64_t starttime = (ismp3 || m_bSup) ? 0 : m_pFormatContext->start_time;
+    if (m_checkTransportStream)
+    {
+      AVStream* st = m_pFormatContext->streams[m_seekStream];
+      starttime = av_rescale(static_cast<int64_t>(m_startTime), st->time_base.num,
+                             st->time_base.den);
+    }
+
+    // an unknown timing is AV_NOPTS_VALUE, i.e. INT64_MIN, and would put the threshold
+    // below every possible target
+    const bool timingsKnown =
+        m_pFormatContext->duration > 0 && starttime != static_cast<int64_t>(AV_NOPTS_VALUE);
+    const bool beyondEof = timingsKnown && seek_pts >= (m_pFormatContext->duration + starttime);
+
+    // a duration derived from the bitrate undershoots on VBR content, so it is no boundary
+    // to decide a seek on
+    const bool durationIsMeasured =
+        m_pFormatContext->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE;
+
+    // past the end there is no index entry to seek to, so av_seek_frame() scans the rest of
+    // the file packet by packet before failing - minutes on a network source. The outcome is
+    // known here, so skip it. Not for transport streams (target in ticks vs duration in
+    // AV_TIME_BASE units) or realtime sources (the file may have grown past its duration).
+    const bool skipSeek =
+        beyondEof && durationIsMeasured && !m_checkTransportStream && !m_pInput->IsRealtime();
+
+    if (skipSeek)
+    {
+      CLog::Log(LOGDEBUG,
+                "CDVDDemuxFFmpeg::{} - target {} is past the end of the stream, skipping the seek",
+                __FUNCTION__, seek_pts);
+      ret = -1;
+    }
+    else
+      ret = av_seek_frame(m_pFormatContext, m_seekStream, seek_pts,
+                          backwards ? AVSEEK_FLAG_BACKWARD : 0);
 
     if (ret < 0)
     {
-      int64_t starttime = m_pFormatContext->start_time;
-      if (m_checkTransportStream)
-      {
-        AVStream* st = m_pFormatContext->streams[m_seekStream];
-        starttime = av_rescale(static_cast<int64_t>(m_startTime), st->time_base.num,
-                               st->time_base.den);
-      }
-
       // 越过末尾时 demuxer 会返回失败：非实时流直接关掉输入，等价于 EOF
-      if (m_pFormatContext->duration && seek_pts >= (m_pFormatContext->duration + starttime))
+      if (beyondEof)
       {
         if (!m_pInput->IsRealtime())
           m_pInput->Close();
@@ -1314,8 +1496,8 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
 
     if (ret >= 0)
     {
-      // 上游 :1356-1358：demuxer 自己实现 read_seek 时，下一帧可能不是关键帧
-      if (m_pFormatContext->iformat->read_seek)
+      // 22.0：不再看 demuxer 是否实现 read_seek，改看格式是否声明没有时间戳
+      if (!(m_pFormatContext->iformat->flags & AVFMT_NOTIMESTAMPS))
         m_seekToKeyFrame = true;
       m_currentPts = DVD_NOPTS_VALUE;
     }

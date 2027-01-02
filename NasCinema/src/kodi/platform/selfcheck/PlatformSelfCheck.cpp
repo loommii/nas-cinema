@@ -141,6 +141,14 @@ bool PlatformSelfCheck()
     queue.Init();
     queue.SetMaxDataSize(1024 * 1024);
 
+    // 22.0 契约对齐（#138 S2）：时间窗默认 1/4 秒；SetMaxTimeSize 不再 clamp 到 ≥1s；
+    // 时间戳全无效（数据型队列）时 GetTimeSize 返回 0.0、GetLevel(true) 走数据量分支
+    ok = ok && queue.GetMaxTimeSize() == 0.25;
+    queue.SetMaxTimeSize(2.0);
+    ok = ok && queue.GetMaxTimeSize() == 0.5;
+    ok = ok && queue.GetTimeSize() == 0.0;
+    ok = ok && queue.GetLevel(true) == 0;
+
     auto msg = std::make_shared<CDVDMsgInt>(CDVDMsg::GENERAL_PAUSE, 42);
     ok = ok && queue.Put(msg) == MSGQ_OK;
 

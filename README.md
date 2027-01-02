@@ -143,7 +143,7 @@ deploy-xbox.cmd -ConsoleIp <主机IP> -User <主机用户名> -SkipDeps
 
 **Q：解码能力？**
 
-播放层是自移植的 Kodi 21.1 播放内核（ffmpeg 解封装 + D3D11VA/DXVA 硬解），解码能力取决于主机的
+播放层是自移植的 Kodi 22.0 播放内核（2.0.0 起基线 22.0rc2-Piers，原 21.1-Omega；ffmpeg 解封装 + D3D11VA/DXVA 硬解），解码能力取决于主机的
 硬件解码器：
 
 | 编码格式 | 最大分辨率和帧速率 | 支持的最高配置文件 | 控制台支持 |
@@ -172,7 +172,7 @@ Xbox Series 实机验证；One 系列与 4K60 未实机验证。
 # Acknowledgement
 
 - [飞牛影视（fnOS）](https://www.fnnas.com/) —— 接口语义与视觉基准的参考来源
-- [Kodi](https://kodi.tv/) —— 播放层（`NasCinema/src/kodi/`）移植自 Kodi 21.1-Omega
+- [Kodi](https://kodi.tv/) —— 播放层（`NasCinema/src/kodi/`）移植自 Kodi 22.0rc2-Piers（原 21.1-Omega）
 - Microsoft —— UWP / MSBuild / Device Portal 文档；Xbox 系统虚拟键盘与 D2D 渲染平台事实；
   手柄提示图标来自 [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons)（MIT，© Microsoft Corporation，
   许可证见 `NasCinema/Assets/fn/FluentUI-Icons-LICENSE.txt`）

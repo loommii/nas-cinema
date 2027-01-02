@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega，22.0rc2-Piers 对齐（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DXVA.h，归类 b。
+// 22.0 上游 diff 仅把 std::unique_lock<CCriticalSection> 改成 CTAD 写法，无语义变化（未跟）。
 //
 // 补丁（相对上游）：
 //   1. CDecoder : IHardwareDecoder, ID3DResource → 只留 IHardwareDecoder。

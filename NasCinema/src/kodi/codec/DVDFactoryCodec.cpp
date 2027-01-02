@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 22.0rc2 上游 diff 仅 unique_lock CTAD / 注释拼写 / addon 枚举（我们无 addon），无逻辑变化（#138 S3b）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp，归类 b。补丁见 DVDFactoryCodec.h。
 
 #include "kodi/codec/DVDFactoryCodec.h"

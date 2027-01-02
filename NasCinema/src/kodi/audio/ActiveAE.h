@@ -97,6 +97,17 @@ public:
 
   double GetLastError() const { return m_lastError; }
 
+  // 22.0（ActiveAEStream.h:69-77）：本轮窗口还没到点时的当前平均误差。
+  // SyncStream 用它判断「还在取平均、但已注定不会被跳掉的样本」是否应继续保持可闻。
+  bool GetSoFar(double& error) const
+  {
+    if (m_count == 0)
+      return false;
+
+    error = Get();
+    return true;
+  }
+
   // Kodi `CSyncError::GetLastError(unsigned int& time)`（ActiveAEStream.h:69-73）：
   // time 输出本轮误差窗口的起点（m_timer 的设定时刻）。CAudioSinkAE 靠「值变了」判断有新误差，
   // 变了才把 error/rr 写进 sink（AudioSinkAE.cpp:98-108）。
@@ -110,6 +121,12 @@ public:
   }
 
   void Correction(double correction) { m_buffer += correction; }
+
+  // 直接写「上报给 sink 的最近一次误差」（GetLastError 的返回值）。
+  // 22.0 late-start 移交路径用：上游在 Flush 后调 Correction(error)（它的 Correction 是
+  // m_lastError += correction），本工程 Correction 改的是当前窗口累计 m_buffer（见 SetStreamSyncAdjust
+  // 注释），此处用 SetLastError 达到同一效果，不动既有纠偏语义。
+  void SetLastError(double error) { m_lastError = error; }
 
 private:
   double Get() const { return m_count > 0 ? m_buffer / m_count : 0.0; }
@@ -299,6 +316,9 @@ protected:
   double m_clockSpeed{1.0};
   std::chrono::milliseconds m_errorInterval{1000};
   CSyncError m_syncError;
+  // 22.0（ActiveAEStream.h:259-260）：晚起步的音频已交给播放器时钟后置位；
+  // 下一次平均误差只在被明确处理后才重新生效（见 SyncStream 的 lateStartHandedOver 分支）。
+  bool m_lateStartHandedOver{false};
 
   float m_volume{1.0f};
   float m_amplification{1.0f};

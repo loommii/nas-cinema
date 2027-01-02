@@ -147,11 +147,11 @@ public:
 
   int GetChunkSize() override { return 64 * 1024; }
 
-  int IoControl(XFILE::EIoControl request, void* param) override
+  int IoControl(XFILE::IOControl request, void* param) override
   {
-    if (request == XFILE::IOCTRL_SEEK_POSSIBLE)
+    if (request == XFILE::IOControl::SEEK_POSSIBLE)
       return 1;
-    if (request == XFILE::IOCTRL_CACHE_SETRATE)
+    if (request == XFILE::IOControl::CACHE_SETRATE)
     {
       m_rate = *static_cast<uint32_t*>(param);
       return 0;
@@ -229,10 +229,10 @@ int main()
     XFILE::CFileCache cache(XFILE::READ_AUDIO_VIDEO, std::move(src));
     Check(cache.Open("memory://status"), "Open(status)");
     XFILE::SCacheStatus st{};
-    Check(cache.IoControl(XFILE::IOCTRL_CACHE_STATUS, &st) == 0, "cache status IoControl");
+    Check(cache.IoControl(XFILE::IOControl::CACHE_STATUS, &st) == 0, "cache status IoControl");
     Check(st.maxforward > 0, "maxforward > 0");
     uint32_t rate = 1024 * 1024;
-    Check(cache.IoControl(XFILE::IOCTRL_CACHE_SETRATE, &rate) == 0, "set rate IoControl");
+    Check(cache.IoControl(XFILE::IOControl::CACHE_SETRATE, &rate) == 0, "set rate IoControl");
     cache.Close();
   }
 
@@ -362,7 +362,7 @@ int main()
       farOk = farBuf[i] == static_cast<uint8_t>(((7 * 1024 * 1024 + i) * 31 + 7) & 0xff);
     Check(farOk, "disk read after far seek matches source");
     XFILE::SCacheStatus st{};
-    Check(cache.IoControl(XFILE::IOCTRL_CACHE_STATUS, &st) == 0, "disk cache status");
+    Check(cache.IoControl(XFILE::IOControl::CACHE_STATUS, &st) == 0, "disk cache status");
     Check(st.maxforward == 4 * 1024 * 1024, "disk maxforward = min(readAhead, maxBytes)");
     cache.Close();
   }
@@ -397,7 +397,7 @@ int main()
       same = got[i] == static_cast<uint8_t>((i * 31 + 7) & 0xff);
     Check(same, "odd-eof read all bytes match (tail block shorter than blockSize)");
     XFILE::SCacheStatus st{};
-    Check(cache.IoControl(XFILE::IOCTRL_CACHE_STATUS, &st) == 0, "odd-eof cache status");
+    Check(cache.IoControl(XFILE::IOControl::CACHE_STATUS, &st) == 0, "odd-eof cache status");
     Check(cache.Read(got.data(), 16) == 0, "odd-eof returns 0 at end");
     cache.Close();
   }
@@ -452,9 +452,9 @@ int main()
       int64_t GetLength() override { return static_cast<int64_t>(m_data.size()); }
       void Close() override {}
       int GetChunkSize() override { return 256 * 1024; }
-      int IoControl(XFILE::EIoControl r, void*) override
+      int IoControl(XFILE::IOControl r, void*) override
       {
-        return r == XFILE::IOCTRL_SEEK_POSSIBLE ? 1 : -1;
+        return r == XFILE::IOControl::SEEK_POSSIBLE ? 1 : -1;
       }
 
     private:
@@ -517,6 +517,108 @@ int main()
     uint8_t b[16];
     Check(cache.Read(b, sizeof(b)) > 0 && b[0] == static_cast<uint8_t>((0 * 31 + 7) & 0xff),
           "read after failed seek still correct");
+    cache.Close();
+  }
+
+  // 10) 源 seek 失败状态机（22.0 对齐，#138 S4c）：源声称可 seek 但实际 Seek 失败时，
+  //     FileCache::Seek 必须返回 -1（而不是把失败当成缓存未命中继续等），且源位置标为不可信；
+  //     源恢复后再次 Seek 会无条件重试源 seek 并成功，数据仍正确。
+  {
+    class FailingSeekSource : public XFILE::IFile
+    {
+    public:
+      explicit FailingSeekSource(size_t size) : m_data(size)
+      {
+        for (size_t i = 0; i < size; ++i)
+          m_data[i] = static_cast<uint8_t>((i * 31 + 7) & 0xff);
+      }
+      bool Open(const std::string&) override
+      {
+        m_pos = 0;
+        return true;
+      }
+      bool Exists(const std::string&) override { return true; }
+      ssize_t Read(void* buf, size_t n) override
+      {
+        const int64_t limit =
+            std::min<int64_t>(m_readableLimit.load(), static_cast<int64_t>(m_data.size()));
+        if (m_pos >= limit)
+          return 0;
+        const size_t k = std::min<size_t>(n, static_cast<size_t>(limit - m_pos));
+        std::memcpy(buf, m_data.data() + m_pos, k);
+        m_pos += static_cast<int64_t>(k);
+        return static_cast<ssize_t>(k);
+      }
+      int64_t Seek(int64_t p, int w = 0) override
+      {
+        if (m_failSeek)
+        {
+          ::SetLastError(ERROR_SEEK); // 模拟源 seek 失败
+          return -1;
+        }
+        if (w == SEEK_CUR)
+          p = m_pos + p;
+        else if (w == SEEK_END)
+          p = static_cast<int64_t>(m_data.size()) + p;
+        m_pos = std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(m_data.size()), p));
+        return m_pos;
+      }
+      int64_t GetPosition() override { return m_pos; }
+      int64_t GetLength() override { return static_cast<int64_t>(m_data.size()); }
+      void Close() override {}
+      int GetChunkSize() override { return 64 * 1024; }
+      int IoControl(XFILE::IOControl r, void*) override
+      {
+        // 声称可 seek（实际 Seek 会失败），才能走到 Process 的源 seek 失败分支
+        return r == XFILE::IOControl::SEEK_POSSIBLE ? 1 : -1;
+      }
+
+      std::atomic<bool> m_failSeek{true};
+      // 首次 seek 前只放行前 64 KB：源在物理上不可能把 4 MB 尾部喂进缓存（cacheMaxPos 到不了
+      // target / 文件尾），后台填充线程再快也不会走到「缓存已含目标数据 → 合法跳过源 Seek」分支。
+      // 之前只在 Open 后下发 CACHE_SETRATE 限速：Open 内部已启动填充线程且初始不限速，
+      // 存在「Open 返回 → 限速生效」之间的预读窗口（PR #139 复核：拉大该窗口即 100% 失败），
+      // 故改到源侧限读从根上消除竞态。
+      std::atomic<int64_t> m_readableLimit{64 * 1024};
+
+    private:
+      std::vector<uint8_t> m_data;
+      int64_t m_pos{0};
+    };
+
+    const size_t kFailSize = 4 * 1024 * 1024;
+    auto src = std::make_unique<FailingSeekSource>(kFailSize);
+    auto* srcRaw = src.get();
+    XFILE::CFileCache cache(XFILE::READ_AUDIO_VIDEO, std::move(src));
+    Check(cache.Open("memory://failing-seek"), "Open(failing-seek)");
+
+    // 注：源的 m_readableLimit 默认只开放前 64 KB，首次 Seek 前缓存不可能含尾部数据（见类定义注释）。
+
+    // 先读一点（让后台线程缓存住开头，且读位置在 0 附近）
+    uint8_t head[4096];
+    Check(cache.Read(head, sizeof(head)) > 0, "failing-seek: initial read");
+    Check(head[0] == static_cast<uint8_t>((0 * 31 + 7) & 0xff), "failing-seek: initial byte");
+
+    // 跳到尾部触发 Process 向源 seek（源会失败）→ Seek 必须返回 -1
+    const int64_t failed = cache.Seek(static_cast<int64_t>(kFailSize) - 1000, SEEK_SET);
+    Check(failed < 0, "failing-seek: Seek returns -1 when source seek fails");
+    Check(cache.GetPosition() == static_cast<int64_t>(sizeof(head)),
+          "failing-seek: failed seek leaves read position unchanged");
+
+    // 源恢复后再次 Seek：因源位置不可信，Process 会无条件重试源 seek 并成功。
+    // 同时放开源的可读上限到整文件，尾部数据才能读出来。
+    srcRaw->m_failSeek = false;
+    srcRaw->m_readableLimit = static_cast<int64_t>(kFailSize);
+    const int64_t target = static_cast<int64_t>(kFailSize) - 1000;
+    const int64_t ok = cache.Seek(target, SEEK_SET);
+    Check(ok == target, "failing-seek: Seek succeeds after source recovers");
+    uint8_t tail[64];
+    const ssize_t tailRead = cache.Read(tail, sizeof(tail));
+    Check(tailRead == static_cast<ssize_t>(sizeof(tail)), "failing-seek: read after recovered seek");
+    bool tailSame = tailRead > 0;
+    for (size_t i = 0; tailSame && i < static_cast<size_t>(tailRead); ++i)
+      tailSame = tail[i] == static_cast<uint8_t>(((static_cast<size_t>(target) + i) * 31 + 7) & 0xff);
+    Check(tailSame, "failing-seek: bytes after recovered seek match");
     cache.Close();
   }
 

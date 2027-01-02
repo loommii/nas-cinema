@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DXVA.cpp 的 CDecoder 部分（:1150-1790），归类 b。
 // 补丁清单见 DXVA.h；surface 池与 CContext 在 DXVA.cpp。
 
+// 22.0 对齐（#138 S3b）：FF_LEVEL_UNKNOWN → AV_LEVEL_UNKNOWN、补 <libavcodec/defs.h>；
+// 上游其余 22.0 diff 仅为 unique_lock CTAD 与日志格式化，未跟。
 #include "kodi/codec/DXVA.h"
 
 #include "kodi/codec/DVDFactoryCodec.h"
@@ -11,6 +13,11 @@
 #include "kodi/platform/SysInfo.h"
 #include "kodi/player/ProcessInfo.h"
 #include "kodi/render/dx/DeviceResources.h"
+
+// 22.0：AV_PROFILE_* / AV_LEVEL_UNKNOWN 定义处（FFmpeg 9 删除了 FF_* 别名）
+extern "C" {
+#include <libavcodec/defs.h>
+}
 
 #include <algorithm>
 #include <chrono>
@@ -38,7 +45,7 @@ bool CheckH264L41(AVCodecContext* avctx)
 // 对应 DXVA.cpp:1246-1297 的 CheckCompatibility
 bool CheckCompatibility(AVCodecContext* avctx)
 {
-  if (avctx->codec_id == AV_CODEC_ID_H264 && avctx->level > FF_LEVEL_UNKNOWN &&
+  if (avctx->codec_id == AV_CODEC_ID_H264 && avctx->level > AV_LEVEL_UNKNOWN &&
       avctx->level > 41 && !CheckH264L41(avctx))
   {
     CLog::Log(LOGWARNING, "DXVA: compatibility check: video exceeds L4.1. DXVA will not be used.");

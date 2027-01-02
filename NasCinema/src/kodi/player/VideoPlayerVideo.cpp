@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerVideo.cpp（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerVideo.cpp（GPL-2.0-or-later）。
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. CDVDFactoryCodec::CreateVideoCodec → m_codecFactory 注入（见 PlayerFactory.h）。
@@ -10,9 +10,21 @@
 //   5. hint.codecOptions 的 CODEC_FORCE_SOFTWARE 由 CVideoPlayer::OpenVideoStream 按
 //      CPlayerOptions.forceSoftwareDecode 置入（issue #103）；
 //      OpenStream 不设 CODEC_ALLOW_FALLBACK（本仓库硬解链恒允许回落，见 DVDVideoCodecFFmpeg.cpp）。
-//   6. hint.codec_tag 判断去掉（contracts 的 CDVDStreamInfo 没有 codec_tag）：H264 一律要求 extradata。
+//   6. （22.0 起作废）原先因契约缺 codec_tag 去掉了 H264 的 codec_tag 判断；S5a 已把
+//      CDVDStreamInfo::codec_tag 补回，S5b 按 22.0 恢复 `(H264 && (tag==0 || avc1 || avc2))` 条件，
+//      并从 extradata 必需列表里去掉 AV1（22.0 改动）。
 //   7. CDVDDemuxUtils::FreeDemuxPacket 不变（platform/DemuxPacketUtils.cpp 已实现）。
 //   8. CLog::Log 的 {} 占位符改用 LogF（平台层 Log 是 printf 风格，见 platform/KodiLog.h）。
+//   9. 22.0 对齐（#138 S5b）：
+//      · 构造增 messageQueueTimeSize；队列数据上限 = 设置 videoplayer.queuedatasize 的 MB 数
+//        （本工程无设置服务，取默认 128 MB）、时间窗 = messageQueueTimeSize（默认 8.0 s）；
+//      · 精确 seek 丢画面状态机：ResetSeekDrop()（OpenStream / GENERAL_FLUSH 调用）、Process 记录
+//        「首个保留包」的 dts/pts、ProcessDecoderOutput 把目标前的画面标 DVP_FLAG_DROPPED（上限 250 帧）；
+//      · DROP_VERYLATE 在快进时即使 m_bAllowDrop=false 也要生效；OutputPicture 在快进时等待渲染缓冲
+//        超时直接丢帧（让渲染池自然排空）；UpdatePlayerInfo() 上报 ProcessInfo（LiveBitRate/QueueLevel/
+//        QueueDataLevel）；VC_EOF 启动消息带 timestampPending=true；日志用 avcodec_get_name；
+//      · 立体模式开关由 RENDER_STEREO_MODE_* 宏改成 22.0 的 enum class RenderStereoMode；
+//      · 未跟：unique_lock CTAD（同 S2 结论）。
 
 #include "kodi/player/VideoPlayerVideo.h"
 
@@ -55,9 +67,7 @@ namespace
 constexpr int kRendererConfigureFailLimit = 3;
 } // namespace
 
-// Kodi cores/VideoSettings.h 的 RENDER_STEREO_MODE_*（不做立体相关的 UI，逻辑保留）
-#define RENDER_STEREO_MODE_SPLIT_VERTICAL 1
-#define RENDER_STEREO_MODE_SPLIT_HORIZONTAL 2
+// 22.0：立体模式宏改成 enum class RenderStereoMode（见 contracts/PlaybackTypes.h）
 
 class CDVDMsgVideoCodecChange : public CDVDMsg
 {
@@ -77,6 +87,7 @@ CVideoPlayerVideo::CVideoPlayerVideo(
     CDVDMessageQueue& parent,
     IRenderManager& renderManager,
     CProcessInfo& processInfo,
+    double messageQueueTimeSize,
     std::function<std::unique_ptr<IVideoCodec>(CDVDStreamInfo&, CProcessInfo&)> codecFactory,
     CDVDOverlayContainer* pOverlayContainer)
   : CThread("VideoPlayerVideo"),
@@ -102,8 +113,11 @@ CVideoPlayerVideo::CVideoPlayerVideo(
   m_iDroppedRequest = 0;
   m_fForcedAspectRatio = 0;
 
-  // 128 MB 相当于 128 Mbit/s（UHD 蓝光）跑 8 秒
-  m_messageQueue.SetMaxDataSize(128 * 1024 * 1024);
+  // 22.0：数据上限取设置 videoplayer.queuedatasize（默认 128 MB：128 Mbit/s UHD 蓝光跑 8 秒），
+  // 时间窗由 messageQueueTimeSize 给（本工程无设置服务，直接用默认值）
+  const int sizeMB = 128;
+  m_messageQueue.SetMaxDataSize(sizeMB * 1024 * 1024);
+  m_messageQueue.SetMaxTimeSize(messageQueueTimeSize);
 
   m_iDroppedFrames = 0;
   m_fFrameRate = 25;
@@ -151,19 +165,22 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
     return false;
   if (!hint.extradata)
   {
-    // 这些编码器没有 extradata 解不了（Kodi 还额外判 codec_tag，契约没有这个字段）
+    // codecs which require extradata（22.0：H264 按 codec_tag 区分，avc1/avc2/无 tag 才必须要；
+    // AV1 不再强制要求 extradata）
     if (hint.codec == AV_CODEC_ID_NONE || hint.codec == AV_CODEC_ID_MPEG1VIDEO ||
-        hint.codec == AV_CODEC_ID_MPEG2VIDEO || hint.codec == AV_CODEC_ID_H264 ||
+        hint.codec == AV_CODEC_ID_MPEG2VIDEO ||
+        (hint.codec == AV_CODEC_ID_H264 &&
+         (hint.codec_tag == 0 || hint.codec_tag == MKTAG('a', 'v', 'c', '1') ||
+          hint.codec_tag == MKTAG('a', 'v', 'c', '2'))) ||
         hint.codec == AV_CODEC_ID_HEVC || hint.codec == AV_CODEC_ID_MPEG4 ||
-        hint.codec == AV_CODEC_ID_WMV3 || hint.codec == AV_CODEC_ID_VC1 ||
-        hint.codec == AV_CODEC_ID_AV1)
+        hint.codec == AV_CODEC_ID_WMV3 || hint.codec == AV_CODEC_ID_VC1)
     {
       CLog::LogF(LOGERROR, "Codec id {} require extradata.", static_cast<int>(hint.codec));
       return false;
     }
   }
 
-  CLog::LogF(LOGINFO, "Creating video codec with codec id: {}", static_cast<int>(hint.codec));
+  CLog::LogF(LOGINFO, "Creating video codec: {}", avcodec_get_name(hint.codec));
 
   if (m_messageQueue.IsInited())
   {
@@ -197,8 +214,8 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
 
 void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<IVideoCodec> codec)
 {
-  CLog::LogF(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec id: {}",
-             static_cast<int>(hint.codec));
+  CLog::LogF(LOGDEBUG, "CVideoPlayerVideo::OpenStream - open stream with codec: {}",
+             avcodec_get_name(hint.codec));
 
   // 新流/解码器重开都要清掉上一轮的渲染失败累计（issue #111）。
   ResetFatalError();
@@ -251,7 +268,7 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<IVideoC
 
   if (!codec)
   {
-    CLog::LogF(LOGINFO, "Creating video codec with codec id: {}", static_cast<int>(hint.codec));
+    CLog::LogF(LOGINFO, "Creating video codec: {}", avcodec_get_name(hint.codec));
     codec = CreateCodec(hint);
     if (!codec)
     {
@@ -267,7 +284,17 @@ void CVideoPlayerVideo::OpenStream(CDVDStreamInfo& hint, std::unique_ptr<IVideoC
   m_rewindStalled = false;
   m_packets.clear();
   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+  ResetSeekDrop();
   m_renderManager.ShowVideo(false);
+}
+
+// 22.0 新增（上游 :244-250）：重新开始「精确 seek 丢掉的包」跟踪
+void CVideoPlayerVideo::ResetSeekDrop()
+{
+  m_awaitingFirstKeptPacket = true;
+  m_seekDropping = false;
+  m_seekDropBeforePts = DVD_NOPTS_VALUE;
+  m_seekDroppedPictures = 0;
 }
 
 void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
@@ -504,6 +531,7 @@ void CVideoPlayerVideo::Process()
       m_packets.clear();
       pts = 0;
       m_rewindStalled = false;
+      ResetSeekDrop();
 
       m_ptsTracker.Flush();
       // 帧率要重算（Kodi 注释里也标了 TODO：本该在 streamchange 时做）
@@ -575,6 +603,26 @@ void CVideoPlayerVideo::Process()
       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
 
+      // After a flush, VideoPlayer drops the packets before the target of an accurate seek.
+      // Decoders apply the drop flag to the pictures they output rather than to the packets
+      // they were decoded from, so a decoder with latency still outputs some of them.
+      if (m_awaitingFirstKeptPacket)
+      {
+        if (bPacketDrop)
+        {
+          m_seekDropping = true;
+        }
+        else
+        {
+          m_awaitingFirstKeptPacket = false;
+          if (m_seekDropping)
+          {
+            m_seekDropping = false;
+            m_seekDropBeforePts = pPacket->dts != DVD_NOPTS_VALUE ? pPacket->dts : pPacket->pts;
+          }
+        }
+      }
+
       if (m_stalled)
       {
         CLog::LogF(LOGDEBUG, "CVideoPlayerVideo - Stillframe left, switching to normal playback");
@@ -583,7 +631,12 @@ void CVideoPlayerVideo::Process()
 
       bRequestDrop = false;
       iDropDirective = CalcDropRequirement(pts);
-      if ((iDropDirective & DROP_VERYLATE) && m_bAllowDrop && !bPacketDrop)
+
+      // Framerate calibration exists to avoid dropping frames during normal playback before we're
+      // confident what the real framerate is. That doesn't apply during trick-play and
+      // DROP_VERYLATE must not be silently disabled.
+      if ((iDropDirective & DROP_VERYLATE) && (m_bAllowDrop || m_speed > DVD_PLAYSPEED_NORMAL) &&
+          !bPacketDrop)
       {
         bRequestDrop = true;
       }
@@ -624,6 +677,7 @@ void CVideoPlayerVideo::Process()
         }
 
         m_videoStats.AddSampleBytes(pPacket->iSize);
+        UpdatePlayerInfo();
 
         if (ProcessDecoderOutput(frametime, pts))
         {
@@ -637,6 +691,14 @@ void CVideoPlayerVideo::Process()
       }
     }
   }
+}
+
+// 22.0 新增（上游 :644-651）：把视频实时码率/队列水位上报 ProcessInfo
+void CVideoPlayerVideo::UpdatePlayerInfo()
+{
+  m_processInfo.SetVideoLiveBitRate(GetVideoBitrate());
+  m_processInfo.SetVideoQueueLevel(std::min(99, m_messageQueue.GetLevel()));
+  m_processInfo.SetVideoQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
 bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
@@ -697,6 +759,7 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
       msg.cachetime = DVD_MSEC_TO_TIME(50);
       msg.cachetotal = DVD_MSEC_TO_TIME(100);
       msg.timestamp = DVD_NOPTS_VALUE;
+      msg.timestampPending = true; // 22.0：稍后会再报一次带正常时间戳的启动消息
       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
     }
     return false;
@@ -730,18 +793,18 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
       }
     }
 
-    // 解码器没给立体模式时按设置补
+    // 解码器没给立体模式时按设置补（22.0：enum class RenderStereoMode）
     if (m_picture.stereoMode.empty())
     {
       std::string stereoMode;
-      switch (m_processInfo.GetVideoSettings().m_StereoMode)
+      switch (static_cast<RenderStereoMode>(m_processInfo.GetVideoSettings().m_StereoMode))
       {
-        case RENDER_STEREO_MODE_SPLIT_VERTICAL:
+        case RenderStereoMode::SPLIT_VERTICAL:
           stereoMode = "left_right";
           if (m_processInfo.GetVideoSettings().m_StereoInvert)
             stereoMode = "right_left";
           break;
-        case RENDER_STEREO_MODE_SPLIT_HORIZONTAL:
+        case RenderStereoMode::SPLIT_HORIZONTAL:
           stereoMode = "top_bottom";
           if (m_processInfo.GetVideoSettings().m_StereoInvert)
             stereoMode = "bottom_top";
@@ -760,6 +823,26 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double& frametime, double& pts)
     if (m_picture.pts != DVD_NOPTS_VALUE)
     {
       pts = m_picture.pts;
+    }
+
+    // 22.0：丢掉「首个保留包」之前的画面 —— 被丢的包解出的画面即使解码器有延迟也会吐出来。
+    // 无时间戳的画面不能终结这段判断（否则会在没有起始时间时就把流标成已开始）。
+    if (m_seekDropping || m_seekDropBeforePts != DVD_NOPTS_VALUE)
+    {
+      constexpr int MAX_SEEK_DROPPED_PICTURES = 250;
+      const bool before = m_seekDropping || !hasTimestamp || m_picture.pts < m_seekDropBeforePts;
+      if (before && ++m_seekDroppedPictures <= MAX_SEEK_DROPPED_PICTURES)
+      {
+        m_picture.iFlags |= DVP_FLAG_DROPPED;
+      }
+      else
+      {
+        CLog::LogF(LOGDEBUG, "CVideoPlayerVideo - dropped {} pictures before the seek target {:f}",
+                   std::min(m_seekDroppedPictures, MAX_SEEK_DROPPED_PICTURES), m_picture.pts);
+        m_awaitingFirstKeptPacket = false;
+        m_seekDropping = false;
+        m_seekDropBeforePts = DVD_NOPTS_VALUE;
+      }
     }
 
     double extraDelay = 0.0;
@@ -984,8 +1067,17 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
   int buffer = m_renderManager.WaitForBuffer(m_bAbortOutput, maxWaitTime);
   if (buffer < 0)
   {
+    // 22.0：快进时解码比上屏快，渲染缓冲池会被填满。这里直接丢这一帧让渲染器自然排空
+    // （下一轮拿到的就是更新的帧，而不是最早解出来的旧帧）。
+    if (m_speed > DVD_PLAYSPEED_NORMAL)
+    {
+      m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
+      return OUTPUT_DROPPED;
+    }
+
     if (m_speed != DVD_PLAYSPEED_PAUSE)
       CLog::LogF(LOGWARNING, "{} - timeout waiting for buffer", __FUNCTION__);
+
     return OUTPUT_AGAIN;
   }
 
@@ -1009,8 +1101,9 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
 std::string CVideoPlayerVideo::GetPlayerInfo()
 {
   std::ostringstream s;
-  s << "vq:" << std::setw(2) << std::min(99, m_processInfo.GetLevelVQ()) << "%";
-  s << ", Mb/s:" << std::fixed << std::setprecision(2)
+  s << "vq:" << std::setw(2) << std::min(99, m_processInfo.GetLevelVQ());
+  s << "% " << std::fixed << std::setprecision(3) << m_messageQueue.GetTimeSize();
+  s << "s, Mb/s:" << std::fixed << std::setprecision(2)
     << static_cast<double>(GetVideoBitrate()) / (1024.0 * 1024.0);
   s << ", fr:" << std::fixed << std::setprecision(3) << m_fFrameRate;
   s << ", drop:" << m_iDroppedFrames;

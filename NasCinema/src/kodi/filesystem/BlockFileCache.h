@@ -4,7 +4,7 @@
 // Kodi 的 CSimpleFileCache 是单线程顺序写（write 指针只增不减）、没有块位图，多个下载器没法
 // 并行写同一文件的不同区间；方案 2 要的是「单文件 + 块位图 + N 个下载器」，所以单独做一个。
 //
-// 结构（并发参数参考官方 APK fncache，出处 tmp/_jadx，见 #99 评论）：
+// 结构（并发参数参考官方 APK fncache，出处 tmp/参考项目/_jadx，见 #99 评论）：
 //   · 单文件 filecache-<nonce>.cache，目录由调用方给（UWP 是 LocalCacheFolder\player_cache），
 //     关流删除；容量上限 1 GB（Xbox 本地盘实测约 3.8 GB 就 ERROR_DISK_FULL，官方无配额 API）。
 //   · 固定块 1 MB（自选值：官方 `cacheFileMaxSizeBytes=1048576` 只是 toString 里的写死串，

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp（b 类：复制 + 补丁）。
+// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp（b 类：复制 + 补丁），
+// 22.0rc2 对齐（#138 S5d）：RenderImage 按样式对象变化（m_appliedStyle）重新 ApplyStyle、
+// ApplyStyle 补 PlayRes 缺失回退与 lineSpacing（22.0 新增 SubtitleStyle::lineSpacing）。
 //
-// RenderImage / ApplyStyle 已实现（ADAPTED 文本路径）。ConfigureAssOverride（NATIVE 样式覆盖）
-// 未实现，记一条 INFO 而不是静默返回，接手时能看出还缺什么。
+// RenderImage / ApplyStyle（ADAPTED 文本路径）与 ConfigureAssOverride（NATIVE 样式覆盖）均实现。
+// 未移植：22.0 Configure 的 Android fontconfig provider 与 overrideFonts 设置门控
+// （UWP 用 libass DirectWrite provider，见 Configure；无设置系统，固定提取内嵌字体）。
 
 // Kodi 原文用 strdup/strcpy/strcat（libass 的 ASS_Event::Text 是裸 char*，必须手工管理）。
 // UWP 工程开了 /WX，C4996 会变 error；必须在任何 CRT 头之前定义。
@@ -228,7 +231,6 @@ bool CDVDSubtitlesLibass::CreateTrack(char* buf, size_t size)
 // ---------------------------------------------------------------------------
 ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
                                             renderOpts opts,
-                                            bool updateStyle,
                                             const std::shared_ptr<struct style>& subStyle,
                                             int* changes)
 {
@@ -245,8 +247,12 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
     return nullptr;
   }
 
-  if (updateStyle || m_currentDefaultStyleId == ASS_NO_ID)
+  // 22.0：样式对象换了（指针不同）才重新 ApplyStyle；同一对象重复渲染不再重算样式。
+  if (subStyle != m_appliedStyle)
+  {
     ApplyStyle(subStyle, opts);
+    m_appliedStyle = subStyle;
+  }
 
   // par 取反：原语义是 >1 像素更紧、<1 更宽，取反后 <1 更紧、>1 更宽
   float par = (opts.m_par - 2.0f) * -1;
@@ -306,7 +312,7 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
 }
 
 void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subStyle,
-                                     renderOpts opts)
+                                     const renderOpts& opts)
 {
   // 对应 Kodi DVDSubtitlesLibass.cpp:344-535 的 ApplyStyle。
   // ADAPTED（文本/SubRip）走 track 里我们自建的 KodiDefault 样式；
@@ -347,8 +353,26 @@ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subSty
     free(style->Name);
     style->Name = strdup("KodiDefault");
 
+    // PlayResY and PlayResX are mandatory but some out-of-spec files do not specify them
+    // if both PlayRes are not specified libass fallback to 288x384 (22.0)
+    double playResY = static_cast<double>(m_track->PlayResY);
+    if (m_track->PlayResY == 0 && m_track->PlayResX == 0)
+    {
+      CLog::LogF(LOGWARNING, "PlayResX and PlayResY are not defined in subtitle file. This may "
+                             "cause unexpected rendering issues.");
+      playResY = 288.0;
+    }
+    else if (m_track->PlayResY == 0 && m_track->PlayResX > 0)
+    {
+      // This use case depend strictly on library implementation anyway
+      // the common behavior of the library is to calculate with an aspect ratio of 4/3
+      CLog::LogF(
+          LOGWARNING,
+          "PlayResY is not defined in subtitle file. This may cause unexpected rendering issues.");
+      playResY = std::max(1.0, static_cast<double>(m_track->PlayResX) * 3 / 4);
+    }
+
     // 缩放：字号/边框等按 720 像素高度定义，要换算到本 track 的 PlayResY
-    double playResY{static_cast<double>(m_track->PlayResY)};
     double scaleDefault{playResY / 720};
     double scale{scaleDefault};
     if (m_subtitleType == NATIVE &&
@@ -360,126 +384,132 @@ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subSty
       scale = 288.0 / 720;
     }
 
-  // FontName 必须设置，名字区分大小写
-  free(style->FontName);
-  if (subStyle->fontName.empty() || subStyle->fontName == "Default")
-    style->FontName = strdup(m_defaultFontFamilyName.empty() ? "Arial"
-                                                             : m_defaultFontFamilyName.c_str());
-  else
-    style->FontName = strdup(subStyle->fontName.c_str());
-
-  // Configure the font properties
-  style->FontSize = subStyle->fontSize * scale;
-
-  // Modifies the width/height of the font (1 = 100%)
-  style->ScaleX = 1.0;
-  style->ScaleY = 1.0;
-  style->Spacing = 0;
-
-  bool isFontBold =
-      (subStyle->fontStyle == FontStyle::BOLD || subStyle->fontStyle == FontStyle::BOLD_ITALIC);
-  bool isFontItalic =
-      (subStyle->fontStyle == FontStyle::ITALIC || subStyle->fontStyle == FontStyle::BOLD_ITALIC);
-  style->Bold = isFontBold * -1;
-  style->Italic = isFontItalic * -1;
-
-  // Set default subtitles color
-  style->PrimaryColour = ConvColor(subStyle->fontColor, subStyle->fontOpacity);
-  // 卡拉 OK 用的次要颜色
-  style->SecondaryColour = ConvColor(0xFF000000 /*COLOR::BLACK*/);
-
-  // Configure the effects
-  double lineSpacing = 0.0;
-  if (subStyle->borderStyle == BorderType::OUTLINE ||
-      subStyle->borderStyle == BorderType::OUTLINE_NO_SHADOW)
-  {
-    style->BorderStyle = ASS_BORDER_STYLE_OUTLINE;
-    style->Outline = (10.00 / 100 * subStyle->fontBorderSize) * scale;
-    style->OutlineColour = ConvColor(subStyle->fontBorderColor, subStyle->fontOpacity);
-    if (subStyle->borderStyle == BorderType::OUTLINE_NO_SHADOW)
-    {
-      style->BackColour = ConvColor(0x00000000 /*COLOR::NONE*/, 0);
-      style->Shadow = 0;
-    }
+    // FontName 必须设置，名字区分大小写
+    free(style->FontName);
+    if (subStyle->fontName.empty() || subStyle->fontName == "Default")
+      style->FontName = strdup(m_defaultFontFamilyName.empty() ? "Arial"
+                                                               : m_defaultFontFamilyName.c_str());
     else
+      style->FontName = strdup(subStyle->fontName.c_str());
+
+    // Configure the font properties
+    style->FontSize = subStyle->fontSize * scale;
+
+    // Modifies the width/height of the font (1 = 100%)
+    style->ScaleX = 1.0;
+    style->ScaleY = 1.0;
+    style->Spacing = 0;
+
+    bool isFontBold =
+        (subStyle->fontStyle == FontStyle::BOLD || subStyle->fontStyle == FontStyle::BOLD_ITALIC);
+    bool isFontItalic =
+        (subStyle->fontStyle == FontStyle::ITALIC || subStyle->fontStyle == FontStyle::BOLD_ITALIC);
+    style->Bold = isFontBold * -1;
+    style->Italic = isFontItalic * -1;
+
+    // Set default subtitles color
+    style->PrimaryColour = ConvColor(subStyle->fontColor, subStyle->fontOpacity);
+    // 卡拉 OK 用的次要颜色
+    style->SecondaryColour = ConvColor(0xFF000000 /*COLOR::BLACK*/);
+
+    // Configure the effects
+    if (subStyle->borderStyle == BorderType::OUTLINE ||
+        subStyle->borderStyle == BorderType::OUTLINE_NO_SHADOW)
     {
+      style->BorderStyle = ASS_BORDER_STYLE_OUTLINE;
+      style->Outline = (10.00 / 100 * subStyle->fontBorderSize) * scale;
+      style->OutlineColour = ConvColor(subStyle->fontBorderColor, subStyle->fontOpacity);
+      if (subStyle->borderStyle == BorderType::OUTLINE_NO_SHADOW)
+      {
+        style->BackColour = ConvColor(0x00000000 /*COLOR::NONE*/, 0);
+        style->Shadow = 0;
+      }
+      else
+      {
+        style->BackColour = ConvColor(subStyle->shadowColor, subStyle->shadowOpacity);
+        style->Shadow = (10.00 / 100 * subStyle->shadowSize) * scale;
+      }
+    }
+    else if (subStyle->borderStyle == BorderType::BOX)
+    {
+      style->BorderStyle = ASS_BORDER_STYLE_BOX;
+      style->Outline = 4 * scale;
+      style->OutlineColour = ConvColor(subStyle->backgroundColor, subStyle->backgroundOpacity);
       style->BackColour = ConvColor(subStyle->shadowColor, subStyle->shadowOpacity);
       style->Shadow = (10.00 / 100 * subStyle->shadowSize) * scale;
     }
-  }
-  else if (subStyle->borderStyle == BorderType::BOX)
-  {
-    style->BorderStyle = ASS_BORDER_STYLE_BOX;
-    style->Outline = 4 * scale;
-    style->OutlineColour = ConvColor(subStyle->backgroundColor, subStyle->backgroundOpacity);
-    style->BackColour = ConvColor(subStyle->shadowColor, subStyle->shadowOpacity);
-    style->Shadow = (10.00 / 100 * subStyle->shadowSize) * scale;
-    lineSpacing = 8.0 * scaleDefault;
-  }
-  else if (subStyle->borderStyle == BorderType::SQUARE_BOX)
-  {
-    style->BorderStyle = ASS_BORDER_STYLE_SQUARE_BOX;
-    style->Outline = (10.00 / 100 * subStyle->fontBorderSize) * scale;
-    style->OutlineColour = ConvColor(subStyle->fontBorderColor, subStyle->fontOpacity);
-    style->BackColour = ConvColor(subStyle->backgroundColor, subStyle->backgroundOpacity);
-    style->Shadow = 4 * scale;
-  }
+    else if (subStyle->borderStyle == BorderType::SQUARE_BOX)
+    {
+      style->BorderStyle = ASS_BORDER_STYLE_SQUARE_BOX;
+      style->Outline = (10.00 / 100 * subStyle->fontBorderSize) * scale;
+      style->OutlineColour = ConvColor(subStyle->fontBorderColor, subStyle->fontOpacity);
+      style->BackColour = ConvColor(subStyle->backgroundColor, subStyle->backgroundOpacity);
+      style->Shadow = 4 * scale;
+    }
 
-  // ass_set_line_spacing 不缩放，要按 frame 尺寸自己换算
-  ass_set_line_spacing(m_renderer,
-                       lineSpacing / playResY * static_cast<double>(opts.frameHeight));
+    // 22.0：行距由 subStyle->lineSpacing 统一控制（设置 subtitles.linespacing；21.1 只在 BOX
+    // 背景下固定加 8.0*scale 行距）。计算照 22.0 ApplyStyle：
+    // 先按 PlayResY 的 1/4 高度百分比换算成脚本单位，再除以 4 缩到帧像素；
+    // ass_set_line_spacing 不缩放，要按 frame 尺寸自己换算。
+    double lineSpacing = (static_cast<double>(subStyle->lineSpacing) * (playResY / 4)) / 100;
+    if (subStyle->assOverrideFont)
+      lineSpacing *= scaleDefault;
+    else
+      lineSpacing *= scale;
+    ass_set_line_spacing(m_renderer,
+                         lineSpacing / playResY * static_cast<double>(opts.frameHeight / 4));
 
-  style->Blur = (10.00 / 100 * subStyle->blur);
+    style->Blur = (10.00 / 100 * subStyle->blur);
 
-  // Set the margins (in pixel)
-  if (opts.marginsMode == MarginsMode::DISABLED)
-  {
-    style->MarginL = 0;
-    style->MarginR = 0;
-    style->MarginV = 0;
-  }
-  else
-  {
-    double marginLR = 20;
-    if (opts.horizontalAlignment != HorizontalAlign::DISABLED)
-      marginLR += static_cast<double>(opts.frameWidth) / 10;
-    style->MarginL = static_cast<int>(marginLR * scaleDefault);
-    style->MarginR = static_cast<int>(marginLR * scaleDefault);
-    style->MarginV = static_cast<int>(subStyle->marginVertical * scaleDefault);
-  }
+    // Set the margins (in pixel)
+    if (opts.marginsMode == MarginsMode::DISABLED)
+    {
+      style->MarginL = 0;
+      style->MarginR = 0;
+      style->MarginV = 0;
+    }
+    else
+    {
+      double marginLR = 20;
+      if (opts.horizontalAlignment != HorizontalAlign::DISABLED)
+        marginLR += static_cast<double>(opts.frameWidth) / 10;
+      style->MarginL = static_cast<int>(marginLR * scaleDefault);
+      style->MarginR = static_cast<int>(marginLR * scaleDefault);
+      style->MarginV = static_cast<int>(subStyle->marginVertical * scaleDefault);
+    }
 
-  // Set the vertical alignment
-  if (subStyle->alignment == FontAlign::TOP_LEFT ||
-      subStyle->alignment == FontAlign::TOP_CENTER || subStyle->alignment == FontAlign::TOP_RIGHT)
-    style->Alignment = VALIGN_TOP;
-  else if (subStyle->alignment == FontAlign::MIDDLE_LEFT ||
-           subStyle->alignment == FontAlign::MIDDLE_CENTER ||
-           subStyle->alignment == FontAlign::MIDDLE_RIGHT)
-    style->Alignment = VALIGN_CENTER;
-  else if (subStyle->alignment == FontAlign::SUB_LEFT ||
-           subStyle->alignment == FontAlign::SUB_CENTER ||
-           subStyle->alignment == FontAlign::SUB_RIGHT)
-    style->Alignment = VALIGN_SUB;
+    // Set the vertical alignment
+    if (subStyle->alignment == FontAlign::TOP_LEFT ||
+        subStyle->alignment == FontAlign::TOP_CENTER || subStyle->alignment == FontAlign::TOP_RIGHT)
+      style->Alignment = VALIGN_TOP;
+    else if (subStyle->alignment == FontAlign::MIDDLE_LEFT ||
+             subStyle->alignment == FontAlign::MIDDLE_CENTER ||
+             subStyle->alignment == FontAlign::MIDDLE_RIGHT)
+      style->Alignment = VALIGN_CENTER;
+    else if (subStyle->alignment == FontAlign::SUB_LEFT ||
+             subStyle->alignment == FontAlign::SUB_CENTER ||
+             subStyle->alignment == FontAlign::SUB_RIGHT)
+      style->Alignment = VALIGN_SUB;
 
-  // Set the horizontal alignment
-  if (opts.horizontalAlignment == HorizontalAlign::LEFT)
-    style->Alignment |= HALIGN_LEFT;
-  else if (opts.horizontalAlignment == HorizontalAlign::CENTER)
-    style->Alignment |= HALIGN_CENTER;
-  else if (opts.horizontalAlignment == HorizontalAlign::RIGHT)
-    style->Alignment |= HALIGN_RIGHT;
-  else if (subStyle->alignment == FontAlign::TOP_LEFT ||
-           subStyle->alignment == FontAlign::MIDDLE_LEFT ||
-           subStyle->alignment == FontAlign::SUB_LEFT)
-    style->Alignment |= HALIGN_LEFT;
-  else if (subStyle->alignment == FontAlign::TOP_CENTER ||
-           subStyle->alignment == FontAlign::MIDDLE_CENTER ||
-           subStyle->alignment == FontAlign::SUB_CENTER)
-    style->Alignment |= HALIGN_CENTER;
-  else if (subStyle->alignment == FontAlign::TOP_RIGHT ||
-           subStyle->alignment == FontAlign::MIDDLE_RIGHT ||
-           subStyle->alignment == FontAlign::SUB_RIGHT)
-    style->Alignment |= HALIGN_RIGHT;
+    // Set the horizontal alignment
+    if (opts.horizontalAlignment == HorizontalAlign::LEFT)
+      style->Alignment |= HALIGN_LEFT;
+    else if (opts.horizontalAlignment == HorizontalAlign::CENTER)
+      style->Alignment |= HALIGN_CENTER;
+    else if (opts.horizontalAlignment == HorizontalAlign::RIGHT)
+      style->Alignment |= HALIGN_RIGHT;
+    else if (subStyle->alignment == FontAlign::TOP_LEFT ||
+             subStyle->alignment == FontAlign::MIDDLE_LEFT ||
+             subStyle->alignment == FontAlign::SUB_LEFT)
+      style->Alignment |= HALIGN_LEFT;
+    else if (subStyle->alignment == FontAlign::TOP_CENTER ||
+             subStyle->alignment == FontAlign::MIDDLE_CENTER ||
+             subStyle->alignment == FontAlign::SUB_CENTER)
+      style->Alignment |= HALIGN_CENTER;
+    else if (subStyle->alignment == FontAlign::TOP_RIGHT ||
+             subStyle->alignment == FontAlign::MIDDLE_RIGHT ||
+             subStyle->alignment == FontAlign::SUB_RIGHT)
+      style->Alignment |= HALIGN_RIGHT;
   }
 
   if (m_subtitleType == NATIVE)

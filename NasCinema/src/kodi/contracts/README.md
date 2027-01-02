@@ -58,4 +58,4 @@
 
 ## 五、许可证
 
-移植自 Kodi 21.1-Omega 的声明保留其 SPDX 文件头（`GPL-2.0-or-later`）。
+移植自 Kodi 的声明保留其 SPDX 文件头（`GPL-2.0-or-later`）；2.0.0 起基线为 Kodi 22.0rc2-Piers（原 21.1-Omega，#138）。

@@ -13,7 +13,7 @@
 //   8) IVodApi：用假 HTTP 传输层验证「每请求重签 / token 头 / Cookie / code=-2 只处理一次」。
 //
 // 素材（tmp/ 不入库）：
-//   <repo>/tmp/_apktool/res/mipmap-hdpi/ic_launcher.webp            480x480 有损
+//   <repo>/tmp/参考项目/_apktool/res/mipmap-hdpi/ic_launcher.webp            480x480 有损
 //   <repo>/tmp/svc-ref/lossless.webp                               480x480 无损（ffmpeg 生成）
 //   <repo>/tmp/probe-test.mp4 之类不需要。
 // 用法：build-services-selfcheck.cmd [webp路径]
@@ -3277,7 +3277,7 @@ int main(int argc, char** argv)
           "ParseApiResponse：保留 data=false");
   }
 
-  std::string lossyPath = argc > 1 ? argv[1] : "tmp/_apktool/res/mipmap-hdpi/ic_launcher.webp";
+  std::string lossyPath = argc > 1 ? argv[1] : "tmp/参考项目/_apktool/res/mipmap-hdpi/ic_launcher.webp";
   std::string losslessPath = "tmp/svc-ref/lossless.webp";
 
   TestAuthx();

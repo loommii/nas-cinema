@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerSubtitle.h/.cpp（b 类：复制 + 补丁）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerSubtitle.h/.cpp（b 类：复制 + 补丁）。
+// 22.0 对齐（#138 S5a）：overlay 分组、字幕解码器名上报、ClearSubtitles/GetSubtitleSize。
 //
 // 三条字幕来源：
 //  - 内嵌流（ffmpeg demux 出来的包）走 OpenStream → DEMUXER_PACKET → overlay codec → overlay 容器；

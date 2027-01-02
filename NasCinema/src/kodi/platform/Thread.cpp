@@ -11,6 +11,7 @@
 #include "kodi/platform/Thread.h"
 
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -27,7 +28,8 @@ struct CThread::Impl
   std::condition_variable cv;
   bool running{false};
   bool autoDelete{false};
-  CEvent stopEvent; // 对应 Kodi CThread::m_StopEvent
+  uint64_t generation{0}; // 22.0：区分重启前后的线程（StopThread/Join 竞态守卫）
+  CEvent stopEvent;       // 对应 Kodi CThread::m_StopEvent
 };
 
 namespace KodiCompat
@@ -60,21 +62,21 @@ void CThread::Create(bool bAutoDelete)
 {
   m_bStop = false;
 
-  {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    if (m_impl->running)
-      return;
-    m_impl->running = true;
-    m_impl->autoDelete = bAutoDelete;
-  }
-
-  m_impl->stopEvent.Reset();
+  std::lock_guard<std::mutex> lock(m_impl->mutex);
+  if (m_impl->running)
+    return;
 
   // 上一次 Process/OnExit 已结束但没人 join 的线程句柄仍 joinable：直接赋新值会触发
   // std::terminate（issue #95：打开失败后重试崩在 ucrtbase abort 0xc0000409）。
-  // 先 join 把它收掉，再起新线程。
+  // 此刻 running==false 表示 worker 已结束主体且不再取锁（只做 notify/清 t_current），
+  // 持锁 join 不会死锁。
   if (m_impl->thread.joinable())
     m_impl->thread.join();
+
+  m_impl->stopEvent.Reset();
+  m_impl->running = true;
+  m_impl->autoDelete = bAutoDelete;
+  ++m_impl->generation; // 22.0：重启后旧的 StopThread/Join 不能动新线程
 
   CThread* self = this;
   m_impl->thread = std::thread([self] {
@@ -105,10 +107,19 @@ void CThread::StopThread(bool bWait)
   m_bStop = true;
   m_impl->stopEvent.Set(); // 先唤醒可打断睡眠与 AbortableWait
 
-  if (IsCurrentThread())
+  if (!bWait || IsCurrentThread())
     return; // 不能 join 自己
 
-  if (bWait && m_impl->thread.joinable())
+  std::unique_lock<std::mutex> lock(m_impl->mutex);
+  if (!m_impl->thread.joinable())
+    return;
+
+  const uint64_t generation = m_impl->generation;
+  // 等这一轮线程收尾；期间若 Create 重启了线程（generation 变）则不动新线程
+  m_impl->cv.wait(lock, [this, generation] {
+    return m_impl->generation != generation || !m_impl->running;
+  });
+  if (m_impl->generation == generation && m_impl->thread.joinable())
     m_impl->thread.join();
 }
 
@@ -130,12 +141,29 @@ bool CThread::Join(std::chrono::milliseconds duration)
   if (!m_impl->running)
     return true;
 
+  const uint64_t generation = m_impl->generation;
+  auto finished = [this, generation] {
+    return m_impl->generation != generation || !m_impl->running;
+  };
+
   if (duration.count() < 0)
-  {
-    m_impl->cv.wait(lock, [this] { return !m_impl->running; });
-    return true;
-  }
-  return m_impl->cv.wait_for(lock, duration, [this] { return !m_impl->running; });
+    m_impl->cv.wait(lock, finished);
+  else if (!m_impl->cv.wait_for(lock, duration, finished))
+    return false;
+
+  // 22.0：等待期间被 Create 重启 → 该轮没等到，返回 false（新线程仍在跑）
+  return m_impl->generation == generation;
+}
+
+bool CThread::SetTask(const ThreadTask& /*task*/)
+{
+  // 22.0 新接口：Kodi IThreadImpl 默认实现即 no-op 返回 true，Windows 平台无覆写
+  return true;
+}
+
+bool CThread::RevertTask()
+{
+  return true;
 }
 
 std::thread::id CThread::GetCurrentThreadId()

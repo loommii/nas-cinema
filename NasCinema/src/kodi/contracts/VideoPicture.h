@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。仅声明，无实现。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。仅声明，无实现。
 #pragma once
 
-// 一帧解码结果的元数据。对应 Kodi DVDCodecs/Video/DVDVideoCodec.h:36-97。
+// 一帧解码结果的元数据。对应 Kodi 22.0rc2 DVDCodecs/Video/DVDVideoCodec.h:45-104。
 //
 // 数据流上的位置：demux → decode → VideoPicture → RenderManager → DXVA-HD → Present。
 // videoBuffer 的引用归调用方（video 线程），经 IRenderManager::AddVideoPicture 交给渲染缓冲，
@@ -15,13 +15,24 @@
 #include "VideoBuffer.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixfmt.h>
 }
+
+// Dolby Vision RPU（Kodi 22.0 新增：UWP/Xbox Dolby Vision 渲染效果用）
+struct DoviRpu
+{
+  int profile = 0;
+  int compatibilityId = 0;
+  // whole RPU NAL unit (header, prefix, RPU), emulation prevention bytes removed
+  std::vector<uint8_t> data;
+};
 
 struct VideoPicture
 {
@@ -31,6 +42,7 @@ public:
   VideoPicture& CopyRef(const VideoPicture& pic);
   VideoPicture& SetParams(const VideoPicture& pic);
   void Reset(); // 重新初始化字段；已设置的 videoBuffer 会被 Release
+  bool IsSameParams(const VideoPicture& pic) const;
 
   CVideoBuffer* videoBuffer = nullptr;
 
@@ -59,6 +71,9 @@ public:
   int pict_type{0};
 
   StreamHdrType hdrType{StreamHdrType::HDR_TYPE_NONE};
+  StreamHdrType hdrTypeAlt{StreamHdrType::HDR_TYPE_NONE};
+  std::string strDVELType;
+  std::shared_ptr<const DoviRpu> doviRpu;
 
   bool hasDisplayMetadata{false};
   AVMasteringDisplayMetadata displayMetadata{};
@@ -73,8 +88,10 @@ public:
   unsigned int iDisplayHeight{0};
 
 private:
-  VideoPicture(VideoPicture const&);
-  VideoPicture& operator=(VideoPicture const&);
+  VideoPicture(VideoPicture const&) = default;
+  VideoPicture& operator=(VideoPicture const&) = default;
+
+  bool CompareDisplayMetadata(const VideoPicture& pic) const;
 };
 
 // DVDVideoCodec.h:86-97

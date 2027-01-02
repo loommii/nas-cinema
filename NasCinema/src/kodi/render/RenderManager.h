@@ -70,11 +70,14 @@ public:
 
   // --- Kodi 侧额外接口（播放控制与 App 会用）
   void FrameWait(std::chrono::milliseconds duration);
-  bool IsVideoLayer();
   RESOLUTION GetResolution();
   void UpdateResolution();
   // Kodi 的 SetDelay 单位是毫秒（视频延迟补偿）；GetDelay() 按契约返回秒
   void SetDelay(int delayMs) { m_videoDelay = delayMs; }
+
+  // 22.0 新增：当前旋转角（转发渲染器）；屏幕上的画面领先时钟多少（DVD 时钟单位）。
+  unsigned int GetOrientation() const;
+  double GetDisplayLatency() const { return m_displayLatency; }
 
 protected:
   void PresentSingle(bool clear, uint32_t flags, uint32_t alpha);
@@ -132,7 +135,8 @@ protected:
   CEvent m_stateEvent;
 
   double m_latencyTweak = 0.0;  // 毫秒（AdvancedSettings 的显示延迟补偿）
-  double m_displayLatency = 0.0; // DVD_TIME_BASE，含 latencyTweak 与 frame latency
+  // 22.0：改为原子（Render 线程写、查询侧读）；DVD_TIME_BASE，含 latencyTweak 与 frame latency
+  std::atomic<double> m_displayLatency{0.0};
   std::atomic_int m_videoDelay{0};
 
   int m_QueueSize = 2;
@@ -150,14 +154,12 @@ protected:
   std::deque<int> m_discard;
 
   std::unique_ptr<VideoPicture> m_pConfigPicture;
-  unsigned int m_width = 0;
-  unsigned int m_height = 0;
-  unsigned int m_dwidth = 0;
-  unsigned int m_dheight = 0;
+  // 22.0：当前配置的元数据（替代 21.1 的 m_width/m_height/m_dwidth/m_dheight/m_stereomode 五个字段）。
+  // IsSameParams 判等；videoBuffer 不持有（SetParams 会把 videoBuffer 置空）。
+  VideoPicture m_picture{};
   float m_fps = 0.0f;
   unsigned int m_orientation = 0;
   int m_NumberBuffers = 0;
-  std::string m_stereomode;
 
   int m_lateframes = -1;
   double m_presentpts = 0.0;

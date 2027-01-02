@@ -52,6 +52,8 @@ public:
   void SetReadRate(uint32_t rate) override;
   // 致命 HTTP 状态码透传给内层（主输入被缓存层包着时，解封装器读的是 CCachedInputStream）。
   int GetFatalHttpStatus() const override { return m_inner ? m_inner->GetFatalHttpStatus() : 0; }
+  // 22.0 IsStreaming 透传给内层（同 GetFatalHttpStatus；HTTP 本身按上游 CDVDInputStreamFile 口径恒 false）。
+  bool IsStreaming() const override { return m_inner ? m_inner->IsStreaming() : false; }
 
 private:
   std::shared_ptr<CHttpInputStream> m_inner;

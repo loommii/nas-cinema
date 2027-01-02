@@ -71,14 +71,14 @@ try {
   $clArgs = @(
     '/nologo', '/std:c++17', '/permissive-', '/utf-8', '/EHsc', '/MD', '/O2', '/W3',
     '/DNOMINMAX', '/D_WIN32_WINNT=0x0A00', '/DUNICODE', '/D_UNICODE',
-    '/I', 'NasCinema\src', '/I', 'NasCinema\selfcheck\render', '/I', 'tmp\ffmpeg-uwp\include', '/I', 'tmp\libass-uwp\include',
+    '/I', 'NasCinema\src', '/I', 'NasCinema\selfcheck\render', '/I', 'tmp\ffmpeg-uwp-9.0.2\include', '/I', 'tmp\libass-uwp\include',
     "/Fo:$out\obj\", "/Fe:$out\RenderSelfCheck.exe"
   ) + $sources + @('/link', 'd3d11.lib', 'dxgi.lib', 'windowscodecs.lib',
                    'ole32.lib', 'uuid.lib', 'dwrite.lib', 'bcrypt.lib',
                    'tmp\libass-uwp\lib\libass.a', 'tmp\libass-uwp\lib\libharfbuzz.a',
                    'tmp\libass-uwp\lib\freetype.lib', 'tmp\libass-uwp\lib\libfribidi.a',
                    # RendererSoftware.cpp 用 libswscale 做 YUV→RGB；只链 swscale + avutil。
-                   'tmp\ffmpeg-uwp\lib\libswscale.a', 'tmp\ffmpeg-uwp\lib\libavutil.a')
+                   'tmp\ffmpeg-uwp-9.0.2\lib\swscale.lib', 'tmp\ffmpeg-uwp-9.0.2\lib\avutil.lib', 'd3d12.lib')
 
   & cl.exe @clArgs
   if ($LASTEXITCODE -ne 0) { Write-Host '编译失败。' -ForegroundColor Red; exit 1 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega filesystem/IFile.h（GPL-2.0-or-later），归类 b。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers filesystem/IFile.h（GPL-2.0-or-later），归类 b。
+// 22.0 对齐（#138 S4c）：IoControl 参数 EIoControl→IOControl、GetProperty 比较 FileProperty::CONTENT_TYPE；
+// 上游 22.0 的 ReadString→ReadLine(ReadLineResult) 属本轮未移植的通用 IFile 能力（我们只保留缓存层切片）。
 //
 // 剪裁：只保留缓存层（FileCache/CircularCache/CacheStrategy）及其适配器用到的接口。
 //   · 删除 CURL 参数相关的 Delete/Rename/SetHidden/OpenForWrite/ReOpen 的 CURL 形态：
@@ -45,7 +47,7 @@ public:
   // 读：返回实际字节数；0 = EOF；<0 = 错误
   virtual ssize_t Read(void* bufPtr, size_t bufSize) = 0;
 
-  // seek：whence 为 SEEK_SET/SEEK_CUR/SEEK_END（SEEK_POSSIBLE 走 IoControl）
+  // seek：whence 为 SEEK_SET/SEEK_CUR/SEEK_END（DVDSTREAM_SEEK_POSSIBLE 走 IoControl）
   virtual int64_t Seek(int64_t iFilePosition, int iWhence = 0) = 0;
   virtual int64_t GetPosition() = 0;
   virtual int64_t GetLength() = 0;
@@ -56,11 +58,11 @@ public:
   // 最小读粒度；0 = 无要求
   virtual int GetChunkSize() { return 0; }
 
-  virtual int IoControl(EIoControl request, void* param) { return -1; }
+  virtual int IoControl(IOControl request, void* param) { return -1; }
 
   virtual const std::string GetProperty(FileProperty type, const std::string& name = "") const
   {
-    return type == FILE_PROPERTY_CONTENT_TYPE ? "application/octet-stream" : "";
+    return type == FileProperty::CONTENT_TYPE ? "application/octet-stream" : "";
   }
 
   virtual const std::vector<std::string> GetPropertyValues(FileProperty type,

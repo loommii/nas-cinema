@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
-// 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp:30-110，归类 a（原样复制）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
+// 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp:25-110，归类 a（原样复制）。
 //
 // VideoPicture 是「一帧解码结果」的元数据容器，不拥有画面数据：
 // videoBuffer 持有解码 surface 的一份引用，谁长期存着谁负责归还，
@@ -45,6 +45,7 @@ void VideoPicture::Reset()
   pict_type = 0;
 
   hdrType = StreamHdrType::HDR_TYPE_NONE;
+  doviRpu.reset();
 
   hasDisplayMetadata = false;
   hasLightMetadata = false;
@@ -76,5 +77,29 @@ VideoPicture& VideoPicture::SetParams(const VideoPicture& pic)
   return *this;
 }
 
-VideoPicture::VideoPicture(VideoPicture const&) = default;
-VideoPicture& VideoPicture::operator=(VideoPicture const&) = default;
+
+bool VideoPicture::CompareDisplayMetadata(const VideoPicture& pic) const
+{
+  if (this->hasDisplayMetadata != pic.hasDisplayMetadata)
+    return false;
+
+  // both this and pic not has display metadata (e.g. SDR video)
+  // returns true because it is equal and there is no need to compare
+  if (!pic.hasDisplayMetadata)
+    return true;
+
+  // both this and pic has display metadata
+  return this->displayMetadata.max_luminance.num == pic.displayMetadata.max_luminance.num &&
+         this->displayMetadata.max_luminance.den == pic.displayMetadata.max_luminance.den &&
+         this->displayMetadata.min_luminance.num == pic.displayMetadata.min_luminance.num &&
+         this->displayMetadata.min_luminance.den == pic.displayMetadata.min_luminance.den;
+}
+
+bool VideoPicture::IsSameParams(const VideoPicture& pic) const
+{
+  return this->iWidth == pic.iWidth && this->iHeight == pic.iHeight &&
+         this->iDisplayWidth == pic.iDisplayWidth && this->iDisplayHeight == pic.iDisplayHeight &&
+         this->stereoMode == pic.stereoMode && this->color_primaries == pic.color_primaries &&
+         this->color_transfer == pic.color_transfer && this->hdrType == pic.hdrType &&
+         CompareDisplayMetadata(pic);
+}

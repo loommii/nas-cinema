@@ -330,7 +330,7 @@ int RunHlsPlaylistStripSelfTest()
       }
       int64_t Seek(int64_t offset, int whence) override
       {
-        if (whence == SEEK_POSSIBLE)
+        if (whence == DVDSTREAM_SEEK_POSSIBLE)
           return 1;
         if (whence == AVSEEK_SIZE)
           return static_cast<int64_t>(m_data.size());

@@ -104,6 +104,12 @@ void CDVDClock::Pause(bool pause)
   }
 }
 
+bool CDVDClock::IsPaused() const
+{
+  std::unique_lock<CCriticalSection> lock(m_critSection);
+  return m_pauseClock != 0;
+}
+
 void CDVDClock::Advance(double time)
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
@@ -155,7 +161,7 @@ void CDVDClock::SetSpeedAdjust(double adjust)
   m_speedAdjust = adjust;
 }
 
-double CDVDClock::GetSpeedAdjust()
+double CDVDClock::GetSpeedAdjust() const
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
   return m_speedAdjust;
@@ -261,12 +267,12 @@ void CDVDClock::SetRefreshRate(double refreshRate, bool useDisplayAsClock)
   m_videoRefClock->SetRefreshRate(refreshRate, useDisplayAsClock);
 }
 
-double CDVDClock::SystemToAbsolute(int64_t system)
+double CDVDClock::SystemToAbsolute(int64_t system) const
 {
   return DVD_TIME_BASE * static_cast<double>(system - m_systemOffset) / m_systemFrequency;
 }
 
-int64_t CDVDClock::AbsoluteToSystem(double absolute)
+int64_t CDVDClock::AbsoluteToSystem(double absolute) const
 {
   return static_cast<int64_t>(absolute / DVD_TIME_BASE * m_systemFrequency) + m_systemOffset;
 }
@@ -297,7 +303,7 @@ double CDVDClock::SystemToPlaying(int64_t system)
          m_iDisc;
 }
 
-double CDVDClock::GetClockSpeed()
+double CDVDClock::GetClockSpeed() const
 {
   std::unique_lock<CCriticalSection> lock(m_critSection);
 

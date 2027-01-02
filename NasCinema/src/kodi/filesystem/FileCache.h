@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega filesystem/FileCache.h（GPL-2.0-or-later），归类 b。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers filesystem/FileCache.h（GPL-2.0-or-later），归类 b。
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. `m_source` 由 `CFile m_source` 改为注入的 `std::unique_ptr<IFile>`（构造时传入）。
@@ -10,7 +10,14 @@
 //   3. 新增 `Abort()`：把中止转发给内层源（同时置线程停止），让 `Close()` 不卡在 `Process()`
 //      的 `m_source.Read` 上（2026-12-23 22:23 CloseFile 卡死的教训，docs/reference/28 第五节）。
 //   4. `Exists/Stat` 两个依赖 CURL/__stat64 的 IFile 方法不再存在（IFile 切片已裁掉）。
-// 其余字段与函数与 Kodi 一致。
+//   5. 22.0 对齐（#138 S4c）：
+//      · `IoControl` 参数改 `enum class IOControl`（见 IFileTypes.h）；
+//      · 新增 22.0 的「源 seek 失败」显式状态 `m_seekError` / `m_sourcePositionValid`
+//        （上游 FileCache.h:113-114：`DWORD m_seekError = 0;`、`std::atomic<bool> m_sourcePositionValid{true};`；
+//         这里 m_seekError 用 uint32_t，在 Win32 上与 DWORD 等价）；
+//      · 上游 22.0 把 `CFile m_source` 抽成 `IFileCacheSource` 接口（供测试注入假源）；本工程构造本来
+//        就注入 `std::unique_ptr<IFile>`（补丁 1），角色等价，不再加一层。
+// 其余字段与函数与 Kodi 22.0 一致。
 #pragma once
 
 #include "kodi/filesystem/CacheStrategy.h"
@@ -20,6 +27,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -92,7 +100,7 @@ public:
   int64_t GetPosition() override;
   int64_t GetLength() override;
 
-  int IoControl(EIoControl request, void* param) override;
+  int IoControl(IOControl request, void* param) override;
 
   IFile* GetFileImp();
 
@@ -125,6 +133,8 @@ private:
   CEvent m_seekEvent;
   CEvent m_seekEnded;
   int64_t m_nSeekResult = 0;
+  uint32_t m_seekError = 0;                      // 22.0：源 seek 失败错误码（上游 DWORD m_seekError）
+  std::atomic<bool> m_sourcePositionValid{true}; // 22.0：源位置是否可信（seek 失败后置 false）
   int64_t m_seekPos = 0;
   int64_t m_readPos = 0;
   int64_t m_writePos = 0;

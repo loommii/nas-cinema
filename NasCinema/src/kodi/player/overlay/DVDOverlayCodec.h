@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodec.h（a 类：原样复制）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodec.h（a 类：原样复制）。
+// 22.0 对齐（#138 S5a）：新增 SetName（FFmpeg overlay codec 用真实解码器名覆盖默认名）。
 //
 // 剪裁：去掉了 PlatformDefs.h（只为旧平台类型），改用 <cstdint>。
 #pragma once
@@ -72,6 +73,12 @@ public:
    * return codecs name
    */
   const std::string& GetName() const { return m_codecName; }
+
+  /*!
+   * \brief Set the codec name
+   * \param[in] name name
+   */
+  void SetName(const std::string& name) { m_codecName = name; }
 
 protected:
   /*

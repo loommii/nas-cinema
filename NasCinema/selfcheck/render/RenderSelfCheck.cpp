@@ -22,6 +22,7 @@
 #include "kodi/render/RenderFactory.h"
 #include "kodi/render/RenderManager.h"
 #include "kodi/render/WinRenderer.h"
+#include "kodi/render/WinSystem.h"
 #include "kodi/render/dx/D3DResource.h"
 #include "kodi/render/dx/DeviceResources.h"
 #include "kodi/render/dx/DXVAEnumeratorHD.h"
@@ -184,6 +185,12 @@ CBaseRenderer* CWinRenderer::Create(CVideoBuffer* /*buffer*/)
 {
   return nullptr;
 }
+
+// 显示模式（issue #130）：真实实现在 render/WinSystem.cpp；自测没有真窗口系统，固定「自动」。
+// 必须在匿名命名空间外定义：RendererBase.cpp 引用的是外部符号。
+void SetVideoDisplayMode(int /*mode*/) {}
+int GetVideoDisplayMode() { return 0; }
+
 namespace
 {
 int g_failures = 0;
@@ -223,8 +230,8 @@ public:
   void Reset() override {}
   void SetSpeed(int /*iSpeed*/) override {}
   void SetSpeedAdjust(double /*adjust*/) override {}
-  double GetSpeedAdjust() override { return 1.0; }
-  double GetClockSpeed() override { return 1.0; }
+  double GetSpeedAdjust() const override { return 1.0; }
+  double GetClockSpeed() const override { return 1.0; }
   int UpdateFramerate(double /*fps*/, double* interval = nullptr) override
   {
     if (interval)
@@ -243,6 +250,7 @@ public:
   void SetVsyncAdjust(double adjustment) override { m_vsync = adjustment; }
   double GetVsyncAdjust() override { return m_vsync; }
   void Pause(bool /*pause*/) override {}
+  bool IsPaused() const override { return false; }
   void Advance(double time) override { clock += time; }
 
 private:

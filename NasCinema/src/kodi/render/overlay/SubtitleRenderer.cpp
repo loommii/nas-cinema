@@ -187,6 +187,10 @@ CSubtitleRenderer::CSubtitleRenderer()
   m_style->borderStyle = BorderType::OUTLINE;
   m_style->alignment = FontAlign::SUB_CENTER;
   m_style->marginVertical = MARGIN_VERTICAL;
+  // 22.0：行距来自设置 subtitles.linespacing，默认 12（system/settings/settings.xml）。
+  // 22.0 起不再由 BOX 背景固定加 8.0*scale 行距，改由 ApplyStyle 统一按该值算（见 DVDSubtitlesLibass）。
+  // 本工程无设置系统，取默认值 12。
+  m_style->lineSpacing = 12;
 }
 
 CSubtitleRenderer::~CSubtitleRenderer()
@@ -331,13 +335,20 @@ bool CSubtitleRenderer::ConvertLibass(CDVDOverlayLibass& o, double pts, int /*in
   rOpts.horizontalAlignment = HorizontalAlign::CENTER;
   rOpts.fontScale = m_userFontScale; // UI 的字号倍率（1.0 = 100%）
 
+  // 22.0 的 libass 包装按「样式对象指针变化」判断是否重新 ApplyStyle（m_appliedStyle）。
+  // shared_ptr 原地修改不会换指针，所以这里在样式脏时克隆一个新对象再传进去，
+  // 效果等同 Kodi 的 UpdateSubtitleStyle()（每次重建 style）。
+  if (m_styleDirty)
+  {
+    if (m_style)
+      m_style = std::make_shared<style>(*m_style);
+    m_styleDirty = false;
+  }
+
   int changes = 0;
-  ASS_Image* images =
-      o.GetLibassHandler()->RenderImage(pts, rOpts, m_styleDirty, m_style, &changes);
+  ASS_Image* images = o.GetLibassHandler()->RenderImage(pts, rOpts, m_style, &changes);
   // 样式只在「脏」的那一帧应用一次，与 Kodi OverlayRenderer.cpp:547-551 的
-  // `m_isSettingsChanged = false` 一致。不复位的话 libass 每帧重算整套样式，
-  // 单条字幕就是几千次/秒的 ApplyStyle。
-  m_styleDirty = false;
+  // `m_isSettingsChanged = false` 一致。
   if (!images)
     return false;
 

@@ -47,7 +47,7 @@ int CMemoryInputStream::Read(uint8_t* buf, int buf_size)
 
 int64_t CMemoryInputStream::Seek(int64_t offset, int whence)
 {
-  if (whence == SEEK_POSSIBLE)
+  if (whence == DVDSTREAM_SEEK_POSSIBLE)
     return 1;
   if (whence == AVSEEK_SIZE)
     return static_cast<int64_t>(m_data.size());

@@ -655,7 +655,7 @@ int main(int argc, char** argv)
     };
 
     {
-      CVideoPlayerAudio audio(&playerClock, parentQueue, processInfo, codecFactory);
+      CVideoPlayerAudio audio(&playerClock, parentQueue, processInfo, 8.0, codecFactory);
       CDVDStreamInfo hints;
       hints.codec = AV_CODEC_ID_EAC3;
       hints.type = STREAM_AUDIO;
@@ -857,13 +857,15 @@ int main(int argc, char** argv)
           break;
       }
 
-      // T1：缓存时长是媒体秒，与倍速无关。2.5 s 输入必须报 ≈2.5 s。
+      // T1：缓存时长是媒体秒。kMaxCacheSeconds 自 issue #44 起回到上游 MAX_CACHE_LEVEL
+      // （0.4 s），所以 2.5 s 输入会被背压截在缓存上限：GetStreamCacheTime ≈ CacheTotal。
       const double cacheTime = unitEngine.GetStreamCacheTime();
       const double cacheTotal = unitEngine.GetStreamCacheTotal();
       std::printf("[info] 2.5 s 输入 @1.0x: cacheTime=%.3f s（total=%.1f）\n", cacheTime, cacheTotal);
-      Check(std::fabs(cacheTime - 2.5) < 0.05, "T1：1.0x 缓存时长 = 媒体时长（2.50 s）");
+      Check(std::fabs(cacheTime - cacheTotal) < 0.05, "T1：1.0x 缓存时长顶到 CacheTotal（0.40 s，#44）");
 
-      // T2：启动闸门。2.5 s > 2.25 s → 满足；倍速不应改变它（曾经的 bug：2x 报到 1.25 s）。
+      // T2：启动闸门。缓存已顶到上限 → 必然 ≥ 0.75×CacheTotal；倍速不应改变它
+      // （曾经的 bug：2x 报到 1.25 s）。
       Check(cacheTime >= cacheTotal * 0.75, "T2：1.0x 达到起播闸门（≥ 0.75×CacheTotal）");
 
       // T3：纠偏窗口与增益。基准 1000 ms；2x 时有效 rr≈0.5 → ×3 = 3000 ms。
@@ -879,6 +881,8 @@ int main(int argc, char** argv)
       std::printf("[info] 1.0x error=-50 ms -> rr=%.5f\n", rr1);
       Check(std::fabs(rr1 - 0.975) < 0.01, "T3：1.0x −50 ms 纠偏 rr ≈ 0.975（不是 0.75）");
 
+      // 22.0（#138 S7）：atempo 生效时 GetErrorInterval 不放大 3 倍（否则倍速下同步恢复太慢）。
+      // 所以 2x 的窗口仍是 1000 ms，−50 ms 的比例项增益与 1.0x 相同（rr ≈ 0.974）。
       unitEngine.ResetIntegralForTest();
       unitEngine.SetSpeedForTest(2.0f);
       // 桌面没有 avfilter，SetSpeedForTest 会回退成 1.0；这里绕过滤镜直接写 atempo，
@@ -887,8 +891,8 @@ int main(int argc, char** argv)
       const double iv2 = unitEngine.GetErrorIntervalMsForTest();
       const double rr2 = unitEngine.CalcResampleRatioForTest(-50.0);
       std::printf("[info] 2.0x 纠偏窗口=%.0f ms, error=-50 -> rr=%.5f\n", iv2, rr2);
-      Check(std::fabs(iv2 - 3000.0) < 1.0, "T3：2.0x 纠偏窗口 = 3000 ms（有效 rr≈0.5）");
-      Check(std::fabs(rr2 - 0.9917) < 0.01, "T3：2.0x −50 ms 纠偏 rr ≈ 0.992（窗口放大后增益小）");
+      Check(std::fabs(iv2 - 1000.0) < 1.0, "T3：2.0x atempo 生效时窗口保持 1000 ms（22.0）");
+      Check(std::fabs(rr2 - 0.975) < 0.01, "T3：2.0x −50 ms 纠偏 rr ≈ 0.975（与 1.0x 同增益）");
 
       // 时间轴：纠偏 rr 必须反映到「设备帧→媒体帧」的换算上（m_nextOutPts 用同一个 c）。
       unitEngine.SetSpeedForTest(1.0f);

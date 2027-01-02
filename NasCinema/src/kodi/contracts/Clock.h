@@ -48,8 +48,9 @@ public:
   virtual void Reset() = 0;
   virtual void SetSpeed(int iSpeed) = 0;
   virtual void SetSpeedAdjust(double adjust) = 0;
-  virtual double GetSpeedAdjust() = 0;
-  virtual double GetClockSpeed() = 0;
+  // 22.0：GetSpeedAdjust/GetClockSpeed 改为 const（Kodi 22.0 DVDClock.h:38,41）
+  virtual double GetSpeedAdjust() const = 0;
+  virtual double GetClockSpeed() const = 0;
 
   // 「视频帧率是多少」，用于让参考时钟按整数倍匹配刷新率（DVDClock.cpp:231-262）
   virtual int UpdateFramerate(double fps, double* interval = nullptr) = 0;
@@ -63,5 +64,8 @@ public:
   virtual double GetVsyncAdjust() = 0;
 
   virtual void Pause(bool pause) = 0;
+  // 22.0 新增：时钟是否处于暂停（m_pauseClock != 0）。22.0 RenderManager 的
+  // PrepareNextRender 用它判断「暂停时不要再加显示延迟/VSync 偏移」（见 RenderManager.cpp）。
+  virtual bool IsPaused() const = 0;
   virtual void Advance(double time) = 0;
 };

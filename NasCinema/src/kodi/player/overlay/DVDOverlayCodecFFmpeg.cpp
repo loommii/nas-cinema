@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp（b 类：复制 + 补丁）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayCodecFFmpeg.cpp（b 类：复制 + 补丁）。
 //
 // 图像类字幕（PGS / DVD / DVB）的解码器：avcodec_decode_subtitle2 解出 AVSubtitle，
 // 转成 CDVDOverlayImage（调色板 + 索引位图）交给渲染器合成。文本类不经过这里。
 //
 // 【与 Kodi 的偏离（全部）】
 //  1. 立体模式相关分支（RENDER_STEREO_MODE_*、GetGfxContext）删掉：本项目不做 3D。
+//     22.0 把这块换成「立体字幕左/右视图拆分」（DVDOverlayStereoUtils + DataCacheCore + WinSystem
+//     GetGfxContext），依赖的 WinSystem/图形上下文与 DataCacheCore 本工程都没有，完整不移植；
+//     仅保留 22.0 里与它无关的部分（见下）。
 //  2. Endian_SwapLE32 内联成一个小函数（Kodi 在 utils/EndianSwap.h，我们不引那个头）。
 //  3. 日志改 CLog，锁/工具类用本仓库的等价物。
+//  4. 22.0 对齐（#138 S5a）：hints 的 colorspace/primaries/trc 传给解码上下文；真实解码器名
+//     （SetName("ff-" + pCodec->name)）；bForced 只认 AV_SUBTITLE_FLAG_FORCED；PGS+HDR 的
+//     m_isHDROverlay 标记。未移植：立体字幕拆分（见 1）与 m_pendingOverlay 配对逻辑。
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -69,6 +75,11 @@ bool CDVDOverlayCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& /*opt
 
   m_pCodecContext->debug = 0;
   m_pCodecContext->workaround_bugs = FF_BUG_AUTODETECT;
+  m_pCodecContext->codec_tag = hints.codec_tag;
+  // 22.0：字幕（尤其 PGS）像素的色彩信息来自流本身，传给解码器（HDR 判断/调色用）
+  m_pCodecContext->colorspace = hints.colorSpace;
+  m_pCodecContext->color_primaries = hints.colorPrimaries;
+  m_pCodecContext->color_trc = hints.colorTransferCharacteristic;
   m_pCodecContext->time_base.num = 1;
   m_pCodecContext->time_base.den = DVD_TIME_BASE;
   m_pCodecContext->pkt_timebase.num = 1;
@@ -114,6 +125,10 @@ bool CDVDOverlayCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& /*opt
     avcodec_free_context(&m_pCodecContext);
     return false;
   }
+
+  // 22.0：用 ffmpeg 解码器的真实名字覆盖基类默认名（如 "ff-hdmv_pgs_subtitle"）
+  if (pCodec->name != nullptr)
+    SetName("ff-" + std::string(pCodec->name));
 
   return true;
 }
@@ -250,7 +265,11 @@ std::shared_ptr<CDVDOverlay> CDVDOverlayCodecFFmpeg::GetOverlay()
     overlay->y = rect.y;
     overlay->width = rect.w;
     overlay->height = rect.h;
-    overlay->bForced = rect.flags != 0;
+    // 22.0：只认 FORCED 位（rect.flags 其它位不是「强制显示」语义）
+    overlay->bForced = (rect.flags & AV_SUBTITLE_FLAG_FORCED);
+    //! @todo for now, set hint for PGS+PQ for UHD Bluray, update for DVB+HLG if needed
+    overlay->m_isHDROverlay = m_pCodecContext->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE &&
+                              m_pCodecContext->color_trc == AVCOL_TRC_SMPTE2084;
     overlay->source_width = m_width;
     overlay->source_height = m_height;
 

@@ -5,6 +5,9 @@
 //   1. IAEStream → CActiveAE 的单流接口（B 方案没有多流）。
 //   2. 去掉 GetPassthroughStreamType/SupportsRaw（不做直通）。
 //   3. 重采样由引擎统一承担（AESinkXAudio 侧固定 48 kHz float），所以 needresampler 只记录不分支。
+// 22.0rc2 对齐（#138 S7）：AddPackets 的送完超时改用与播放速度无关的 steady_clock 截止时间
+// （修掉「绝对时钟 × ClockSpeed」量纲错误，见 .cpp）。未跟：Create 日志 codec 名（本地无
+// avcodec_get_name 依赖，保持打印 codec id）与 DTS-HD MA X/IMAX 直通 profile（不做直通）。
 
 #include "kodi/audio/AudioSinkAE.h"
 
@@ -12,6 +15,7 @@
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/TimeUtils.h"
 
+#include <chrono>
 #include <cmath>
 #include <mutex>
 
@@ -113,14 +117,14 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame& audioframe)
     m_syncError = 0.0;
   }
 
-  // Kodi 的「这次一定得送完」超时（AudioSinkAE.cpp:116-120）
-  double timeout = DVD_SEC_TO_TIME(m_engine.GetStreamDelay()) + audioframe.duration;
-  timeout += DVD_SEC_TO_TIME(1.0);
-  if (m_pClock)
-  {
-    timeout += m_pClock->GetAbsoluteClock();
-    timeout *= m_pClock->GetClockSpeed();
-  }
+  // 22.0：用与播放速度无关的墙钟截止时间（修掉「绝对时钟 × ClockSpeed」的量纲错误：
+  // 变速/纠偏把 speed 压到 1.0 以下时，截止时间会瞬间过期、误报超时）。
+  // 安全余量覆盖 I/O 延迟与慢硬件上的引擎处理。
+  constexpr double SAFETY_MARGIN_SECS = 2.0;
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(
+          m_engine.GetStreamDelay() + audioframe.duration / DVD_TIME_BASE + SAFETY_MARGIN_SECS));
 
   const unsigned int total = audioframe.nb_frames - audioframe.framesOut;
   unsigned int frames = total;
@@ -135,7 +139,7 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame& audioframe)
     if (frames == 0)
       break;
 
-    if (copied == 0 && m_pClock && timeout < m_pClock->GetAbsoluteClock())
+    if (copied == 0 && std::chrono::steady_clock::now() >= deadline)
     {
       CLog::LogF(LOGERROR, "CDVDAudio::AddPackets - timeout adding data to renderer");
       break;

@@ -28,6 +28,8 @@ void CProcessorHD::UnInit()
 {
   std::unique_lock<CCriticalSection> lock(m_section);
   m_enumerator = nullptr;
+  // 22.0：清掉能力缓存，避免下次 Open/ReInit 前仍被视为已探测有效
+  m_procCaps.m_valid = false;
   Close();
 }
 

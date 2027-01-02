@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerVideo.h（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerVideo.h（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5b）：构造增 messageQueueTimeSize、UpdatePlayerInfo()/ResetSeekDrop() 与精确 seek
+// 丢包状态（m_awaitingFirstKeptPacket/m_seekDropping/m_seekDropBeforePts/m_seekDroppedPictures）。
 #pragma once
 
 // 视频流线程：收包 → 解码 → 等待/丢帧判定 → 交给渲染队列。
@@ -60,6 +62,7 @@ public:
                     CDVDMessageQueue& parent,
                     IRenderManager& renderManager,
                     CProcessInfo& processInfo,
+                    double messageQueueTimeSize,
                     std::function<std::unique_ptr<IVideoCodec>(CDVDStreamInfo&, CProcessInfo&)>
                         codecFactory,
                     CDVDOverlayContainer* pOverlayContainer = nullptr);
@@ -112,6 +115,7 @@ protected:
   void Process() override;
 
   bool ProcessDecoderOutput(double& frametime, double& pts);
+  void UpdatePlayerInfo();
   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
   MsgQueueReturnCode GetMessage(std::shared_ptr<CDVDMsg>& pMsg,
                                 std::chrono::milliseconds timeout,
@@ -125,6 +129,7 @@ protected:
   void ResetFrameRateCalc();
   void CalcFrameRate();
   int CalcDropRequirement(double pts);
+  void ResetSeekDrop();
 
   double m_iSubtitleDelay{0.0};
   int m_iLateFrames{0};
@@ -149,6 +154,12 @@ protected:
   bool m_paused{false};
   IDVDStreamPlayer::ESyncState m_syncState{SYNC_STARTING};
   std::atomic_bool m_bAbortOutput{false};
+
+  // 22.0：精确 seek 被丢掉的包解出的画面（见 ProcessDecoderOutput/Process）
+  bool m_awaitingFirstKeptPacket{true};
+  bool m_seekDropping{false};
+  double m_seekDropBeforePts{DVD_NOPTS_VALUE};
+  int m_seekDroppedPictures{0};
 
   BitstreamStats m_videoStats;
 

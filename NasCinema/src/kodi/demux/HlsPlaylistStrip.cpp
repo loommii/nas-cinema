@@ -353,7 +353,7 @@ bool LooksLikeHlsPlaylistUrl(const std::string& name)
 // 【只对 .m3u8 做】直连 media/range 是大文件（GB 级 mp4），预读 2 MB 会让服务端多收
 // 一批 Range 请求；它本来就不是清单，按 URL 后缀先挡掉（本地夹具 / 服务端都是 preset.m3u8）。
 // 【不要求输入可 seek】服务端对 .m3u8 返回 200（不是 206），HttpInputStream 会因此
-// 把 m_rangeSupported 置 false（Seek(SEEK_POSSIBLE) 返回 0）。但 Open() 之后流位置就是 0、
+// 把 m_rangeSupported 置 false（Seek(DVDSTREAM_SEEK_POSSIBLE) 返回 0）。但 Open() 之后流位置就是 0、
 // 还没被读过，照样能预读；读完后 Seek(0) 对 200 流会「重开 + 丢弃到 0」重发一次请求。
 bool ReadHlsPlaylistForStrip(IInputStream& input, std::string& original)
 {

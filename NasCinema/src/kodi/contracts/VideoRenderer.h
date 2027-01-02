@@ -180,6 +180,16 @@ public:
   virtual bool Supports(ESCALINGMETHOD method) const = 0;
   virtual bool WantsDoublePass() { return false; }
 
+  // 22.0 新增（CBaseRenderer）：只变帧率时 RenderManager 免重建渲染器，改为 SetFps 就地改。
+  virtual void SetFps(float fps) {}
+  // 22.0 新增：当前旋转角（度）。RenderManager::GetOrientation 转发。
+  virtual unsigned int GetOrientation() const { return 0; }
+  // 22.0 新增：视频是否不经后缓冲（DRM plane / Android SurfaceView / Amlogic 视频层）。
+  // 那些渲染器必须自己出捕获帧；其余走读后缓冲。注意：22.0 上游默认实现是 !IsGuiLayer()，
+  // 但本工程 CWinRenderer 的 IsGuiLayer()==false 是自研「视频 pass / GUI 字幕 pass」双 pass 设计
+  // （见 RenderManager.h 头注释），不能套用该默认值；本工程所有渲染器都画进后缓冲，恒 false。
+  virtual bool VideoBypassesFramebuffer() { return false; }
+
   virtual void SetViewMode(int viewMode) = 0;
   // 几何结果：source=片源矩形、dest=输出矩形、view=整个 view（含黑边）。
   // CalcNormalRenderRect 的公式；这是「比例正确/不变形」的唯一来源。

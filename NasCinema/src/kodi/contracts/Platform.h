@@ -162,6 +162,12 @@ private:
 // 对应 threads/Thread.h:44-119。
 // 移植代码继承它并实现 Process()/OnStartup()/OnExit()；Sleep 的语义要保留：
 // >10ms 且在当前线程上等待时，StopThread() 能打断它（Thread.h:54-61）。
+// Kodi 22.0 Thread.h:62-65：线程调度任务提示（Windows 实现为默认 no-op，返回 true）
+enum class ThreadTask
+{
+  AUDIO,
+};
+
 class CThread
 {
 protected:
@@ -185,6 +191,8 @@ public:
   bool IsCurrentThread() const;
   bool Join(std::chrono::milliseconds duration);
   static std::thread::id GetCurrentThreadId();
+  bool SetTask(const ThreadTask& task); // 22.0 新增（audio 线程调度提示）
+  bool RevertTask();                    // 22.0 新增
 
 protected:
   virtual void OnStartup() {}
@@ -419,6 +427,8 @@ struct SStartMsg
   double cachetime{0};
   double cachetotal{0};
   double timestamp{0};
+  // 22.0（IVideoPlayer.h:65-66）：视频 worker 仍在起步、稍后会再报一次带时间戳的启动消息
+  bool timestampPending{false};
 };
 
 // 对应 DVDMessageQueue.h:36-116。所有缓冲上限都是这个类的成员（字节数，不是帧数）。
@@ -464,10 +474,14 @@ public:
   void WaitUntilEmpty();
 
   bool IsFull() const;   // GetLevel() == 100
-  int GetLevel() const;  // 按 m_iDataSize / m_iMaxDataSize 算 0..100
+  // 22.0：可强制按数据量算水位（dataLevel=true 时无视 IsDataBased）
+  int GetLevel(bool dataLevel = false) const;
 
   void SetMaxDataSize(int iMaxDataSize); // 视频 128MB / 音频 18MB（各约 8 秒码率）
   int GetMaxDataSize() const;
+  void SetMaxTimeSize(double sec); // 22.0 起不再 clamp（原 1/max(1,sec)）
+  double GetMaxTimeSize() const;
+  double GetTimeSize() const; // 22.0：返回秒（double），原 int 截断已修正
   bool IsInited() const;
   bool IsDataBased() const;
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/Process/ProcessInfo.{h,cpp}（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/Process/ProcessInfo.{h,cpp}（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5a）：实时码率/队列水位/WebVTT 数据字幕（SubtitleDecoderName）/Streaming 状态；
+// 上游这些 setter 会通知 CDataCacheCore，本工程未移植该 GUI 数据缓存（见下剪裁），只存字段。
 #pragma once
 
 // 播放统计/设置视图。对应 Kodi ProcessInfo.h:26-180，归类 b（复制 + 大剪裁）。
@@ -56,6 +58,12 @@ public:
   float GetVideoFps();
   void SetVideoDAR(float dar);
   float GetVideoDAR();
+  void SetVideoLiveBitRate(int bitRate); // 22.0：直播/实时流视频码率（HLS 统计用）
+  int GetVideoLiveBitRate();
+  void SetVideoQueueLevel(int level); // 22.0：视频队列水位（百分比）
+  int GetVideoQueueLevel();
+  void SetVideoQueueDataLevel(int level); // 22.0：视频队列数据水位（百分比，按数据量）
+  int GetVideoQueueDataLevel();
   void SetVideoInterlaced(bool interlaced);
   bool GetVideoInterlaced();
 
@@ -70,6 +78,12 @@ public:
   std::vector<AVPixelFormat> GetPixFormats();
   void SetPixFormats(std::vector<AVPixelFormat>& formats);
 
+  // Dolby Vision RPU 导出开关（22.0 ProcessInfo.h:100 默认 false；Windows 版
+  // ProcessInfoWin10.cpp:49 在设置开启且 DolbyVisionEffect 可用时返回 true）。
+  // 本项目还没有 DolbyVisionEffect（Xbox 的 DV 渲染效果），保持 false：
+  // CDVDVideoCodecFFmpeg 因此不会导出 doviRpu（dovi/MEL/FEL 检测那段的输入因此为空）。
+  virtual bool WantsDolbyVisionRpu() { return false; }
+
   // --- 音频解码信息
   void ResetAudioCodecInfo();
   void SetAudioDecoderName(const std::string& name);
@@ -80,6 +94,17 @@ public:
   int GetAudioSampleRate();
   void SetAudioBitsPerSample(int bitsPerSample);
   int GetAudioBitsPerSample();
+  void SetAudioLiveBitRate(int bitRate); // 22.0
+  int GetAudioLiveBitRate();
+  void SetAudioQueueLevel(int level); // 22.0
+  int GetAudioQueueLevel();
+  void SetAudioQueueDataLevel(int level); // 22.0
+  int GetAudioQueueDataLevel();
+
+  // --- 字幕解码信息（22.0 新增；字幕 codec 名称上报）
+  void ResetSubtitleCodecInfo();
+  void SetSubtitleDecoderName(const std::string& name);
+  std::string GetSubtitleDecoderName();
 
   // --- 渲染信息
   void SetRenderClockSync(bool enabled);
@@ -95,6 +120,8 @@ public:
   bool IsSeeking();
   void SetStateRealtime(bool state);
   bool IsRealtimeStream();
+  void SetStateStreaming(bool isStreaming); // 22.0：流式源状态（VideoPlayer::EvaluateIsStreaming 的结果）
+  bool IsStreaming();
   void SetSpeed(float speed);
   void SetNewSpeed(float speed);
   float GetNewSpeed();
@@ -104,8 +131,6 @@ public:
   void SetNewTempo(float tempo);
   float GetNewTempo();
   bool IsTempoAllowed(float tempo);
-  virtual float MinTempoPlatform();
-  virtual float MaxTempoPlatform();
   void SetLevelVQ(int level);
   int GetLevelVQ();
   void SetGuiRender(bool gui);
@@ -123,6 +148,10 @@ public:
 protected:
   CProcessInfo();
 
+  // 22.0 把这两个平台默认值挪到 protected（只由 IsTempoAllowed 用）
+  virtual float MinTempoPlatform();
+  virtual float MaxTempoPlatform();
+
   bool m_videoIsHWDecoder{false};
   std::string m_videoDecoderName;
   std::string m_videoDeintMethod;
@@ -132,6 +161,9 @@ protected:
   int m_videoHeight{0};
   float m_videoFPS{0.0f};
   float m_videoDAR{0.0f};
+  int m_videoLiveBitRate{0};
+  int m_videoQueueLevel{0};
+  int m_videoQueueDataLevel{0};
   bool m_videoIsInterlaced{false};
   std::list<EINTERLACEMETHOD> m_deintMethods;
   EINTERLACEMETHOD m_deintMethodDefault{EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE};
@@ -142,7 +174,13 @@ protected:
   std::string m_audioChannels;
   int m_audioSampleRate{0};
   int m_audioBitsPerSample{0};
+  int m_audioLiveBitRate{0};
+  int m_audioQueueLevel{0};
+  int m_audioQueueDataLevel{0};
   CCriticalSection m_audioCodecSection;
+
+  std::string m_subtitleDecoderName;
+  CCriticalSection m_subtitleCodecSection;
 
   CCriticalSection m_renderSection;
   bool m_isClockSync{false};
@@ -166,6 +204,7 @@ protected:
   int64_t m_timeMax{0};
   int64_t m_timeMin{0};
   bool m_realTimeStream{false};
+  bool m_isStreaming{false};
 
   CCriticalSection m_settingsSection;
   CVideoSettings m_videoSettings;

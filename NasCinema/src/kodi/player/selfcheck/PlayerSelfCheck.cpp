@@ -183,8 +183,8 @@ void CDVDStreamInfo::Clear()
   aspect = 0.0;
   vfr = false;
   stills = false;
-  level = FF_LEVEL_UNKNOWN;
-  profile = FF_PROFILE_UNKNOWN;
+  level = AV_LEVEL_UNKNOWN;
+  profile = AV_PROFILE_UNKNOWN;
   ptsinvalid = false;
   forced_aspect = false;
   orientation = 0;
@@ -370,7 +370,7 @@ public:
   int Read(uint8_t* /*buf*/, int /*buf_size*/) override { return 0; }
   int64_t Seek(int64_t offset, int whence) override
   {
-    if (whence == SEEK_POSSIBLE)
+    if (whence == DVDSTREAM_SEEK_POSSIBLE)
       return 1;
     return offset;
   }
@@ -724,25 +724,9 @@ struct CPlayerHarness
 
 // ---------------------------------------------------------------- 自测专用的链接桩
 //
-// 这两个符号在 UWP 工程里由 ffmpeg 静态库与 buffer 模块提供；桌面自测不链 ffmpeg 静态库
-// （它是 UWP 变体），所以给最小桩。运行时用不到：桩包从不带 side data，也不挂 videoBuffer。
-// 同时链 StubSwresample.cpp 时（播放+音频合并自测）这两个桩在那边也有，
-// 由那里的 FNT_AUDIO_SELFCHECK_MAIN 提供，这里跳过避免 LNK2005 重复定义。
-
-#ifndef FNT_AUDIO_SELFCHECK_MAIN
-extern "C" {
-AVPacket* av_packet_alloc(void)
-{
-  return nullptr;
-}
-
-void av_packet_free(AVPacket** pkt)
-{
-  if (pkt)
-    *pkt = nullptr;
-}
-}
-#endif
+// av_packet_alloc/free 现在由链接的 ffmpeg 静态库（avcodec.lib）提供（PlayerSelfCheck 从 S8
+// 起要链真实 FFmpeg 9.0.2 库，见 README §五），不再在这里给桩，否则与 avcodec.lib(packet.o)
+// LNK2005 重复定义。桩包从不带 side data，真实实现行为一致。
 
 void CVideoBuffer::Release()
 {

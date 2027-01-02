@@ -35,10 +35,12 @@ void CRenderBuffer::AppendPicture(const VideoPicture& picture)
   primaries = picture.color_primaries;
   color_space = picture.color_space;
   color_transfer = picture.color_transfer;
+  hdrType = picture.hdrType;
   full_range = picture.color_range == 1;
   bits = picture.colorBits;
   stereoMode = picture.stereoMode;
   pixelFormat = picture.pixelFormat;
+  doviRpu = picture.doviRpu;
 
   hasDisplayMetadata = picture.hasDisplayMetadata;
   displayMetadata = picture.displayMetadata;
@@ -53,6 +55,7 @@ void CRenderBuffer::ReleasePicture()
   if (videoBuffer)
     videoBuffer->Release();
   videoBuffer = nullptr;
+  doviRpu.reset();
   m_bLoaded = false;
 }
 
@@ -185,6 +188,9 @@ bool CRendererBase::Configure(const VideoPicture& picture, float fps, unsigned o
   }
 
   std::tie(m_useDithering, m_ditherDepth) = winSystem->GetDitherSettings();
+  // 22.0：DX 还不支持自动抖动，0 当作 8bit（旧默认值）
+  if (m_ditherDepth == 0)
+    m_ditherDepth = 8;
 
   m_lastHdr10 = {};
   m_HdrType = HDR_TYPE::HDR_INVALID;

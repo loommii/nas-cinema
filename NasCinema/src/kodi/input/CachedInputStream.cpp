@@ -107,7 +107,7 @@ int CCachedInputStream::Read(uint8_t* buf, int buf_size)
 
 int64_t CCachedInputStream::Seek(int64_t offset, int whence)
 {
-  if (whence == SEEK_POSSIBLE)
+  if (whence == DVDSTREAM_SEEK_POSSIBLE)
     return m_inner ? m_inner->Seek(offset, whence) : 0;
 
   if (!m_cache || !m_opened)
@@ -168,7 +168,7 @@ bool CCachedInputStream::GetCacheStatus(XFILE::SCacheStatus* status)
 {
   if (!m_cache || !status)
     return false;
-  return m_cache->IoControl(XFILE::IOCTRL_CACHE_STATUS, status) == 0;
+  return m_cache->IoControl(XFILE::IOControl::CACHE_STATUS, status) == 0;
 }
 
 void CCachedInputStream::SetReadRate(uint32_t rate)
@@ -177,7 +177,7 @@ void CCachedInputStream::SetReadRate(uint32_t rate)
     return;
   // 照 Kodi CDVDInputStreamFile::SetReadRate（DVDInputStreamFile.cpp:161-170）：请求值 +10%
   uint32_t maxrate = static_cast<uint32_t>(1.1 * rate);
-  if (m_cache->IoControl(XFILE::IOCTRL_CACHE_SETRATE, &maxrate) >= 0)
+  if (m_cache->IoControl(XFILE::IOControl::CACHE_SETRATE, &maxrate) >= 0)
     CLog::LogF(LOGDEBUG, "CCachedInputStream::SetReadRate - set cache throttle rate to {} bytes per second",
                maxrate);
 }

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega filesystem/FileCache.cpp（GPL-2.0-or-later），归类 b。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers filesystem/FileCache.cpp（GPL-2.0-or-later），归类 b。
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. 头文件 include 改 `kodi/filesystem/...` / `kodi/platform/...`；删掉 TARGET_POSIX 的
 //      platform/posix 分支。
 //   2. `m_source` 是注入的 `std::unique_ptr<IFile>`（构造传入）而不是 `CFile m_source`：
 //      `m_source.Open(url.Get(), flags)` → `m_source->Open(url)`；其余 `m_source.X` → `m_source->X`。
-//      Kodi 的 `Open` 里 `m_source.IoControl(IOCTRL_SET_CACHE, this)` 与
-//      `IoControl(IOCTRL_SET_RETRY, &retry)` 只在 CurlFile 有意义，适配器忽略，保留调用。
+//      Kodi 的 `Open` 里 `m_source.IoControl(IOControl::SET_CACHE, this)` 与
+//      `IoControl(IOControl::SET_RETRY, &retry)` 只在 CurlFile 有意义，适配器忽略，保留调用。
 //   3. 配置从 `CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(...)`
 //      换成 `m_config`（FileCacheConfig，默认值照 Kodi）；删除 `if (!settings) return` 两处。
 //   4. `CFile::DetermineChunkSize(src, req)` → 内联等价式 `src > 1 ? src : req`（CFile.cpp:436-441）。
-//   5. `GetLastError()`（Kodi 的 CLog 能拿到 Win32 错误）换成 `0`（适配器不提供，仅日志用）。
+//   5. `GetLastError()`：21.1 时日志里写 `0`（适配器不提供）；22.0 起按上游恢复真实
+//      `GetLastError()`/`SetLastError()`（见补丁 10，编解码侧没走这条路也没关系）。
 //   6. `Exists/Stat` 删掉（对应 IFile 切片已裁掉 CURL/__stat64 形态）。
 //   7. `GetProperty`: `m_source.GetImplementation()` → `m_source.get()`。
 //   8. 新增 `Abort()`。
@@ -20,7 +21,17 @@
 //      块缓存由它自己的下载线程填充，所以 `Process()` 对块缓存改为「等停止」；`Read/Seek`
 //      仍走 Kodi 原逻辑（块缓存的 ReadFromCache/WaitForData/Seek 按 CCacheStrategy 契约实现）。
 //      新增 `StartBlockFill()` 把 primary + 额外下载器源交给块缓存。
-// 其余语句序列与 Kodi 一致（`kodi-port-diff --file filesystem/FileCache.cpp` 可复核）。
+//  10. 22.0 对齐（#138 S4c）：
+//      · `IOCTRL_*` / `EIoControl` → `IOControl::*`（enum class，IFileTypes.h）；
+//      · 源 seek 失败状态机（上游 22.0 FileCache.cpp）：Process 在 sourceSeekFailed 时不再
+//        给 m_seekEnded 后就当无事发生，而是把 `m_sourcePositionValid=false`、缓存 `EndOfInput()`，
+//        等下一次 seek 事件（此时 `!m_sourcePositionValid` 会无条件重试源 seek）；Read/Seek 在
+//        源位置不可信时返回 -1 并 `SetLastError(m_seekError ?: EIO)`；Seek 发出请求前清
+//        `m_seekEnded`/`m_nSeekResult=-1`/`m_seekError=0`，回来后核对结果；
+//      · 22.0 去掉了 Process/Seek 里多余的 `m_seekEvent.Reset()`（CEvent Wait 自动复位已消费信号）；
+//      · 未跟：`unique_lock<CCriticalSection>` → CTAD（无语义变化，同 S2 决定）；
+//        `IFileCacheSource` 抽象（本工程 m_source 本来就是注入的 std::unique_ptr<IFile>，等价）。
+// 其余语句序列与 Kodi 22.0 一致（`kodi-port-diff --file filesystem/FileCache.cpp` 可复核）。
 
 #include "kodi/filesystem/FileCache.h"
 
@@ -29,8 +40,11 @@
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/TimeUtils.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <inttypes.h>
 #include <memory>
 #include <mutex>
@@ -138,13 +152,13 @@ bool CFileCache::Open(const std::string& url)
 
   const unsigned int cacheMemSize = m_config.memorySizeMB * 1024 * 1024;
 
-  m_source->IoControl(IOCTRL_SET_CACHE, this);
+  m_source->IoControl(IOControl::SET_CACHE, this);
 
   bool retry = false;
-  m_source->IoControl(IOCTRL_SET_RETRY, &retry); // We already handle retrying ourselves
+  m_source->IoControl(IOControl::SET_RETRY, &retry); // We already handle retrying ourselves
 
   // check if source can seek
-  m_seekPossible = m_source->IoControl(IOCTRL_SEEK_POSSIBLE, NULL);
+  m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
 
   // Determine the best chunk size we can use
   m_chunkSize = DetermineChunkSize(m_source->GetChunkSize(), m_config.chunkSize);
@@ -239,6 +253,7 @@ bool CFileCache::Open(const std::string& url)
   m_writeRateActual = 0;
   m_writeRateLowSpeed = 0;
   m_bFilling = true;
+  m_sourcePositionValid = true;
   m_seekEvent.Reset();
   m_seekEnded.Reset();
 
@@ -296,31 +311,63 @@ void CFileCache::Process()
 
   while (!m_bStop)
   {
-    // Update filesize
-    m_fileSize = m_source->GetLength();
+    // 22.0：源位置不可信（上次源 seek 失败）时不更新长度、也不等超时，阻塞等 seek 事件重试。
+    bool seekRequested = false;
+    if (m_sourcePositionValid)
+    {
+      // Update filesize
+      m_fileSize = m_source->GetLength();
+      seekRequested = m_seekEvent.Wait(0ms);
+    }
+    else
+    {
+      if (!m_seekEvent.Wait() || m_bStop)
+        break;
+      seekRequested = true;
+    }
 
     // check for seek events
-    if (m_seekEvent.Wait(0ms))
+    if (seekRequested)
     {
-      m_seekEvent.Reset();
       const int64_t cacheMaxPos = m_pCache->CachedDataEndPosIfSeekTo(m_seekPos);
       const bool cacheReachEOF = (cacheMaxPos == m_fileSize);
 
       bool sourceSeekFailed = false;
-      if (!cacheReachEOF)
+      if (!cacheReachEOF || !m_sourcePositionValid)
       {
-        m_nSeekResult = m_source->Seek(cacheMaxPos, SEEK_SET);
-        if (m_nSeekResult != cacheMaxPos)
+        const int64_t sourceSeekResult = m_source->Seek(cacheMaxPos, SEEK_SET);
+        const DWORD sourceSeekError = GetLastError();
+        if (sourceSeekResult != cacheMaxPos)
         {
           CLog::LogF(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}", __FUNCTION__,
-                     m_sourcePath, 0, m_nSeekResult);
-          m_seekPossible = m_source->IoControl(IOCTRL_SEEK_POSSIBLE, NULL);
+                     m_sourcePath,
+                     sourceSeekError != 0 ? sourceSeekError : static_cast<DWORD>(EIO),
+                     sourceSeekResult);
+          m_nSeekResult = -1;
+          m_seekError = sourceSeekError != 0 ? sourceSeekError : static_cast<DWORD>(EIO);
+          m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
           sourceSeekFailed = true;
+          m_sourcePositionValid = false;
+
+          if (m_pCache->Seek(m_readPos) != m_readPos)
+          {
+            const bool completeReset = m_pCache->Reset(m_readPos);
+            m_writePos = m_pCache->CachedDataEndPos();
+            average.Reset(m_writePos, completeReset); // Can only recalculate new average from scratch after a full reset (empty cache)
+            limiter.Reset(m_writePos);
+            if (completeReset)
+            {
+              m_bFilling = true;
+              m_writeRateLowSpeed = 0;
+            }
+          }
+          m_pCache->EndOfInput();
         }
       }
 
       if (!sourceSeekFailed)
       {
+        m_pCache->ClearEndOfInput();
         const bool bCompleteReset = m_pCache->Reset(m_seekPos);
         m_readPos = m_seekPos;
         m_writePos = m_pCache->CachedDataEndPos();
@@ -328,6 +375,8 @@ void CFileCache::Process()
         average.Reset(m_writePos, bCompleteReset); // Can only recalculate new average from scratch after a full reset (empty cache)
         limiter.Reset(m_writePos);
         m_nSeekResult = m_seekPos;
+        m_seekError = 0;
+        m_sourcePositionValid = true;
         if (bCompleteReset)
         {
           CLog::LogF(LOGDEBUG, "CFileCache::{} - <{}> cache completely reset for seek to position {}",
@@ -338,6 +387,8 @@ void CFileCache::Process()
       }
 
       m_seekEnded.Set();
+      if (sourceSeekFailed)
+        continue;
     }
 
     // variable read factor based on cache level
@@ -420,12 +471,11 @@ void CFileCache::Process()
 
         m_pCache->EndOfInput();
 
-        // The thread event will now also cause the wait of an event to return a false.
-        if (AbortableWait(m_seekEvent) == WAIT_SIGNALED)
+        // 22.0：不再用 AbortableWait，直接等 seek 事件并查 m_bStop（StopThread 会 Set seek 事件）
+        if (!m_bStop && m_seekEvent.Wait() && !m_bStop)
         {
           m_pCache->ClearEndOfInput();
-          if (!m_bStop)
-            m_seekEvent.Set(); // hack so that later we realize seek is needed
+          m_seekEvent.Set(); // hack so that later we realize seek is needed
         }
         else
           break; // while (!m_bStop)
@@ -501,9 +551,9 @@ bool CFileCache::StartBlockFill()
       break; // 拿不到更多连接：就用已有的
     // 额外源的适配器 Open 只是标记「已打开」（Close 时才会转发给内层打断在途读）
     src->Open(m_sourcePath);
-    src->IoControl(IOCTRL_SET_CACHE, this);
+    src->IoControl(IOControl::SET_CACHE, this);
     bool retry = false;
-    src->IoControl(IOCTRL_SET_RETRY, &retry);
+    src->IoControl(IOControl::SET_RETRY, &retry);
     extra.push_back(std::move(src));
   }
   m_blockCache->StartFill(m_source.get(), std::move(extra), m_fileSize, m_config.readAheadBytes);
@@ -558,10 +608,21 @@ retry:
 
   if (iRc == CACHE_RC_WOULD_BLOCK)
   {
+    if (!m_sourcePositionValid)
+    {
+      SetLastError(m_seekError != 0 ? m_seekError : static_cast<uint32_t>(EIO));
+      return -1;
+    }
+
     // just wait for some data to show up
     iRc = m_pCache->WaitForData(1, 10s);
     if (iRc > 0)
       goto retry;
+    if (!m_sourcePositionValid)
+    {
+      SetLastError(m_seekError != 0 ? m_seekError : static_cast<uint32_t>(EIO));
+      return -1;
+    }
   }
 
   if (iRc == CACHE_RC_TIMEOUT)
@@ -572,7 +633,14 @@ retry:
   }
 
   if (iRc == 0)
+  {
+    if (!m_sourcePositionValid)
+    {
+      SetLastError(m_seekError != 0 ? m_seekError : static_cast<uint32_t>(EIO));
+      return -1;
+    }
     return 0;
+  }
 
   // unknown error code
   CLog::LogF(LOGERROR, "CFileCache::{} - <{}> cache strategy returned unknown error code {}",
@@ -600,13 +668,13 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
   else if (iWhence != SEEK_SET)
     return -1;
 
-  if (iTarget == m_readPos)
+  if (iTarget == m_readPos && m_sourcePositionValid)
     return m_readPos;
 
   // #99 块缓存：Seek 对 [0, 长度] 内总成功（越界钳到长度、负值返回 CACHE_RC_ERROR），
   // 缺块交给下载线程；目标必须落在块缓存自己的钳位值上，不能用「返回值和请求值不等」
   // 走下面向 Process() 发 seek 事件的兜底分支 —— 那条分支在块缓存上只做 Reset + 等数据，
-  // 负值还会让两边 m_readPos 分叉。
+  // 负值还会让两边 m_readPos 分叉。块缓存路径不经过顺序填充线程，源位置恒视为可信。
   if (m_blockCache)
   {
     const int64_t pos = m_pCache->Seek(iTarget);
@@ -616,20 +684,39 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
     return pos;
   }
 
-  if ((m_nSeekResult = m_pCache->Seek(iTarget)) != iTarget)
+  const bool sourcePositionInvalid = !m_sourcePositionValid;
+  if ((m_nSeekResult = m_pCache->Seek(iTarget)) != iTarget || sourcePositionInvalid)
   {
     if (m_seekPossible == 0)
+    {
+      if (sourcePositionInvalid && m_nSeekResult == iTarget)
+        m_pCache->Seek(m_readPos);
+      if (sourcePositionInvalid)
+      {
+        SetLastError(m_seekError != 0 ? m_seekError : static_cast<uint32_t>(EIO));
+        return -1;
+      }
       return m_nSeekResult;
+    }
 
     // Never request closer to end than one chunk. Speeds up tag reading
     m_seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
 
+    m_nSeekResult = -1;
+    m_seekError = 0;
+    m_seekEnded.Reset();
     m_seekEvent.Set();
     while (!m_seekEnded.Wait(100ms))
     {
       // SeekEnded will never be set if FileCache thread is not running
       if (!CThread::IsRunning())
         return -1;
+    }
+
+    if (m_nSeekResult != m_seekPos)
+    {
+      SetLastError(m_seekError);
+      return -1;
     }
 
     /* wait for any remaining data */
@@ -647,7 +734,6 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       m_pCache->Seek(iTarget);
     }
     m_readPos = iTarget;
-    m_seekEvent.Reset();
   }
   else
     m_readPos = iTarget;
@@ -720,9 +806,9 @@ const std::string CFileCache::GetProperty(FileProperty type, const std::string& 
   return m_source->GetProperty(type, name);
 }
 
-int CFileCache::IoControl(EIoControl request, void* param)
+int CFileCache::IoControl(IOControl request, void* param)
 {
-  if (request == IOCTRL_CACHE_STATUS)
+  if (request == IOControl::CACHE_STATUS)
   {
     SCacheStatus* status = (SCacheStatus*)param;
     if (m_blockCache)
@@ -745,7 +831,7 @@ int CFileCache::IoControl(EIoControl request, void* param)
     return 0;
   }
 
-  if (request == IOCTRL_CACHE_SETRATE)
+  if (request == IOControl::CACHE_SETRATE)
   {
     m_writeRate = *static_cast<uint32_t*>(param);
 
@@ -762,7 +848,7 @@ int CFileCache::IoControl(EIoControl request, void* param)
     return 0;
   }
 
-  if (request == IOCTRL_SEEK_POSSIBLE)
+  if (request == IOControl::SEEK_POSSIBLE)
     return m_seekPossible;
 
   return -1;

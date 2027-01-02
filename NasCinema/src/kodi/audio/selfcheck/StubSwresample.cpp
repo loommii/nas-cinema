@@ -2,7 +2,7 @@
 //
 // 桌面自测专用的 swresample 替身（线性插值）。只在 FNT_AUDIO_SELFCHECK_MAIN 下编译。
 //
-// 背景：UWP 版的 ffmpeg 静态库（tmp/ffmpeg-uwp/lib/*.a）针对 UWP CRT 编，
+// 背景：UWP 版的 ffmpeg 静态库（tmp/ffmpeg-uwp-9.0.2/lib/*.lib）针对 UWP CRT 编，
 // 链进桌面控制台程序会缺一堆 __imp_* / BCrypt* 符号（本机没有桌面版 ffmpeg SDK）。
 // 所以自测里用一个只做「线性插值 + rr 变步长」的替身占据 swr_* 符号：
 //   · 验证的是时序（AE 供给、sink 延迟、SyncStream、CalcResampleRatio 的 rr 生效），
@@ -100,10 +100,12 @@ int swr_set_compensation(SwrContext* ctx, int sampleDelta, int compensationDista
   return 0;
 }
 
+// 与 FFmpeg 9 头一致：out 是 uint8_t* const*、in 是 const uint8_t* const*（6.1.1 的旧签名
+// 在 C++ 下会与头里的 extern "C" 声明冲突 C2733）。
 int swr_convert(SwrContext* ctx,
-                uint8_t** out,
+                uint8_t* const* out,
                 int outCount,
-                const uint8_t** in,
+                const uint8_t* const* in,
                 int inCount)
 {
   if (!ctx || !out || !out[0] || outCount <= 0)

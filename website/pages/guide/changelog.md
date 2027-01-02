@@ -7,7 +7,21 @@ Release notes for every version of NAS Cinema. Sideload packages can be download
 ## Current versions {#current-versions}
 
 - **Microsoft Store**: v1.8.0.0 (available)
-- **Open source / sideload**: v1.9.1.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+- **Open source / sideload**: v2.0.0.0 ([GitHub Releases](https://github.com/loommii/nas-cinema/releases) available)
+
+## v2.0.0.0 {#v2-0-0-0}
+
+*2027-01-02* · [Download NasCinema-2.0.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v2.0.0.0/NasCinema-2.0.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v2.0.0.0)
+
+A major upgrade of the playback engine: the core moves from Kodi 21.1 to Kodi 22 and switches to FFmpeg 9. Demuxing, decoding, subtitle rendering and audio sync all run on the new implementations, for steadier playback and broader source compatibility.
+
+Subtitles in transcoded streams now handle segmented HLS timestamp mapping and wrap-around correctly, so timing stays accurate. Subtitle line spacing follows the subtitle style as a whole — boxed subtitles no longer get an extra gap — and subtitle files without a resolution tag now render correctly.
+
+When audio starts slightly behind video, the playback clock now catches up instead of muting or dropping frames, so the opening words are not lost. Audio-video sync is steadier at non-1x speeds, and pausing, changing quality or changing frame rate switches more smoothly.
+
+Note: this is a major playback-engine update, so a few sources may behave slightly differently from the previous version — please report anything that looks off. On-device validation of HDR10 / 4K output was limited by the test display and will follow in a later release; Audio passthrough and Dolby Vision output are still unsupported.
+
+Upgrade: install directly from 1.9.1.0 — no uninstall needed, servers and accounts are kept.
 
 ## v1.9.1.0 {#v1-9-1-0}
 

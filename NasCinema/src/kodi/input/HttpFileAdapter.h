@@ -29,7 +29,7 @@ public:
   int64_t GetLength() override;
   void Close() override;
   int GetChunkSize() override;
-  int IoControl(XFILE::EIoControl request, void* param) override;
+  int IoControl(XFILE::IOControl request, void* param) override;
   const std::string GetProperty(XFILE::FileProperty type, const std::string& name = "") const override;
 
   // 供 CFileCache::Abort()/外层关闭用：打断在途读（CHttpInputStream::Abort 的有界等待）。

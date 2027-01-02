@@ -9,8 +9,8 @@
 //   · Put 进队首、Get 从队尾取（Kodi 的 std::list 语义），priority>0 走优先队列
 //   · 队列空时 Get 等 CEvent；Abort() 必须能立刻打断该等待
 //
-// 未实现（契约没声明，需要时按上游同名追加）：SetMaxTimeSize/GetTimeSize/GetMaxTimeSize。
-// 内部仍按 Kodi 默认 4 秒时间窗算「非数据型」队列的水位。
+// 22.0 对齐（#138 S2）：GetLevel(bool dataLevel=false)；SetMaxTimeSize/GetTimeSize/GetMaxTimeSize 已实现
+// （时间窗默认 4 秒，SetMaxTimeSize 不再 clamp 到 ≥1s；GetTimeSize 返回 double 秒）。
 
 #include "kodi/contracts/Platform.h"
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。22.0rc2 上游与本文件无 diff（#138 S3b 已用 FFmpeg 9.0.2 头编译验证）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp，归类 b。
 // 补丁清单见 DVDAudioCodecFFmpeg.h。
 

@@ -55,6 +55,17 @@ bool GetBoolSetting(const char* id)
   auto* component = CServiceBroker::GetSettingsComponent();
   return component ? component->GetSettings()->GetBool(id) : false;
 }
+
+// 22.0：允许硬解 surface 按 codec 块对齐/GPU 要求补齐（高度容差 32px，如 1080→1088、2160→2176）
+// 以及编码器裁剪（最多 2%，如 3840→3832）。21.1 只允许精确相等或 +8。
+bool MatchesMode(int width, int height, const RESOLUTION_INFO& info)
+{
+  const auto withinTolerance = [](int v, int screen, int pad)
+  { return v <= screen + pad && v >= screen * 0.98; };
+
+  return (withinTolerance(height, info.iScreenHeight, 32) && width <= info.iScreenWidth + 8) ||
+         (withinTolerance(width, info.iScreenWidth, 8) && height <= info.iScreenHeight + 32);
+}
 } // namespace
 
 RESOLUTION CResolutionUtils::ChooseBestResolution(float fps, int width, int height, bool is3D)
@@ -117,9 +128,8 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
         continue;
       const RESOLUTION_INFO info = GetResInfo(i);
 
-      // 允许宏块对齐误差（1080 mod16 == 8）
-      if (((height == info.iScreenHeight && width <= info.iScreenWidth + 8) ||
-           (width == info.iScreenWidth && height <= info.iScreenHeight + 8)) &&
+      // 22.0：MatchesMode（含 32px 高度补齐容差与 2% 裁剪容差）
+      if (MatchesMode(width, height, info) &&
           (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
           MathUtils::FloatEquals(info.fRefreshRate, wantFps, 0.01f))
       {

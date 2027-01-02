@@ -43,9 +43,9 @@
   </ImportGroup>
 
   <PropertyGroup Label="UserMacros">
-    <!-- UWP 版 ffmpeg 静态库（scripts\thirdparty\run-ffmpeg-build.cmd 生成，不入库）。
+    <!-- UWP 版 ffmpeg 9.0.2 静态库（scripts\thirdparty\run-ffmpeg-build.cmd 生成，不入库）。
          换机器要重新跑一次构建脚本。 -->
-    <FfmpegRoot>$(ProjectDir)..\tmp\ffmpeg-uwp</FfmpegRoot>
+    <FfmpegRoot>$(ProjectDir)..\tmp\ffmpeg-uwp-9.0.2</FfmpegRoot>
     <!-- UWP 版 libass 静态栈（scripts\thirdparty\run-libass-build.cmd 生成，不入库）。
          libass + harfbuzz + freetype + fribidi，字体提供者用 libass 自带的 DirectWrite
          （不链 fontconfig/expat/iconv）。换机器要重新跑一次构建脚本。 -->
@@ -153,7 +153,7 @@
       <!-- libass 静态栈：顺序按 pkg-config 静态依赖序（libass → harfbuzz → freetype
            → fribidi），dwrite.lib 给 DirectWrite 字体提供者。全部静态库，链接器按
            出现顺序解析符号，顺序颠倒会报未解析。 -->
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;windowsapp.lib;RuntimeObject.lib;mfplat.lib;mfuuid.lib;strmiids.lib;$(FfmpegRoot)\lib\libavformat.a;$(FfmpegRoot)\lib\libavcodec.a;$(FfmpegRoot)\lib\libswresample.a;$(FfmpegRoot)\lib\libswscale.a;$(FfmpegRoot)\lib\libavfilter.a;$(FfmpegRoot)\lib\libpostproc.a;$(FfmpegRoot)\lib\libavutil.a;$(FfmpegRoot)\lib\libavcodec.a;$(FfmpegRoot)\lib\libavformat.a;$(LibassRoot)\lib\libass.a;$(LibassRoot)\lib\libharfbuzz.a;$(LibassRoot)\lib\freetype.lib;$(LibassRoot)\lib\libfribidi.a;dwrite.lib;bcrypt.lib;secur32.lib;crypt32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3d12.lib;windowsapp.lib;RuntimeObject.lib;mfplat.lib;mfuuid.lib;strmiids.lib;$(FfmpegRoot)\lib\avformat.lib;$(FfmpegRoot)\lib\avcodec.lib;$(FfmpegRoot)\lib\swresample.lib;$(FfmpegRoot)\lib\swscale.lib;$(FfmpegRoot)\lib\avfilter.lib;$(FfmpegRoot)\lib\avutil.lib;$(FfmpegRoot)\lib\avcodec.lib;$(FfmpegRoot)\lib\avformat.lib;$(LibassRoot)\lib\libass.a;$(LibassRoot)\lib\libharfbuzz.a;$(LibassRoot)\lib\freetype.lib;$(LibassRoot)\lib\libfribidi.a;dwrite.lib;bcrypt.lib;secur32.lib;crypt32.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(FfmpegRoot)\lib;$(LibassRoot)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <AppxManifest>

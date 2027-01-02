@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h，归类 b。
+// 22.0 对齐（#138 S4a）：IsStreaming、ProbedStream（m_probedStreams）与 Save/Restore/Clear
+// ProbedStreamParameters。未移植：章节（m_chapters，上游 22.0 GetChapter* 改用 ChapterFFmpeg）、
+// CLanguageTag（我们仍用 std::string 语言码，见 .cpp 顶注释）。
 //
 // 补丁（相对上游）：
 //   1. `CDVDDemux`（含 StreamType/StreamSource/CDemuxStream*）改由契约
@@ -141,6 +144,8 @@ public:
   std::string GetHlsSubtitlePlaylistUrl(int uniqueId) const override;
   // 容器起始 PTS（微秒，与 ConvertTimestamp 减掉的 start_time 同值）。
   double GetStartTimeUs() const override;
+  // 22.0：流式源判定（输入层 IsStreaming 或容器名 hls/applehttp/dash/rtsp/live_flv）
+  bool IsStreaming() const override;
 
 protected:
   friend class CDemuxStreamAudioFFmpeg;
@@ -151,6 +156,10 @@ protected:
   void CreateStreams(unsigned int program = UINT_MAX);
   void DisposeStreams();
   void ParsePacket(AVPacket* pkt);
+  // 22.0：mpegts 重开时绕开 avformat_find_stream_info()，用它把首次探测到的流参数存下/放回
+  void SaveProbedStreamParameters();
+  void RestoreProbedStreamParameters();
+  void ClearProbedStreamParameters();
   TRANSPORT_STREAM_STATE TransportStreamAudioState();
   TRANSPORT_STREAM_STATE TransportStreamVideoState();
   bool IsTransportStreamReady();
@@ -239,6 +248,21 @@ protected:
     AVPacket pkt{};
     int result{-1}; // av_read_frame 的返回值
   } m_pkt;
+
+  struct AVCodecParametersDeleter
+  {
+    void operator()(AVCodecParameters* codecpar) const { avcodec_parameters_free(&codecpar); }
+  };
+
+  struct ProbedStream
+  {
+    std::unique_ptr<AVCodecParameters, AVCodecParametersDeleter> codecpar;
+    AVRational rFrameRate{0, 0};
+    AVRational avgFrameRate{0, 0};
+    AVRational sampleAspectRatio{0, 0};
+  };
+  // What avformat_find_stream_info() established, kept across the transport stream re-open.
+  std::map<int, ProbedStream> m_probedStreams;
 
   bool m_streaminfo{true};
   bool m_reopen{false};
