@@ -28,7 +28,9 @@
 #include "kodi/platform/TimeUtils.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -36,7 +38,9 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+#include <windows.h>
 
 // windows.h 的 min/max 宏会打断 std::min/std::max/std::fabs 所在的模板推导
 #ifdef max
@@ -98,6 +102,595 @@ double Percentile(std::vector<double> values, double p)
   const size_t idx = static_cast<size_t>(p * (values.size() - 1));
   return values[idx];
 }
+
+// #142 S5 / S6：官方「音频直通」三档（0 关闭 / 1 自动 / 2 强制开启）→ CActiveAE::SupportsRaw 判据。
+// 不初始化引擎、不碰音频设备（只测判定逻辑与失败标志），可在无声卡的机器上跑。
+void RunPassthroughModeChecks()
+{
+  CActiveAE::SetGlobalPassthroughMode(0);
+  Check(CActiveAE::GetGlobalPassthroughMode() == 0, "直通档位 0（关闭）= 0");
+  CActiveAE::SetGlobalPassthroughMode(1);
+  Check(CActiveAE::GetGlobalPassthroughMode() == 1, "直通档位 1（自动）= 1");
+  CActiveAE::SetGlobalPassthroughMode(2);
+  Check(CActiveAE::GetGlobalPassthroughMode() == 2, "直通档位 2（强制开启）= 2");
+  CActiveAE::SetGlobalPassthroughMode(7);
+  Check(CActiveAE::GetGlobalPassthroughMode() == 0, "直通档位越界值按关闭");
+  CActiveAE::SetGlobalPassthroughMode(-3);
+  Check(CActiveAE::GetGlobalPassthroughMode() == 0, "直通档位负值按关闭");
+
+  AEAudioFormat fmt;
+  fmt.m_dataFormat = AE_FMT_RAW;
+  fmt.m_sampleRate = 48000;
+  fmt.m_frameSize = 1;
+  fmt.m_streamInfo.m_sampleRate = 48000;
+  fmt.m_streamInfo.m_channels = 2;
+  fmt.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+
+  CActiveAE engine; // 不 Initialize：只测 SupportsRaw 判据
+  Check(!engine.ConsumePassthroughFailure(), "直通失败标志初始 false");
+
+  CActiveAE::SetGlobalPassthroughMode(0);
+  Check(!engine.SupportsRaw(fmt), "直通关闭档：AC3 SupportsRaw=false");
+
+  CActiveAE::SetGlobalPassthroughMode(2);
+  Check(engine.SupportsRaw(fmt), "直通强制开启：AC3 SupportsRaw=true（跳过设备探测）");
+  fmt.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+  Check(engine.SupportsRaw(fmt), "直通强制开启：EAC3 SupportsRaw=true");
+  fmt.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD;
+  Check(engine.SupportsRaw(fmt), "直通强制开启：DTSHD SupportsRaw=true");
+  fmt.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+  Check(engine.SupportsRaw(fmt), "直通强制开启：TRUEHD SupportsRaw=true");
+  Check(engine.UsesDtsCoreFallback(), "usesdtscorefallback 默认 true");
+
+  fmt.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+  CActiveAE::SetGlobalPassthroughMode(0);
+  Check(!engine.SupportsRaw(fmt), "切回直通关闭档：SupportsRaw 立刻 false");
+  Check(!engine.ConsumePassthroughFailure(), "未发生 RAW sink 打开：ConsumePassthroughFailure 仍 false");
+  // 复位，避免影响后续真实播放用例
+  CActiveAE::SetGlobalPassthroughMode(0);
+}
+
+// ---------------------------------------------------------------------------
+// #144（PR #144 评审 P1-1 / P1-2 / P2-4）：RAW 引擎数据路径的假 sink 自测（不碰声卡）。
+// 用 DummySink 直接驱动 CActiveAE（审查方 repro 的同一套思路，并入仓库自测）：
+//   ① RAW SYNC_ADJUST 丢整包后 FIFO 不空（不再 pop 成空队列让 Process 取空 front()）
+//   ② sink 返回 INT_MAX（copied > 请求帧数）→ 不算已消费、重建 sink、连续失败达阈值上报回退
+//   ③ OpenStream 不在调用方线程拆旧 sink（新 sink 进 m_pendingSink）
+//   ④ pendingSink 接管与 Initialize 都在引擎线程（不在调用方线程 Deinitialize）
+// ---------------------------------------------------------------------------
+
+class StubClock : public IClock
+{
+public:
+  double GetClock(bool = true) override { return 1000.0; }
+  double GetClock(double& absolute, bool = true) override
+  {
+    absolute = 1000.0;
+    return 1000.0;
+  }
+  double ErrorAdjust(double, const char*) override { return 0.0; }
+  void Discontinuity(double, double) override {}
+  void Discontinuity(double) override {}
+  void Reset() override {}
+  void SetSpeed(int) override {}
+  void SetSpeedAdjust(double) override {}
+  double GetSpeedAdjust() const override { return 0.0; }
+  double GetClockSpeed() const override { return 1.0; }
+  int UpdateFramerate(double, double* = nullptr) override { return 0; }
+  void SetMaxSpeedAdjust(double) override {}
+  double GetAbsoluteClock(bool = true) override { return 1000.0; }
+  double GetFrequency() override { return 1.0; }
+  bool GetClockInfo(int&, double& clockSpeed, double& refreshRate) override
+  {
+    clockSpeed = 1.0;
+    refreshRate = 60.0;
+    return true;
+  }
+  void SetVsyncAdjust(double) override {}
+  double GetVsyncAdjust() override { return 0.0; }
+  void Pause(bool) override {}
+  bool IsPaused() const override { return false; }
+  void Advance(double) override {}
+};
+
+// 假 sink 的计数与线程 id（独立于 DummySink 存活：sink 被引擎接管后可能被 reset/销毁，
+// 测试仍要读旧 sink 的 Deinitialize 线程 —— 直接读裸指针是悬空访问，曾实测偶发误判）
+struct DummyCounters
+{
+  std::atomic<int> addCalls{0};
+  std::atomic<int> initCalls{0};
+  std::atomic<int> deinitCalls{0};
+  std::atomic<DWORD> initTid{0};
+  std::atomic<DWORD> deinitTid{0};
+  std::atomic<unsigned int> lastAddFrames{0};
+  // #144（第三轮评审 P1/P2）：假 sink 行为开关与入口格式记录（sink 实例可能被引擎重建/替换，
+  // 测试通过共享计数器切换行为）
+  std::atomic<int> lastInitDataFormat{0};      // 每次 Initialize 入口收到的 dataFormat
+  std::atomic<int> rawInitCalls{0};            // 入口为 AE_FMT_RAW 的 Initialize 次数
+  std::atomic<bool> rewriteLikeWasapi{false};  // Initialize 时原地回填链路格式（模拟 CAESinkWASAPI）
+  std::atomic<bool> failInit{false};           // Initialize 返回失败（在回填之后，同真实 WASAPI）
+  std::atomic<int> initDelayMs{0};             // Initialize 耗时（模拟端点激活）
+  std::atomic<bool> forceIntMax{false};        // AddPackets 返回 INT_MAX（WASAPI 错误哨兵）
+};
+
+// 假 sink：记录 Initialize/Deinitialize 的次数与线程 id；AddPackets 可按开关返回 INT_MAX（WASAPI 的错误哨兵）
+class DummySink : public IAudioDeviceSink
+{
+public:
+  DummySink() : c(std::make_shared<DummyCounters>()) {}
+  explicit DummySink(std::shared_ptr<DummyCounters> counters) : c(std::move(counters)) {}
+
+  std::shared_ptr<DummyCounters> c;
+  std::atomic<bool> returnIntMax{false};
+  bool initialized{false};
+  AEAudioFormat fmt{};
+
+  bool Initialize(AEAudioFormat& f, std::string&) override
+  {
+    ++c->initCalls;
+    c->initTid = GetCurrentThreadId();
+    c->lastInitDataFormat = static_cast<int>(f.m_dataFormat);
+    if (f.m_dataFormat == AE_FMT_RAW)
+      ++c->rawInitCalls;
+    const int delayMs = c->initDelayMs.load();
+    if (delayMs > 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+    if (c->rewriteLikeWasapi.load())
+    {
+      // 模拟 CAESinkWASAPI::InitializeExclusive:866-867 / 908-909 的原地回填：直通链路格式
+      // m_dataFormat 变 AE_FMT_S16NE、frameSize=4、frames=2880。真实 WASAPI 在 AudioClientInitialize
+      // 之前就改写，所以初始化失败时调用方入参也已被改写（第三轮评审 P1 的根因）。
+      f.m_dataFormat = AE_FMT_S16NE;
+      f.m_frameSize = 4;
+      f.m_frames = 2880;
+    }
+    if (c->failInit.load())
+      return false;
+    initialized = true;
+    fmt = f;
+    return true;
+  }
+  void Deinitialize() override
+  {
+    initialized = false;
+    ++c->deinitCalls;
+    c->deinitTid = GetCurrentThreadId();
+  }
+  void Drain() override {}
+  bool IsInitialized() override { return initialized; }
+  unsigned int AddPackets(uint8_t**, unsigned int frames, unsigned int) override
+  {
+    ++c->addCalls;
+    c->lastAddFrames = frames;
+    return (returnIntMax.load() || c->forceIntMax.load()) ? static_cast<unsigned int>(INT_MAX) : frames;
+  }
+  void GetDelay(AEDelayStatus& status) override { status.SetDelay(0.0); }
+  double GetCacheTotal() override { return 0.05; }
+  double GetLatency() override { return 0.01; }
+  void Pause() override {}
+  void Resume() override {}
+};
+
+void SetStereoLayout(CAEChannelInfo& info)
+{
+  info.Reset();
+  info.m_channelCount = 2;
+  info.m_channels[0] = AE_CH_FL;
+  info.m_channels[1] = AE_CH_FR;
+}
+
+AEAudioFormat MakeAc3RawFormat()
+{
+  AEAudioFormat raw{};
+  raw.m_dataFormat = AE_FMT_RAW;
+  raw.m_sampleRate = 48000;
+  raw.m_frameSize = 1;
+  raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+  raw.m_streamInfo.m_sampleRate = 48000;
+  raw.m_streamInfo.m_channels = 2;
+  SetStereoLayout(raw.m_channelLayout);
+  return raw;
+}
+
+// 测试探针：派生自 CActiveAE，直接摆弄受保护成员（与审查方 repro 相同做法）
+struct RawEngineProbe : CActiveAE
+{
+  void SetSinkOnly(IAudioDeviceSink* sink)
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_sink.reset(sink);
+  }
+
+  void SetSinksForTest(IAudioDeviceSink* current, IAudioDeviceSink* pending)
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_sink.reset(current);
+    m_pendingSink.reset(pending);
+  }
+
+  void PushDummyBuffers(int n)
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    for (int i = 0; i < n; ++i)
+    {
+      CSampleBuffer b;
+      b.data.resize(6144, 0xBB);
+      b.frames = 1536;
+      b.offset = 0;
+      b.timestamp = 0;
+      m_outFifo.push_back(b);
+    }
+  }
+
+  // 摆成「RAW 流已打开 + sink 就绪，FIFO 只有一包」的状态
+  void SetupRawOnePacket(IAudioDeviceSink* sink, IClock* clock, CAESyncInfo::AESyncState state,
+                         double lastErrorMs)
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_rawMode = true;
+    m_inFormat.m_dataFormat = AE_FMT_RAW;
+    m_inFormat.m_sampleRate = 48000;
+    m_inFormat.m_frameSize = 1;
+    m_inFormat.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+    m_inFormat.m_streamInfo.m_sampleRate = 48000;
+    m_outFormat = m_inFormat;
+    m_outFormat.m_sampleRate = 48000;
+    m_outFormat.m_frameSize = 4;
+    SetStereoLayout(m_outFormat.m_channelLayout);
+    m_sinkRequestFormat = m_outFormat;
+    m_clock = clock;
+    m_sink.reset(sink);
+    m_sinkNeedsInit = false;
+    m_sinkNeedsDeinit = false;
+    m_sinkReady = true;
+    m_sinkActuallyPaused = false;
+    m_paused = false;
+    m_open = true;
+    m_bStop = false;
+
+    m_outFifo.clear();
+    CSampleBuffer b;
+    b.data.resize(6144, 0xAA);
+    b.frames = 1536;
+    b.offset = 0;
+    b.timestamp = 0; // UpdateSyncError 在 timestamp==0 时早退
+    m_outFifo.push_back(b);
+
+    m_syncState = state;
+    m_syncError.Flush(std::chrono::milliseconds(100000));
+    m_syncError.SetLastError(state == CAESyncInfo::SYNC_INSYNC ? 0.0 : lastErrorMs);
+  }
+
+  // 摆成「PCM 流已打开、待接管 sink 已就位」的暂停态（只验证 sink 生命周期线程归属，不送包）
+  void ArmPendingTakeoverForTest()
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_inFormat = AEAudioFormat{};
+    m_inFormat.m_dataFormat = AE_FMT_FLOAT;
+    m_inFormat.m_sampleRate = 48000;
+    m_inFormat.m_frames = 0;
+    m_inFormat.m_frameSize = 8;
+    SetStereoLayout(m_inFormat.m_channelLayout);
+    m_outFormat = m_inFormat;
+    m_sinkRequestFormat = m_outFormat;
+    m_rawMode = false;
+    m_paused = true;
+    m_sinkWantPaused = true;
+    m_sinkActuallyPaused = true;
+    m_sinkNeedsInit = true;
+    m_sinkNeedsDeinit = false;
+    m_sinkReady = false;
+    m_open = true;
+    m_bStop = false;
+  }
+
+  // 摆成「RAW 流已因 sink 失败被引擎关闭（m_open=false）但队列里还有积压」的状态，
+  // 并让引擎线程保持运行（第三轮评审 P2：Drain/Close 关流边界）。
+  void ArmClosedRawWithBacklog(IAudioDeviceSink* sink)
+  {
+    std::unique_lock<CCriticalSection> lock(m_critSection);
+    m_rawMode = true;
+    m_inFormat = AEAudioFormat{};
+    m_inFormat.m_dataFormat = AE_FMT_RAW;
+    m_inFormat.m_sampleRate = 48000;
+    m_inFormat.m_frameSize = 1;
+    m_inFormat.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+    m_inFormat.m_streamInfo.m_sampleRate = 48000;
+    SetStereoLayout(m_inFormat.m_channelLayout);
+    m_outFormat = m_inFormat;
+    m_outFormat.m_sampleRate = 48000;
+    m_outFormat.m_frameSize = 4;
+    SetStereoLayout(m_outFormat.m_channelLayout);
+    m_sinkRequestFormat = m_outFormat;
+    m_sink.reset(sink);
+    m_pendingSink.reset();
+    m_open = false; // 引擎已因 sink 失败关流
+    m_sinkReady = false;
+    m_paused = true;
+    m_sinkNeedsInit = false;
+    m_sinkNeedsDeinit = false;
+    m_passthroughFailed = false;
+    m_draining = false;
+    m_drained = false;
+    m_bStop = false;
+
+    m_outFifo.clear();
+    CSampleBuffer b;
+    b.data.resize(6144, 0xAA);
+    b.frames = 1536;
+    b.offset = 0;
+    b.timestamp = 0;
+    m_outFifo.push_back(b);
+
+    m_rawQueue.clear();
+    CRawPacket pkt;
+    pkt.data.assign(1536, 0x22);
+    pkt.ptsUs = 0;
+    m_rawQueue.push_back(pkt);
+    m_rawQueuedMs = 32.0;
+  }
+
+  CSampleBuffer* CallSyncStream() { return SyncStream(); }
+  void SetClockForTest(IClock* clock) { m_clock = clock; }
+  size_t OutFifoSize() const { return m_outFifo.size(); }
+  bool FrontAtEnd() const
+  {
+    return !m_outFifo.empty() && m_outFifo.front().offset >= m_outFifo.front().frames;
+  }
+  bool IsOpenFlag() const { return m_open.load(); }
+  bool IsPassthroughFailed() const { return m_passthroughFailed.load(); }
+  int64_t FramesSubmitted() const { return m_framesSubmitted; }
+  bool HasPendingSink() const { return m_pendingSink != nullptr; }
+  IAudioDeviceSink* CurrentSink() const { return m_sink.get(); }
+};
+
+void RunRawEngineChecks()
+{
+  const DWORD mainTid = GetCurrentThreadId();
+
+  // ---- ① P1-1：RAW SYNC_ADJUST 负误差丢整包：FIFO 保留空包，不 pop ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto sink = std::make_unique<DummySink>();
+    DummySink* rawSink = sink.get();
+    ae.SetupRawOnePacket(sink.release(), &clk, CAESyncInfo::SYNC_ADJUST, -150.0);
+
+    CSampleBuffer* extra = ae.CallSyncStream();
+    Check(extra == nullptr, "P1-1：RAW 负误差丢整包时 SyncStream 不返回额外缓冲");
+    Check(ae.OutFifoSize() == 1, "P1-1：丢整包后 FIFO 仍保留该包（不再 pop_front 成空队列）");
+    Check(ae.FrontAtEnd(), "P1-1：被丢的队首已置空（offset==frames），等 Process 顶部弹出");
+    Check(ae.GetEngineStats().skippedFrames == 1, "P1-1：skippedFrames 计为 1 包");
+
+    // 引擎线程跑一会儿：空包被弹掉、无原始数据时不会对空 FIFO 取 front()（不崩即通过）
+    ae.Create();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ae.StopThread();
+    Check(ae.OutFifoSize() == 0, "P1-1：引擎线程消化后 FIFO 为空（空包被弹掉）");
+    Check(rawSink->c->addCalls.load() == 0, "P1-1：被丢的整包没有送进 sink");
+  }
+
+  // ---- ② P1-2：sink 返回 INT_MAX：不算已消费帧数 / 重建 sink / 达阈值上报直通失败 ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto sink = std::make_unique<DummySink>();
+    DummySink* rawSink = sink.get();
+    rawSink->returnIntMax = true;
+    ae.SetupRawOnePacket(sink.release(), &clk, CAESyncInfo::SYNC_INSYNC, 0.0);
+    ae.PushDummyBuffers(9); // 连同初始 1 包共 10 包
+
+    ae.Create();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    ae.StopThread();
+
+    Check(ae.FramesSubmitted() == 0, "P1-2：INT_MAX 不再计入已提交帧数（不虚增 2^31-1）");
+    Check(rawSink->c->deinitCalls.load() >= 1 && rawSink->c->initCalls.load() >= 1,
+          "P1-2：sink 返回错误后引擎线程走了重建（Deinitialize → Initialize）");
+    Check(ae.IsPassthroughFailed(), "P1-2：连续 4 次 sink 错误后上报直通失败（播放器回退 PCM）");
+    Check(!ae.IsOpenFlag(), "P1-2：达阈值后 RAW 流被关（m_open=false）");
+  }
+
+  // ---- ③ P2-4：OpenStream 不在调用方线程碰旧 sink（新 sink 进 m_pendingSink） ----
+  {
+    RawEngineProbe ae;
+    auto oldSink = std::make_unique<DummySink>();
+    DummySink* oldRaw = oldSink.get();
+    ae.SetSinkOnly(oldSink.release());
+
+    AEAudioFormat pcm{};
+    pcm.m_dataFormat = AE_FMT_FLOAT;
+    pcm.m_sampleRate = 48000;
+    pcm.m_frameSize = 8;
+    SetStereoLayout(pcm.m_channelLayout);
+
+    const bool ok = ae.OpenStream(pcm);
+    Check(ok, "P2-4：OpenStream 返回成功");
+    Check(oldRaw->c->deinitCalls.load() == 0 && oldRaw->c->initCalls.load() == 0,
+          "P2-4：OpenStream 不在调用方线程 Deinitialize 旧 sink");
+    Check(ae.HasPendingSink(), "P2-4：新 sink 放进 m_pendingSink 等引擎线程接管");
+    ae.Shutdown(); // 无引擎线程：走 CloseStream 既有的「无线程直接收尾」分支
+  }
+
+  // ---- ④ P2-4：pendingSink 接管（旧 sink Deinitialize + 新 sink Initialize）在引擎线程 ----
+  {
+    RawEngineProbe ae;
+    auto oldC = std::make_shared<DummyCounters>();
+    auto newC = std::make_shared<DummyCounters>();
+    auto oldSink = std::make_unique<DummySink>(oldC);
+    auto newSink = std::make_unique<DummySink>(newC);
+    {
+      AEAudioFormat f{};
+      std::string dev;
+      oldSink->Initialize(f, dev); // 旧 sink 处于已初始化状态
+      oldC->initCalls = 0;         // 上面只是摆状态，不计入计数
+    }
+    DummySink* newRaw = newSink.get();
+    ae.SetSinksForTest(oldSink.release(), newSink.release());
+    ae.ArmPendingTakeoverForTest();
+
+    ae.Create();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    ae.StopThread();
+
+    // 旧 sink 在 pending 接管时已被 reset 释放，只能读独立计数器（见 DummyCounters 注释）
+    Check(oldC->deinitCalls.load() == 1 && oldC->deinitTid.load() != 0 &&
+              oldC->deinitTid.load() != mainTid,
+          "P2-4：旧 sink 在引擎线程 Deinitialize（不在调用方线程）");
+    Check(newC->initCalls.load() >= 1 && newC->initTid.load() != mainTid,
+          "P2-4：新 sink 由引擎线程 Initialize");
+    Check(ae.CurrentSink() == newRaw, "P2-4：接管后当前 sink 指向新 sink");
+  }
+
+  // ---- ⑤ RAW 端到端（假 sink）：OpenStream(RAW) → AddData → ProduceOutput 打包 → Process → sink ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto counters = std::make_shared<DummyCounters>();
+    ae.SetSinkFactoryForTest([counters](const AEAudioFormat&)
+                             { return std::make_unique<DummySink>(counters); });
+    ae.SetClockForTest(&clk);
+
+    AEAudioFormat raw{};
+    raw.m_dataFormat = AE_FMT_RAW;
+    raw.m_sampleRate = 48000;
+    raw.m_frameSize = 1;
+    raw.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+    raw.m_streamInfo.m_sampleRate = 48000;
+    raw.m_streamInfo.m_channels = 2;
+    SetStereoLayout(raw.m_channelLayout);
+    const bool opened = ae.OpenStream(raw);
+    Check(opened, "RAW 端到端：OpenStream(RAW) 成功（sink 走工厂注入的假 sink）");
+
+    for (int i = 0; i < 200 && !ae.IsSinkReady(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Check(ae.IsSinkReady(), "RAW 端到端：引擎线程把 pending 假 sink 初始化就绪");
+    Check(counters->initCalls.load() >= 1, "RAW 端到端：假 sink 的 Initialize 被调用");
+
+    ae.SetStreamPaused(false);
+    std::vector<uint8_t> ac3(1536, 0x22); // 一个 AC3 帧长度的数据（打包器只按长度/bitstream mode 封装）
+    const uint8_t* planes[1] = {ac3.data()};
+    const unsigned int added = ae.AddData(planes, 0, static_cast<unsigned int>(ac3.size()), 0.0);
+    Check(added == ac3.size(), "RAW 端到端：AddData 把压缩帧入队 1536 字节");
+
+    for (int i = 0; i < 200 && counters->addCalls.load() == 0; ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Check(counters->addCalls.load() >= 1,
+          "RAW 端到端：Process 把打包后的 IEC 包送进 sink（AddPackets 被调用）");
+    Check(counters->lastAddFrames.load() > 0, "RAW 端到端：送进 sink 的帧数 > 0（IEC 包，不是空包）");
+    std::printf("[info] RAW 端到端：sink 收到帧数=%u addCalls=%d\n", counters->lastAddFrames.load(),
+                counters->addCalls.load());
+    ae.Shutdown();
+  }
+
+  const auto waitFor = [](auto&& pred, int maxMs)
+  {
+    for (int t = 0; t < maxMs && !pred(); t += 5)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return pred();
+  };
+
+  // ---- ⑥ 第三轮评审 P1-a：模拟 WASAPI 原地回填后，FlushStream 重建仍须以 AE_FMT_RAW 请求 sink ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto counters = std::make_shared<DummyCounters>();
+    counters->rewriteLikeWasapi = true;
+    ae.SetSinkFactoryForTest([counters](const AEAudioFormat&)
+                             { return std::make_unique<DummySink>(counters); });
+    ae.SetClockForTest(&clk);
+
+    Check(ae.OpenStream(MakeAc3RawFormat()), "评审3-P1a：OpenStream(RAW) 成功");
+    Check(waitFor([&] { return ae.IsSinkReady(); }, 1000), "评审3-P1a：首次 sink 就绪");
+    Check(counters->lastInitDataFormat.load() == AE_FMT_RAW,
+          "评审3-P1a：首次 Initialize 入口格式是 AE_FMT_RAW");
+    const int rawBefore = counters->rawInitCalls.load();
+
+    ae.FlushStream(); // seek：引擎线程应重建 sink
+    Check(waitFor([&]
+                  { return counters->initCalls.load() >= 2 && ae.IsSinkReady(); },
+                  1000),
+          "评审3-P1a：FlushStream 触发 sink 重建并就绪");
+    Check(counters->lastInitDataFormat.load() == AE_FMT_RAW,
+          "评审3-P1a：重建 Initialize 入口仍是 AE_FMT_RAW（不是被回填的 S16NE）");
+    Check(counters->rawInitCalls.load() > rawBefore, "评审3-P1a：重建以 RAW 请求到达 sink");
+    ae.Shutdown();
+  }
+
+  // ---- ⑦ 第三轮评审 P1-b：已回填的流重建 Initialize 失败 → 必须上报直通失败（播放器回退 PCM） ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto counters = std::make_shared<DummyCounters>();
+    counters->rewriteLikeWasapi = true;
+    ae.SetSinkFactoryForTest([counters](const AEAudioFormat&)
+                             { return std::make_unique<DummySink>(counters); });
+    ae.SetClockForTest(&clk);
+
+    Check(ae.OpenStream(MakeAc3RawFormat()), "评审3-P1b：OpenStream(RAW) 成功");
+    Check(waitFor([&] { return ae.IsSinkReady(); }, 1000), "评审3-P1b：首次 sink 就绪（已原地回填格式）");
+
+    counters->failInit = true; // 模拟 AudioClientInitialize 在回填之后失败
+    ae.FlushStream();
+    Check(waitFor([&] { return !ae.IsOpenFlag(); }, 1000), "评审3-P1b：重建失败后流被关");
+    Check(ae.IsPassthroughFailed(), "评审3-P1b：重建 Initialize 失败仍置 passthroughFailed（回退 PCM）");
+    ae.Shutdown();
+  }
+
+  // ---- ⑧ 第三轮评审 P1-c：真实回填路径下连续 INT_MAX 达阈值 → 上报直通失败（不无限重建） ----
+  {
+    RawEngineProbe ae;
+    StubClock clk;
+    auto counters = std::make_shared<DummyCounters>();
+    counters->rewriteLikeWasapi = true;
+    ae.SetSinkFactoryForTest([counters](const AEAudioFormat&)
+                             { return std::make_unique<DummySink>(counters); });
+    ae.SetClockForTest(&clk);
+
+    Check(ae.OpenStream(MakeAc3RawFormat()), "评审3-P1c：OpenStream(RAW) 成功");
+    Check(waitFor([&] { return ae.IsSinkReady(); }, 1000), "评审3-P1c：首次 sink 就绪");
+    ae.SetStreamPaused(false);
+    counters->forceIntMax = true;
+
+    std::vector<uint8_t> ac3(1536, 0x22);
+    const uint8_t* planes[1] = {ac3.data()};
+    for (int i = 0; i < 80 && !ae.IsPassthroughFailed(); ++i)
+    {
+      ae.AddData(planes, 0, static_cast<unsigned int>(ac3.size()), 0.0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    Check(ae.IsPassthroughFailed(), "评审3-P1c：回填后连续 4 次 INT_MAX 仍上报直通失败（回退 PCM）");
+    Check(!ae.IsOpenFlag(), "评审3-P1c：达阈值后 RAW 流被关");
+    Check(ae.FramesSubmitted() == 0, "评审3-P1c：INT_MAX 不虚增已提交帧数");
+    ae.Shutdown();
+  }
+
+  // ---- ⑨ 第三轮评审 P2：m_open=false 后 DrainStream 不空等 3s，CloseStream 仍收尾旧 sink ----
+  {
+    RawEngineProbe ae;
+    auto sink = std::make_unique<DummySink>();
+    std::shared_ptr<DummyCounters> counters = sink->c;
+    ae.ArmClosedRawWithBacklog(sink.release());
+    ae.Create(); // 引擎线程运行：m_open=false 不消费队列，只能靠 DrainStream 的早退
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ae.DrainStream();
+    const auto drainMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    std::printf("[info] DrainStream(!m_open) 耗时=%lld ms\n", static_cast<long long>(drainMs));
+    Check(drainMs < 500, "评审3-P2：流已关闭（m_open=false）时 DrainStream 不再空等 3 秒");
+
+    Check(counters->deinitCalls.load() == 0, "评审3-P2：CloseStream 之前旧 sink 尚未被收尾");
+    ae.CloseStream(); // 旧逻辑以 wasOpen 门控：m_open 已 false 会跳过 sink 收尾
+    Check(waitFor([&] { return counters->deinitCalls.load() >= 1; }, 1000),
+          "评审3-P2：m_open=false 后 CloseStream 仍通知引擎线程 Deinitialize 旧 sink");
+    Check(counters->deinitTid.load() != 0 && counters->deinitTid.load() != mainTid,
+          "评审3-P2：旧 sink 的 Deinitialize 在引擎线程执行（非调用方线程）");
+    ae.Shutdown();
+  }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -124,6 +717,11 @@ int main(int argc, char** argv)
 
   std::printf("== audio selfcheck: %s (%u Hz, %d ch, %.1f s) ==\n", path, sampleRate, channels,
               seconds);
+
+  // 先跑不依赖设备的直通三档判据（#142 S5/S6）与 RAW 引擎假 sink 判据（#144 评审补测），
+  // 再走真实音频设备
+  RunPassthroughModeChecks();
+  RunRawEngineChecks();
 
   CDVDClock clock;
   CActiveAE engine;
@@ -650,9 +1248,9 @@ int main(int argc, char** argv)
     parentQueue.Init();
 
     const auto codecFactory =
-        [](CDVDStreamInfo& /*hints*/, CProcessInfo& /*info*/) -> std::unique_ptr<IAudioCodec> {
-      return std::make_unique<CInvalidFormatCodec>();
-    };
+        [](CDVDStreamInfo& /*hints*/, CProcessInfo& /*info*/, bool /*allowpassthrough*/,
+           bool /*allowdtshddecode*/, CAEStreamInfo::DataType /*ptStreamType*/)
+        -> std::unique_ptr<IAudioCodec> { return std::make_unique<CInvalidFormatCodec>(); };
 
     {
       CVideoPlayerAudio audio(&playerClock, parentQueue, processInfo, 8.0, codecFactory);

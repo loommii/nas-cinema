@@ -79,11 +79,13 @@ demux ──DemuxPacket──► CVideoPlayer::Process（ProcessVideoData：检�
 # 一次编成控制台程序跑状态机：起播三态 → 出帧 → 时间前进 → 暂停/恢复 → seek → 变速 → EOF → 关掉再开
 # 【音频/字幕 TU 与 ffmpeg 库不能省】VideoPlayer.cpp 会 new CVideoPlayerAudio 与 CVideoPlayerSubtitle，
 # 链接期需要 ActiveAE/AESinkXAudio/AEResampler/AETempoFilter、overlay/字幕解析链（含 libass）的符号。
-cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_PLAYER_SELFCHECK_MAIN ^
+# #142 起音频侧还要链入直通链：AEUtil / 打包器（AEPackIEC61937、AEBitstreamPacker、PackerMAT、
+# BitstreamReader）/ AESinkWASAPI 与 WinRT 设备工厂（+ SysInfo、windowsapp.lib）。
+cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DNOMINMAX /DFNT_PLAYER_SELFCHECK_MAIN ^
    /I NasCinema\src /I tmp\ffmpeg-uwp-9.0.2\include /I tmp\libass-uwp\include ^
-   NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread}.cpp ^
+   NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread,SysInfo}.cpp ^
    NasCinema\src\kodi\clock\{DVDClock,VideoReferenceClock}.cpp ^
-   NasCinema\src\kodi\audio\{AudioFormat,ActiveAE,AESinkXAudio,AEResampler,AETempoFilter,AudioSinkAE}.cpp ^
+   NasCinema\src\kodi\audio\{AudioFormat,ActiveAE,AESinkXAudio,AEResampler,AETempoFilter,AudioSinkAE,AEUtil,AEPackIEC61937,AEBitstreamPacker,PackerMAT,BitstreamReader,AEDeviceInfo,AESinkFactoryWin,AESinkFactoryWin10,AESinkFactoryWinRT,AESinkWASAPI}.cpp ^
    NasCinema\src\kodi\player\{ProcessInfo,PTSTracker,VideoPlayerVideo,VideoPlayerAudio,VideoPlayerSubtitle,VideoPlayer}.cpp ^
    NasCinema\src\kodi\player\overlay\{DVDOverlayContainer,DVDOverlayCodec,DVDOverlayCodecText,DVDOverlayCodecSSA,DVDOverlayCodecFFmpeg,OverlayCodecWebVTT}.cpp ^
    NasCinema\src\kodi\player\subtitles\{DVDSubtitlesLibass,SubtitlesAdapter,DVDSubtitleTagSami,DVDSubtitleLineCollection,DVDSubtitleStream,CharArrayParser,DVDSubtitleParserSubrip,DVDSubtitleParserSSA,DVDSubtitleParserMicroDVD,DVDSubtitleParserMPL2,DVDSubtitleParserVplayer,DVDSubtitleParserSami,DVDSubtitleParserWebVTT,DVDSubtitleTagMicroDVD,DVDFactorySubtitle}.cpp ^
@@ -94,7 +96,7 @@ cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_PLAYER_SELFCHECK_MAIN 
    NasCinema\src\kodi\player\selfcheck\PlayerSelfCheck.cpp ^
    tmp\libass-uwp\lib\{libass.a,libharfbuzz.a,freetype.lib,libfribidi.a} ^
    tmp\ffmpeg-uwp-9.0.2\lib\{avformat,avcodec,swresample,swscale,avfilter,avutil,avcodec,avformat}.lib ^
-   /link /SUBSYSTEM:CONSOLE dwrite.lib xaudio2.lib ole32.lib uuid.lib ws2_32.lib bcrypt.lib secur32.lib crypt32.lib mfplat.lib mfuuid.lib mf.lib strmiids.lib d3d11.lib dxgi.lib d3d12.lib
+   /link /SUBSYSTEM:CONSOLE dwrite.lib xaudio2.lib ole32.lib uuid.lib ws2_32.lib bcrypt.lib secur32.lib crypt32.lib mfplat.lib mfuuid.lib mf.lib strmiids.lib d3d11.lib dxgi.lib d3d12.lib windowsapp.lib
 ```
 
 > 历史注记：S8 之前 PlayerSelfCheck.cpp 自带 `av_packet_alloc/free` 桩（当时不链 ffmpeg 库），
@@ -104,7 +106,7 @@ cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_PLAYER_SELFCHECK_MAIN 
 `IRenderManager`（永远有空缓冲，统计进帧数）/`VideoPicture`/`CDVDStreamInfo`/`FnTv::Log*`。
 音频工厂不注入 → 播放器走「没有音频流」分支（此时起播时钟由视频决定）。
 
-最近一次结果：**PASS，49 项断言全过**（2027-01-02，FFmpeg 9.0.2 库）。关键证据行：
+最近一次结果：**PASS，49 项断言全过**（2027-01-02，FFmpeg 9.0.2 库；#142 S6 重编复测，含直通链新源文件）。关键证据行：
 
 ```
 [kodi/DEBUG] VideoPlayer::Sync - Video - pts: 40040.000000, cache: 50000.000000, totalcache: 100000.000000

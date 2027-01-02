@@ -23,6 +23,7 @@
 
 #include "kodi/platform/KodiLog.h"
 #include "kodi/render/dx/DeviceResources.h"
+#include "kodi/render/dx/RenderContext.h"
 
 #include <algorithm>
 
@@ -86,7 +87,9 @@ bool CRendererSoftware::Configure(const VideoPicture& picture, float fps, unsign
   if (!CRendererBase::Configure(picture, fps, orientation))
     return false;
 
-  if (!CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, true))
+  // #143：DV 生效时中间目标格式 = DV effect 输出格式（上游 RendererShaders::Configure 同），
+  // 否则 = 后缓冲格式（原有口径）；尺寸恒为源尺寸（软解不做 DXVA-HD 缩放）
+  if (!CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, true, CurrentIntermediateFormat()))
     return false;
 
   m_format = picture.videoBuffer->GetFormat();
@@ -111,6 +114,18 @@ bool CRendererSoftware::Configure(const VideoPicture& picture, float fps, unsign
 
   m_scaleErrorLogged = false;
   return true;
+}
+
+DXGI_FORMAT CRendererSoftware::GetIntermediateTargetFormat() const
+{
+  auto* winSystem = DX::Windowing();
+  return winSystem ? winSystem->GetBackBuffer().GetFormat() : DXGI_FORMAT_UNKNOWN;
+}
+
+void CRendererSoftware::ResetIntermediateTarget()
+{
+  // 软解路径的中间目标要 DYNAMIC（swscale 直接 LockRect 写入），尺寸 = 源尺寸
+  CreateIntermediateTarget(m_sourceWidth, m_sourceHeight, true, CurrentIntermediateFormat());
 }
 
 bool CRendererSoftware::Supports(ESCALINGMETHOD method) const

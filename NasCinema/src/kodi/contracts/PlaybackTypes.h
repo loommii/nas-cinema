@@ -160,14 +160,42 @@ enum RenderMethod
   RENDER_SW = 3
 };
 
-// VideoRenderers/windows/RendererBase.h:49-55
+// VideoRenderers/windows/RendererBase.h:49-58
 // 与 StreamHdrType（解码/流头信息）区分：这个是渲染器当前状态。
+// HDR_DOLBYVISION：22.0rc2 新增（#143 杜比视界输出）；帧经系统 DV MFT 整形为 display-referred RGB。
 enum class HDR_TYPE
 {
   HDR_INVALID = -1,
   HDR_NONE_SDR = 0,
   HDR_HDR10 = 1,
-  HDR_HLG = 2
+  HDR_HLG = 2,
+  HDR_DOLBYVISION = 3
+};
+
+// utils/HDRCapabilities.h（22.0rc2，类无系统依赖所以放契约）：显示器 HDR 能力。
+// 唯一生产者：IWindowSystem::GetDisplayHDRCapabilities()（上游 CWinSystemWin10.cpp:310-338 只填
+// Dolby Vision；HDR10/HLG 的 Set* 目前无调用点，按上游保留 API）。OWS/桌面 UWP 恒全 false。
+class CHDRCapabilities
+{
+public:
+  CHDRCapabilities() = default;
+  ~CHDRCapabilities() = default;
+
+  bool SupportsHDR10() const { return m_hdr10; }
+  bool SupportsHLG() const { return m_hlg; }
+  bool SupportsHDR10Plus() const { return m_hdr10_plus; }
+  bool SupportsDolbyVision() const { return m_dolby_vision; }
+
+  void SetHDR10() { m_hdr10 = true; }
+  void SetHLG() { m_hlg = true; }
+  void SetHDR10Plus() { m_hdr10_plus = true; }
+  void SetDolbyVision() { m_dolby_vision = true; }
+
+private:
+  bool m_hdr10 = false;
+  bool m_hlg = false;
+  bool m_hdr10_plus = false;
+  bool m_dolby_vision = false;
 };
 
 // HDRStatus.h（Kodi 位于 xbmc/HDRStatus.h:10-18）。DeviceResources / RendererBase / 窗口系统共享。

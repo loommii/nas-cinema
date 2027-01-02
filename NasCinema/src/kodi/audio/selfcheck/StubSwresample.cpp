@@ -211,6 +211,34 @@ void av_channel_layout_uninit(AVChannelLayout* /*layout*/)
 {
 }
 
+// #142 S4b：AEUtil::GetAVChannelIndex（被 CAESinkWASAPI/AEUtil 链入桌面自测）要用这两个；
+// 桌面不链 libavutil，给最小实现（NATIVE 顺序 + mask 置位顺序）。
+int av_channel_layout_from_mask(AVChannelLayout* layout, uint64_t mask)
+{
+  if (!layout)
+    return -22; // AVERROR(EINVAL)
+  std::memset(layout, 0, sizeof(*layout));
+  layout->order = AV_CHANNEL_ORDER_NATIVE;
+  layout->u.mask = mask;
+  layout->nb_channels = 0;
+  for (uint64_t m = mask; m; m &= m - 1)
+    layout->nb_channels++;
+  return 0;
+}
+
+int av_channel_layout_index_from_channel(const AVChannelLayout* layout, enum AVChannel channel)
+{
+  if (!layout || channel == AV_CHAN_NONE || channel < 0 || channel >= 64)
+    return -1;
+  const uint64_t bit = 1ULL << static_cast<unsigned>(channel);
+  if (!(layout->u.mask & bit))
+    return -1;
+  int index = 0;
+  for (uint64_t m = layout->u.mask & (bit - 1); m; m &= m - 1)
+    index++;
+  return index;
+}
+
 // DemuxPacketUtils.cpp（platform 层）会用到这两个；自测的包不带 side data，运行时不会真调
 AVPacket* av_packet_alloc(void)
 {

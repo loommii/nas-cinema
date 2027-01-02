@@ -54,6 +54,8 @@ try {
     'NasCinema\src\kodi\render\dx\DXVAHD.cpp',
     'NasCinema\src\kodi\render\dx\OutputShader.cpp',
     'NasCinema\src\kodi\render\dx\RendererBase.cpp',
+    # #143：RendererBase 的 Dolby Vision 路径引用 CDolbyVisionEffect（MF 渲染 effect MFT）
+    'NasCinema\src\kodi\render\dx\DolbyVisionEffect.cpp',
     'NasCinema\src\kodi\render\dx\RendererDXVA.cpp',
     'NasCinema\src\kodi\render\dx\RendererSoftware.cpp',
     'NasCinema\src\kodi\render\dx\ToneMappers.cpp',
@@ -78,7 +80,10 @@ try {
                    'tmp\libass-uwp\lib\libass.a', 'tmp\libass-uwp\lib\libharfbuzz.a',
                    'tmp\libass-uwp\lib\freetype.lib', 'tmp\libass-uwp\lib\libfribidi.a',
                    # RendererSoftware.cpp 用 libswscale 做 YUV→RGB；只链 swscale + avutil。
-                   'tmp\ffmpeg-uwp-9.0.2\lib\swscale.lib', 'tmp\ffmpeg-uwp-9.0.2\lib\avutil.lib', 'd3d12.lib')
+                   'tmp\ffmpeg-uwp-9.0.2\lib\swscale.lib', 'tmp\ffmpeg-uwp-9.0.2\lib\avutil.lib', 'd3d12.lib',
+                   # #143：DolbyVisionEffect 用 MF（MFTEnumEx / MFCreateDXGIDeviceManager / MFCreateSample 等）
+                   # 与 WinRT 激活/错误 API（DisplayInformation；windowsapp.lib 提供 WINRT_IMPL_*）
+                   'mfplat.lib', 'mfuuid.lib', 'windowsapp.lib')
 
   & cl.exe @clArgs
   if ($LASTEXITCODE -ne 0) { Write-Host '编译失败。' -ForegroundColor Red; exit 1 }

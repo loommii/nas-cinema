@@ -6,6 +6,7 @@
 #include "kodi/codec/DVDFactoryCodec.h"
 
 #include "kodi/codec/DVDAudioCodecFFmpeg.h"
+#include "kodi/codec/DVDAudioCodecPassthrough.h"
 #include "kodi/codec/DVDVideoCodecFFmpeg.h"
 #include "kodi/codec/DXVA.h"
 #include "kodi/platform/KodiLog.h"
@@ -125,11 +126,31 @@ std::unique_ptr<IVideoCodec> CreateVideoCodec(CDVDStreamInfo& hint, CProcessInfo
   return codec;
 }
 
-// 对应 DVDFactoryCodec.cpp 的 CreateAudioCodec：当前只有 ffmpeg 一路
-std::unique_ptr<IAudioCodec> CreateAudioCodec(CDVDStreamInfo& hint, CProcessInfo& processInfo)
+// 对应上游 DVDFactoryCodec.cpp:171-214 的 CreateAudioCodec（#142 S3）：
+// 参数与判定顺序照上游；本仓没有硬解音频解码器注册表（m_hwAudioCodecs 跳过）。
+std::unique_ptr<IAudioCodec> CreateAudioCodec(CDVDStreamInfo& hint,
+                                              CProcessInfo& processInfo,
+                                              bool allowpassthrough,
+                                              bool allowdtshddecode,
+                                              CAEStreamInfo::DataType ptStreamType)
 {
-  auto codec = std::make_unique<CDVDAudioCodecFFmpeg>(processInfo);
   CDVDCodecOptions options;
+
+  if (allowpassthrough && ptStreamType != CAEStreamInfo::STREAM_TYPE_NULL)
+    options.m_keys.emplace_back("ptstreamtype", std::to_string(static_cast<int>(ptStreamType)));
+
+  if (!allowdtshddecode)
+    options.m_keys.emplace_back("allowdtshddecode", "0");
+
+  // 直通优先（上游 :198-205）
+  if (allowpassthrough && ptStreamType != CAEStreamInfo::STREAM_TYPE_NULL)
+  {
+    auto codec = std::make_unique<CDVDAudioCodecPassthrough>(processInfo, ptStreamType);
+    if (codec->Open(hint, options))
+      return codec;
+  }
+
+  auto codec = std::make_unique<CDVDAudioCodecFFmpeg>(processInfo);
   if (!codec->Open(hint, options))
   {
     CLog::LogF(LOGERROR, "CDVDFactoryCodec::CreateAudioCodec - failed to open codec");

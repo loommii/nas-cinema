@@ -229,6 +229,8 @@ public:
   bool CanPause() const;
   bool HasVideo() const;
   bool HasAudio() const;
+  // 22.0 VideoPlayer.cpp:3783-3786：当前音频解码是否处于直通
+  bool IsPassthrough() const;
   int64_t GetTime();        // ms
   int64_t GetTotalTime();   // ms
   float GetPercentage();

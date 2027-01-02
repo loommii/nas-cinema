@@ -6,9 +6,12 @@
 // 音频流线程：收包 → 解码 → 交给 CDVDAudio（音频引擎）→ 起播/同步状态推进。
 // 对应 Kodi VideoPlayerAudio.h（144 行的头），归类 b。
 //
+// #142 S3：直通（passthrough）已接回——GetPassthroughStreamType / SwitchCodecIfNeeded /
+// NeedPassthrough / SetSyncType(bool) / info.passthrough 按上游 22.0 恢复。
+// #142 S5：直通 sink 打开失败回退 PCM（官方 1206 fallback 等价）；倍速 ≠ 1.0 强制关闭直通
+// （官方 TrimPlayerView case 22），回 1.0 恢复；均通过 SwitchCodecIfNeeded 原地换码器。
 // 剪裁（同表）：
-//   · 直通（passthrough / NeedPassthrough / GetPassthroughStreamType / SwitchCodecIfNeeded）
-//   · 显示重置、ID3/遥测、CProcessInfo 的 CDataCacheCore 统计项
+//   · ID3/遥测、CProcessInfo 的 CDataCacheCore 统计项
 //   · downmix 的矩阵与音量计算（没有混音路径，单流直出）
 // 保留：包队列（22.0：按 messageQueueTimeSize 算，默认 8 s → 18 MB）、Process/ProcessDecoderOutput、SetSyncType、SYNC_DISCON/SYNC_RESAMPLE 两条纠偏路径
 
@@ -34,8 +37,11 @@ class CProcessInfo;
 class CVideoPlayerAudio : public CThread, public IDVDStreamPlayerAudio
 {
 public:
+  // 22.0 工厂参数（CDVDFactoryCodec::CreateAudioCodec）：hints / processInfo /
+  // allowpassthrough / allowdtshddecode / ptStreamType（#142 S3）
   using AudioCodecFactory =
-      std::function<std::unique_ptr<IAudioCodec>(CDVDStreamInfo&, CProcessInfo&)>;
+      std::function<std::unique_ptr<IAudioCodec>(CDVDStreamInfo&, CProcessInfo&, bool,
+                                                 bool, CAEStreamInfo::DataType)>;
 
   CVideoPlayerAudio(IClock* pClock,
                     CDVDMessageQueue& parent,
@@ -59,7 +65,7 @@ public:
   int GetAudioChannels() override;
   double GetCurrentPts() override;
   bool IsStalled() const override { return m_stalled; }
-  bool IsPassthrough() const override { return false; }
+  bool IsPassthrough() const override;
   float GetDynamicRangeAmplification() const override { return 0.0f; }
 
 protected:
@@ -68,9 +74,11 @@ protected:
   void Process() override;
 
   bool ProcessDecoderOutput(DVDAudioFrame& audioframe);
-  void SetSyncType();
+  void SetSyncType(bool passthrough);
   void OpenStream(CDVDStreamInfo& hints, std::unique_ptr<IAudioCodec> codec);
   void UpdatePlayerInfo();
+  // 22.0 VideoPlayerAudio.cpp:650-680：流属性/采样率/显示重置后重新决定直通并换码器
+  bool SwitchCodecIfNeeded();
 
 private:
   IClock* m_pClock{nullptr};
@@ -97,6 +105,9 @@ private:
   int m_prevsynctype{-1};
   bool m_prevskipped{false};
   bool m_displayReset{false};
+  // #142 S5：本次流直通 sink 打开失败（官方 audioPassthroughFallback）：本流后续一律 PCM，
+  // 新开流（OpenStream）时清零重试。
+  bool m_passthroughFallback{false};
   bool m_formatInvalid{false}; // 解码器上报过非法格式：只记一次 ERROR，音频丢弃、视频继续
   double m_maxspeedadjust{0.0};
   int m_disconAdjustTimeMs{50}; // Kodi 默认 videoplayer.maxpassthroughoffsyncduration = 50 ms

@@ -12,9 +12,27 @@
 #include <algorithm>
 #include <mutex>
 
+namespace
+{
+// #143：Dolby Vision RPU 导出开关（render/WinSystem.cpp 的 SyncDolbyVisionRpuAllowed 注入）
+std::atomic<bool> g_dolbyVisionRpuAllowed{false};
+} // namespace
+
 CProcessInfo* CProcessInfo::CreateInstance()
 {
   return new CProcessInfo();
+}
+
+void CProcessInfo::SetDolbyVisionRpuAllowed(bool allowed)
+{
+  g_dolbyVisionRpuAllowed.store(allowed);
+}
+
+bool CProcessInfo::WantsDolbyVisionRpu()
+{
+  // 22.0rc2 ProcessInfoWin10.cpp:49-58：设置 && IsAvailable()。本仓两条件由 render/WinSystem.cpp
+  // 注入（见头文件）；静态缓存与上游 `static const bool effectAvailable` 等价。
+  return g_dolbyVisionRpuAllowed.load();
 }
 
 CProcessInfo::CProcessInfo() = default;
@@ -270,6 +288,18 @@ void CProcessInfo::ResetAudioCodecInfo()
   m_audioLiveBitRate = 0;
   m_audioQueueLevel = 0;
   m_audioQueueDataLevel = 0;
+}
+
+bool CProcessInfo::AllowDTSHDDecode()
+{
+  // 22.0 ProcessInfo.cpp:525-528
+  return true;
+}
+
+unsigned int CProcessInfo::GetMaxPassthroughOffSyncDuration() const
+{
+  // 22.0 ProcessInfo.cpp:764-769：CAdvancedSettings::m_maxPassthroughOffSyncDuration，默认 50 ms
+  return 50;
 }
 
 void CProcessInfo::SetAudioDecoderName(const std::string& name)

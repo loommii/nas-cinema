@@ -163,6 +163,10 @@ public:
   virtual void GetData(DVDAudioFrame& frame) = 0; // 数据有效到下帧
   virtual void Reset() = 0;
   virtual AEAudioFormat GetFormat() = 0;
+  // #142（22.0 CDVDAudioCodec.h:76,82）：直通解码器（DVDAudioCodecPassthrough）返回 true；
+  // 其余解码器沿用默认 false / 0（additive，既有实现无需改动）。
+  virtual bool NeedPassthrough() { return false; }
+  virtual int GetBufferSize() { return 0; }
   virtual int GetBitRate() { return 0; }
   virtual int GetChannels() { return 0; }
   virtual int GetSampleRate() { return 0; }

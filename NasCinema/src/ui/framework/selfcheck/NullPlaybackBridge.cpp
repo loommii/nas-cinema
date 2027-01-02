@@ -71,6 +71,7 @@ public:
   void SetAspectRatio(int) override {}
   void SetDecodingMode(bool) override {}
   void SetAudioChannelMode(int) override {}
+  void SetAudioPassthroughMode(int) override {}
   void SetVideoDisplayMode(int) override {}
   IPlaybackCapability& Capability() override { return m_capability; }
   IDisplayMode& Display() override { return m_display; }

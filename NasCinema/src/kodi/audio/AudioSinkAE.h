@@ -56,6 +56,12 @@ public:
   double GetClock() override;      // ms（Kodi AudioSinkAE.cpp:319-325）
   double GetClockSpeed() override; // 1.0 = 正常
 
+  // 22.0 AudioSinkAE.cpp:344-398（#142 S3）：按编解码/采样率/profile 判定可用的直通流类型；
+  // 返回 STREAM_TYPE_NULL = 不支持（引擎 SupportsRaw 判否或 DTS-HD 无能力且未开 core 兜底）。
+  CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
+  // #142 S5：引擎 RAW sink 打开失败（取走并清零）；播放器据此回退 PCM。
+  bool ConsumePassthroughFailure();
+
 private:
   CActiveAE& m_engine;
   IClock* m_pClock{nullptr};
@@ -73,6 +79,7 @@ private:
   unsigned int m_sampleRate{0};
   int m_iBitsPerSample{0};
   bool m_bPassthrough{false};
+  CAEStreamInfo::DataType m_dataType{CAEStreamInfo::STREAM_TYPE_NULL}; // 22.0：直通流类型（IsValidFormat 用）
   CAEChannelInfo m_channelLayout;
   bool m_bPaused{true};
 

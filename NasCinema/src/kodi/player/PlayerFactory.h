@@ -53,11 +53,14 @@ struct PlayerFactories
   // 渲染（render/）：CVideoPlayer 自己作为 IRenderMsg 传进去（Kodi: CRenderManager(clock, this)）
   std::function<std::unique_ptr<IRenderManager>(IClock&, IRenderMsg*)> createRenderManager;
 
-  // 音频解码（codec/）：hints + 播放统计视图 → 音频解码器。
+  // 音频解码（codec/）：hints + 进程信息 + 直通判定（allowpassthrough / allowdtshddecode /
+  // ptStreamType）→ 音频解码器。参数表照上游 CDVDFactoryCodec::CreateAudioCodec（#142 S3）。
   // 为空 = 只播视频（CVideoPlayer 走「没有音频流」分支）；音频播放器本身由 player 模块
   // 自己构造（player/VideoPlayerAudio.h），因为它是 B 方案里「单流 AE」的持有者，
   // 不需要 App 参与装配（Kodi 里 AE 是 CServiceBroker 的全局单例，这里没有全局单例）。
-  std::function<std::unique_ptr<IAudioCodec>(CDVDStreamInfo&, CProcessInfo&)> createAudioCodec;
+  std::function<std::unique_ptr<IAudioCodec>(CDVDStreamInfo&, CProcessInfo&, bool, bool,
+                                             CAEStreamInfo::DataType)>
+      createAudioCodec;
 
   // 选显示模式（render/Resolution::ChooseBestResolution）。为空 = 不切显示模式。
   // 单独拎出来：这条链要读白名单与显示模式表，属窗口系统/设置的事，

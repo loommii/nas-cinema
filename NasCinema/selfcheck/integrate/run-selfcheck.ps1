@@ -58,6 +58,11 @@ try {
     'NasCinema\src\kodi\codec\DXVAContext.cpp',
     'NasCinema\src\kodi\codec\DVDFactoryCodec.cpp',
     'NasCinema\src\kodi\codec\DVDAudioCodecFFmpeg.cpp',
+    # #142：DVDFactoryCodec 的直通路径引用直通解码器（其依赖 CAEStreamParser + PackerMAT）
+    'NasCinema\src\kodi\codec\DVDAudioCodecPassthrough.cpp',
+    'NasCinema\src\kodi\audio\AEStreamInfo.cpp',
+    'NasCinema\src\kodi\audio\PackerMAT.cpp',
+    'NasCinema\src\kodi\audio\BitstreamReader.cpp',
     'NasCinema\src\kodi\buffer\VideoBuffer.cpp',
     'NasCinema\src\kodi\buffer\VideoPicture.cpp',
     'NasCinema\src\kodi\player\ProcessInfo.cpp',

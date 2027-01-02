@@ -75,6 +75,13 @@ public:
   virtual double GetCurrentRefreshRate() const = 0;
   virtual bool IsHdrOutputActive() const = 0;
   virtual bool IsHDRDisplaySettingEnabled() = 0; // 设置项「Use HDR display capabilities」
+  // --- Dolby Vision（#143，22.0rc2；对齐上游 CWinSystemWin10.{h,cpp}:310-400）---
+  // GetDisplayHDRCapabilities：Xbox 家族 + 系统有 HdmiDisplayMode.IsDolbyVisionLowLatencySupported
+  // + 模式表里存在 IsDolbyVisionLowLatencySupported 的模式 → SetDolbyVision()；其余恒 false（桌面 UWP）。
+  // SetDolbyVisionOutput：切 HdmiDisplayHdrOption::DolbyVisionLowLatency（关时按
+  // m_dolbyVisionPreviousHdrState 恢复 Eotf2084/None）；无可用模式返回 false 并记下该模式防每帧重试。
+  virtual CHDRCapabilities GetDisplayHDRCapabilities() const = 0;
+  virtual bool SetDolbyVisionOutput(bool enabled) = 0;
   virtual bool IsTransferPQ() = 0;
   virtual void SetHdrColorSpace(const DXGI_COLOR_SPACE_TYPE colorSpace) = 0;
   virtual void SetHdrMetaData(DXGI_HDR_METADATA_HDR10& hdr10) = 0;

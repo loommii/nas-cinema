@@ -29,6 +29,10 @@ public:
 
 protected:
   explicit CRendererSoftware(CVideoSettings& videoSettings);
+  // #143：非 DV 时 Software 的中间目标格式 = 后缓冲格式（上游 RendererSoftware 同：缺省
+  // CreateIntermediateTarget 的 format 参数取 backbuffer format）；DV 生效时由基类换成 effect 输出格式
+  DXGI_FORMAT GetIntermediateTargetFormat() const override;
+  void ResetIntermediateTarget() override;
   CRenderBuffer* CreateBuffer() override;
   void RenderImpl(CD3DTexture& target, CRect& sourceRect, CPoint (&destPoints)[4],
                   uint32_t flags) override;

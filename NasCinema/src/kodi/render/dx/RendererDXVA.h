@@ -42,6 +42,10 @@ protected:
   // HQ scaler 不移植：中间目标永远是 view 尺寸，DXVA-HD 一次缩放
   bool HasHQScaler() const { return false; }
 
+  // #143：非 DV 时 DXVA 的中间目标格式 = DXVA-HD 转换的输出格式（配合 CheckVideoParameters 重建）
+  DXGI_FORMAT GetIntermediateTargetFormat() const override { return m_conversion.m_outputFormat; }
+  void ResetIntermediateTarget() override;
+
 private:
   void FillBuffersSet(CRenderBuffer* (&buffers)[8]);
   CRect ApplyTransforms(const CRect& destRect) const;

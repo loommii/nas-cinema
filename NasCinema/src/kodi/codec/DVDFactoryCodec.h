@@ -44,7 +44,12 @@ IHardwareDecoder* CreateVideoCodecHWAccel(const CDVDStreamInfo& hint, CProcessIn
 // 只有 ffmpeg 软解 + D3D11VA 硬解这一条链，所以直接构造 CDVDVideoCodecFFmpeg。
 std::unique_ptr<IVideoCodec> CreateVideoCodec(CDVDStreamInfo& hint, CProcessInfo& processInfo);
 
-// 音频解码器入口（对应 DVDFactoryCodec.cpp 的 CreateAudioCodec）。
-// 只有 ffmpeg 一路（不出直通），所以直接构造 CDVDAudioCodecFFmpeg。
-std::unique_ptr<IAudioCodec> CreateAudioCodec(CDVDStreamInfo& hint, CProcessInfo& processInfo);
+// 音频解码器入口（对应 DVDFactoryCodec.cpp:171-214 的 CreateAudioCodec，#142 S3）：
+// 直通优先（allowpassthrough && ptStreamType != NULL → CDVDAudioCodecPassthrough），
+// 失败/不直通回落 CDVDAudioCodecFFmpeg（软解）。
+std::unique_ptr<IAudioCodec> CreateAudioCodec(CDVDStreamInfo& hint,
+                                              CProcessInfo& processInfo,
+                                              bool allowpassthrough,
+                                              bool allowdtshddecode,
+                                              CAEStreamInfo::DataType ptStreamType);
 } // namespace CDVDFactoryCodec

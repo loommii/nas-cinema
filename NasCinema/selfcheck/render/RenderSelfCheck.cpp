@@ -299,6 +299,13 @@ public:
   double GetCurrentRefreshRate() const override { return 60.0; }
   bool IsHdrOutputActive() const override { return false; }
   bool IsHDRDisplaySettingEnabled() override { return false; }
+  // #143：DV 契约（能力由 m_dvCapabilities 控制，默认空；切换调用记录在 m_lastDolbyVisionOutputCall）
+  CHDRCapabilities GetDisplayHDRCapabilities() const override { return m_dvCapabilities; }
+  bool SetDolbyVisionOutput(bool enabled) override
+  {
+    m_lastDolbyVisionOutputCall = enabled ? 1 : 0;
+    return enabled && m_dvCapabilities.SupportsDolbyVision();
+  }
   bool IsTransferPQ() override { return false; }
   void SetHdrColorSpace(const DXGI_COLOR_SPACE_TYPE /*colorSpace*/) override {}
   void SetHdrMetaData(DXGI_HDR_METADATA_HDR10& /*hdr10*/) override {}
@@ -346,6 +353,10 @@ public:
     m_backBuffer.Release();
     return m_backBuffer.Create(16, 16, 1, D3D11_USAGE_DEFAULT, format);
   }
+
+  // #143：DV 能力/切换记录（自测可读）
+  CHDRCapabilities m_dvCapabilities;
+  int m_lastDolbyVisionOutputCall = -1; // -1 未调用 / 0 关 / 1 开
 
 private:
   CStubGfxContext m_gfx;

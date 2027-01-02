@@ -301,10 +301,18 @@ public:
   // 调用方须随后按原进度重开播放才会生效。其它值按 1（环绕声）处理。
   virtual void SetAudioChannelMode(int officialValue) = 0;
 
-  // ---- 图像显示（「高级 → 图像显示」，issue #130；对齐官方 `PlayerVideoDisplaySwitchModel`）----
-  // officialValue: 0 = 自动 / 1 = SDR / 2 = HDR；3（杜比视界）与其它值按 0 处理。
-  // 本地只映射 HDR10：自动与 HDR 等效（HDR10 片源走 HDR，显示器无 HDR 能力自动退 SDR），
-  // 不把 SDR 片源升 HDR，也不提供杜比视界输出。渲染器在 Configure 读取，须重开播放生效。
+  // ---- 音频直通（「高级 → 音频直通」，issue #142；对齐官方 `PlayerAudioPassSwitchModel`）----
+  // officialValue: 0 = 关闭（默认）/ 1 = 自动（按音频设备能力探测）/ 2 = 强制开启（跳过设备能力
+  // 探测直接尝试直通，打开失败由播放层回退 PCM）。本地全局偏好；调用方须随后按原进度重开
+  // 播放才生效（官方 `setAudioPassthrough` 后 `rePlay()`）。其它值按 0（关闭）处理。
+  // 播放层另有官方同款规则：倍速 ≠ 1.0 时强制按关闭处理，回到 1.0 恢复。
+  virtual void SetAudioPassthroughMode(int officialValue) = 0;
+
+  // ---- 图像显示（「高级 → 图像显示」，issue #130 / #143；对齐官方 `PlayerVideoDisplaySwitchModel`）----
+  // officialValue: 0 = 自动 / 1 = SDR / 2 = HDR / 3 = 杜比视界；其它值按 0 处理。
+  // 自动与杜比视界档允许 Dolby Vision 输出（还需系统 DV 渲染 effect 与显示设备 DV 低延迟支持，
+  // 见 #143；不满足时 DV 片源按 HDR10 基底层处理）；SDR 档不向 HDR 切换；HDR 档只走 HDR10。
+  // 本地全局偏好；渲染器在 Configure 读取，须重开播放生效（同声道/音频直通）。
   virtual void SetVideoDisplayMode(int officialValue) = 0;
 
   virtual IPlaybackCapability& Capability() = 0;

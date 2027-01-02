@@ -12,27 +12,44 @@
 #include "kodi/platform/KodiLog.h"
 #include "kodi/platform/ServiceBroker.h"
 #include "kodi/platform/StringUtils.h"
+#include "kodi/platform/SysInfo.h"
+#include "kodi/player/ProcessInfo.h"
 #include "kodi/render/dx/DeviceResources.h"
+#include "kodi/render/dx/DolbyVisionEffect.h"
 
-#include <winrt/Windows.Graphics.Display.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Metadata.h>
+#include <winrt/Windows.Graphics.Display.h>
 #include <winrt/Windows.Graphics.Display.Core.h>
 
 #include <atomic>
 #include <cmath>
 #include <string>
 
+using namespace winrt::Windows::Foundation::Metadata;
 using namespace winrt::Windows::Graphics::Display;
 using namespace winrt::Windows::Graphics::Display::Core;
 
 namespace
 {
 std::atomic<int> g_videoDisplayMode{0};
+
+// #143：按当前「图像显示」档位同步 CProcessInfo::WantsDolbyVisionRpu（DV RPU 导出开关）。
+// 22.0rc2 ProcessInfoWin10.cpp:49-58 = videoplayer.usemfdolbyvision && IsAvailable()；
+// 本仓映射：自动(0)/杜比视界(3) 档允许，SDR(1)/HDR(2) 档不允许；effect 可用性静态缓存。
+void SyncDolbyVisionRpuAllowed()
+{
+  static const bool effectAvailable = CDolbyVisionEffect::IsAvailable();
+  const int mode = g_videoDisplayMode.load();
+  CProcessInfo::SetDolbyVisionRpuAllowed((mode == 0 || mode == 3) && effectAvailable);
 }
+} // namespace
 
 void SetVideoDisplayMode(int mode)
 {
-  g_videoDisplayMode.store(mode == 1 ? 1 : (mode == 2 ? 2 : 0));
+  // #143：四档（0 自动 / 1 SDR / 2 HDR / 3 杜比视界，官方 PlayerVideoDisplaySwitchModel）
+  g_videoDisplayMode.store(mode == 1 ? 1 : (mode == 2 ? 2 : (mode == 3 ? 3 : 0)));
+  SyncDolbyVisionRpuAllowed();
 }
 
 int GetVideoDisplayMode()
@@ -179,6 +196,9 @@ bool CWinSystemUWP::Initialize(DX::DeviceResources* resources,
   m_hdrCapable = ProbeHdrCapability();
   LogHdrCapabilityOnce();
 
+  // #143：启动即按当前档位（缺省自动）同步一次 DV RPU 导出开关（早于任何解码器打开）
+  SyncDolbyVisionRpuAllowed();
+
   if (m_resources)
     m_gfxContext.SetViewWindow(static_cast<float>(m_resources->Width()),
                                static_cast<float>(m_resources->Height()));
@@ -243,6 +263,108 @@ void CWinSystemUWP::LogReadOnlyQueriesIfChanged() const
                "当前模式；0/false 表示取不到)",
                hz, hdrActive ? 1 : 0);
   }
+}
+
+// #143：上游 WinSystemWin10.cpp:310-338（CHDRCapabilities CWinSystemWin10::GetDisplayHDRCapabilities() const）。
+// 仅 Xbox 且系统暴露 HdmiDisplayMode.IsDolbyVisionLowLatencySupported 时查询模式表；
+// 任一模式支持 DV 低延迟 → caps.SetDolbyVision()。CSysInfo::IsXbox() 等价上游 device family==Xbox。
+CHDRCapabilities CWinSystemUWP::GetDisplayHDRCapabilities() const
+{
+  CHDRCapabilities caps;
+  if (!CSysInfo::IsXbox() ||
+      !ApiInformation::IsPropertyPresent(L"Windows.Graphics.Display.Core.HdmiDisplayMode",
+                                         L"IsDolbyVisionLowLatencySupported"))
+    return caps;
+
+  try
+  {
+    const auto hdmiInfo = HdmiDisplayInformation::GetForCurrentView();
+    if (!hdmiInfo)
+      return caps;
+
+    for (const auto& mode : hdmiInfo.GetSupportedDisplayModes())
+    {
+      if (mode.IsDolbyVisionLowLatencySupported())
+      {
+        caps.SetDolbyVision();
+        break;
+      }
+    }
+  }
+  catch (const winrt::hresult_error& e)
+  {
+    CLog::LogF(LOGERROR, "unable to query HDMI display modes: {:#x}",
+               static_cast<uint32_t>(e.code()));
+    return {};
+  }
+  return caps;
+}
+
+// #143：上游 WinSystemWin10.cpp:342-405（bool CWinSystemWin10::SetDolbyVisionOutput(bool enabled)）。
+// 适配：上游 Wait(hdmiInfo.RequestSetCurrentDisplayModeAsync(...)) 换成本仓 WaitOp（UI 线程泵事件等，
+// 15 s 上限，与 ChangeResolution 一致）。
+bool CWinSystemUWP::SetDolbyVisionOutput(bool enabled)
+{
+  if (!CSysInfo::IsXbox() ||
+      !ApiInformation::IsPropertyPresent(L"Windows.Graphics.Display.Core.HdmiDisplayMode",
+                                         L"IsDolbyVisionLowLatencySupported"))
+    return false;
+
+  // also called from the renderer's destructor
+  try
+  {
+    const auto hdmiInfo = HdmiDisplayInformation::GetForCurrentView();
+    if (!hdmiInfo)
+      return false;
+
+    const auto hdrOption = enabled ? HdmiDisplayHdrOption::DolbyVisionLowLatency
+                                   : (m_dolbyVisionPreviousHdrState ? HdmiDisplayHdrOption::Eotf2084
+                                                                    : HdmiDisplayHdrOption::None);
+    const auto currentMode = hdmiInfo.GetCurrentDisplayMode();
+    const auto isCurrentMode = [&](const UnsupportedDolbyVisionMode& mode)
+    {
+      return mode.width == currentMode.ResolutionWidthInRawPixels() &&
+             mode.height == currentMode.ResolutionHeightInRawPixels() &&
+             std::fabs(mode.refreshRate - currentMode.RefreshRate()) <= 0.00001;
+    };
+    if (enabled && isCurrentMode(m_unsupportedDolbyVisionMode))
+      return false;
+
+    for (const auto& mode : hdmiInfo.GetSupportedDisplayModes())
+    {
+      const bool supportsOption =
+          hdrOption == HdmiDisplayHdrOption::DolbyVisionLowLatency
+              ? mode.IsDolbyVisionLowLatencySupported()
+              : hdrOption != HdmiDisplayHdrOption::Eotf2084 || mode.IsSmpte2084Supported();
+      if (mode.ResolutionWidthInRawPixels() == currentMode.ResolutionWidthInRawPixels() &&
+          mode.ResolutionHeightInRawPixels() == currentMode.ResolutionHeightInRawPixels() &&
+          std::fabs(mode.RefreshRate() - currentMode.RefreshRate()) <= 0.00001 && supportsOption)
+      {
+        const bool hdrWasOn = DX::DeviceResources::Get()->IsHDROutput();
+        const bool success =
+            WaitOp(m_window, hdmiInfo.RequestSetCurrentDisplayModeAsync(mode, hdrOption), 15000);
+        if (success)
+          m_dolbyVisionPreviousHdrState = enabled && hdrWasOn;
+        return success;
+      }
+    }
+
+    if (enabled)
+    {
+      m_unsupportedDolbyVisionMode = {currentMode.ResolutionWidthInRawPixels(),
+                                      currentMode.ResolutionHeightInRawPixels(),
+                                      currentMode.RefreshRate()};
+      CLog::LogF(LOGINFO, "no Dolby Vision output mode for {}x{} @ {:.3f}Hz",
+                 m_unsupportedDolbyVisionMode.width, m_unsupportedDolbyVisionMode.height,
+                 m_unsupportedDolbyVisionMode.refreshRate);
+    }
+  }
+  catch (const winrt::hresult_error& e)
+  {
+    CLog::LogF(LOGERROR, "unable to {} Dolby Vision output: {:#x}", enabled ? "enable" : "disable",
+               static_cast<uint32_t>(e.code()));
+  }
+  return false;
 }
 
 bool CWinSystemUWP::IsHDRDisplaySettingEnabled()

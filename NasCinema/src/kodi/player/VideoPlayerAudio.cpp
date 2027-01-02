@@ -6,8 +6,8 @@
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. CDVDFactoryCodec::CreateAudioCodec → m_codecFactory 注入（见 PlayerFactory.h）。
-//   2. 直通整段删除：allowpassthrough / CAEStreamInfo::GetPassthroughStreamType /
-//      SwitchCodecIfNeeded / GetPassthroughStreamType / NeedPassthrough（B 方案不出直通）。
+//   2. 直通（passthrough）：#142 S3 已按 22.0 恢复——allowpassthrough / GetPassthroughStreamType /
+//      SwitchCodecIfNeeded / NeedPassthrough / SetSyncType(bool)（上游代码逐段），不做偏离。
 //   3. downmix 矩阵与 centerMixLevel 计算删除（无混音路径，声道直出）。
 //   4. GetMaxPassthroughOffSyncDuration 使用常量 50 ms（Kodi 的 advancedsettings 默认值）。
 //   5. CAEUtil::GetStdChannelsString → 本地 ChannelsToString（只用于播放信息）。
@@ -86,6 +86,7 @@ CVideoPlayerAudio::CVideoPlayerAudio(IClock* pClock,
   m_prevsynctype = -1;
   m_prevskipped = false;
   m_maxspeedadjust = 0.0;
+  m_disconAdjustTimeMs = static_cast<int>(processInfo.GetMaxPassthroughOffSyncDuration());
 
   // 22.0：队列按时间窗换算 —— 18 * t/8 MB 装得下 18 Mbit/s（TrueHD 峰值）跑 t 秒
   //（默认 t=8.0 s → 18 MB，与 21.1 常量相同）
@@ -112,7 +113,23 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
     return false;
   }
 
-  std::unique_ptr<IAudioCodec> codec = m_codecFactory(hints, m_processInfo);
+  // #142 S5：新流重新给直通一次机会（官方 fallback 只作用于当次重开）
+  m_passthroughFallback = false;
+
+  // 22.0 VideoPlayerAudio.cpp:81-94：直通可用性（sync-to-display 开启或实时流时禁用）+ 流类型探测
+  bool allowpassthrough = true;
+  if (auto* sc = CServiceBroker::GetSettingsComponent())
+    allowpassthrough =
+        !sc->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+  if (m_processInfo.IsRealtimeStream())
+    allowpassthrough = false;
+  // #142 S5（官方 TrimPlayerView case 22）：倍速 ≠ 1.0 强制关闭直通（暂停不算）
+  if (m_speed != DVD_PLAYSPEED_NORMAL && m_speed != DVD_PLAYSPEED_PAUSE)
+    allowpassthrough = false;
+  CAEStreamInfo::DataType streamType =
+      m_audioSink->GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
+  std::unique_ptr<IAudioCodec> codec = m_codecFactory(
+      hints, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
   if (!codec)
   {
     CLog::LogF(LOGERROR, "Unsupported audio codec");
@@ -149,6 +166,10 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<IAudio
     m_streaminfo.channels = channelsFromCodec;
   if (samplerateFromCodec > 0)
     m_streaminfo.samplerate = samplerateFromCodec;
+
+  // 22.0 VideoPlayerAudio.cpp:126-129：只有刚拿到采样率时，之前那次 CreateAudioCodec 没法开直通 → 重选
+  if (hints.samplerate != m_streaminfo.samplerate)
+    SwitchCodecIfNeeded();
 
   m_audioClock = 0;
   m_stalled = m_messageQueue.GetPacketCount(CDVDMsg::DEMUXER_PACKET) == 0;
@@ -236,7 +257,7 @@ void CVideoPlayerAudio::UpdatePlayerInfo()
   SInfo info;
   info.info = s.str();
   info.pts = m_audioSink->GetPlayingPts();
-  info.passthrough = false;
+  info.passthrough = m_pAudioCodec && m_pAudioCodec->NeedPassthrough();
 
   std::unique_lock<CCriticalSection> lock(m_info_section);
   m_info = info;
@@ -385,6 +406,7 @@ void CVideoPlayerAudio::Process()
       const double speed = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
 
       const float rate = static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL;
+      const bool wasNormalSpeed = (m_speed == DVD_PLAYSPEED_NORMAL);
       if (m_processInfo.IsTempoAllowed(rate))
       {
         if (speed != m_speed)
@@ -398,22 +420,42 @@ void CVideoPlayerAudio::Process()
         // 倍速交给音频引擎的 atempo（保持音调）：sink 只记录「用户选的倍速」，
         // 纠偏仍走 rr → swr。两者在引擎里彻底分开（见 CActiveAE::SetStreamSpeed）。
         m_audioSink->SetSpeed(rate);
+        m_speed = static_cast<int>(speed);
+
         // 倍速期间开 resample 纠偏（SyncStream 的 rr 只在 resampleMode 下计算）；
         // 回 1.0 时恢复开流时的原始 synctype。
         const bool wantResample =
             std::abs(rate - 1.0f) > 1e-3f || m_baseSynctype == SYNC_RESAMPLE;
         const int want = wantResample ? SYNC_RESAMPLE : SYNC_DISCON;
-        if (m_synctype != want)
+        // #142 S5（官方 TrimPlayerView case 22：倍速 ≠ 1.0 强制关闭直通，回 1.0 恢复）：
+        // 跨过 1.0 边界时先在 synctype 落定后走 SwitchCodecIfNeeded 原地换码器
+        // （直通 ↔ PCM，等价官方的 setAudioPassthrough + rePlay，不重开播放），
+        // 下一帧格式变化会让 sink 重建。synctype 先算是为了回 1.0 时 SwitchCodecIfNeeded
+        // 里的 `m_synctype == SYNC_RESAMPLE` 判定不残留倍速期的 RESAMPLE。
+        const bool speedBoundary = (wasNormalSpeed != (m_speed == DVD_PLAYSPEED_NORMAL));
+        if (m_synctype != want || speedBoundary)
         {
-          m_synctype = want;
-          SetSyncType();
+          if (m_synctype != want)
+            m_synctype = want;
+          if (speedBoundary)
+          {
+            // #144（评审 P3）：只有真换了码器才需要丢弃这一帧（旧帧形状与新码器不符）；
+            // SwitchCodecIfNeeded 返回 false（例如本来就是 PCM）时保留当前帧，避免白丢一帧。
+            if (SwitchCodecIfNeeded())
+            {
+              audioframe.nb_frames = 0;
+              audioframe.framesOut = 0;
+            }
+          }
+          // 换码器之后按实际码器重放一遍（直通时 RESAMPLE 要退回 SYNC_DISCON 的上游规则）
+          SetSyncType(m_pAudioCodec && m_pAudioCodec->NeedPassthrough());
         }
       }
       else
       {
         m_audioSink->Pause();
+        m_speed = static_cast<int>(speed);
       }
-      m_speed = static_cast<int>(speed);
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_STREAMCHANGE))
     {
@@ -472,11 +514,31 @@ void CVideoPlayerAudio::Process()
         onlyPrioMsgs = true;
       }
     }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_DISPLAY_RESET))
+    {
+      m_displayReset = true;
+    }
   }
 }
 
 bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame& audioframe)
 {
+  // #142 S5：直通 sink 打开失败（设备不支持 / 被占用）→ 本次流回退 PCM。等价官方 1206 的
+  // audioPassthroughFallback 重开（IjkVideoView：setAudioPassthroughFallback(1) + rePlay）：
+  // 置 fallback 标记后 SwitchCodecIfNeeded 以 allowpassthrough=false 换回 PCM 解码器，
+  // 下一帧格式变化触发 sink 重建。
+  if (m_pAudioCodec && m_pAudioCodec->NeedPassthrough() && m_audioSink->ConsumePassthroughFailure())
+  {
+    CLog::LogF(LOGWARNING, "CVideoPlayerAudio: passthrough failed - falling back to PCM");
+    m_passthroughFallback = true;
+    if (SwitchCodecIfNeeded())
+    {
+      audioframe.nb_frames = 0;
+      audioframe.framesOut = 0;
+      return false;
+    }
+  }
+
   if (audioframe.nb_frames <= audioframe.framesOut)
   {
     audioframe.hasDownmix = false;
@@ -520,11 +582,38 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame& audioframe)
       return false;
     }
 
-    // 刚拿到采样率（或采样率变了）：让 sink 重建
+    // The sample rate has changed or we just got it for the first time for this stream.
+    // See if we should enable/disable passthrough due to it（22.0 VideoPlayerAudio.cpp:480-489）
     if (audioframe.format.m_sampleRate &&
         m_streaminfo.samplerate != static_cast<int>(audioframe.format.m_sampleRate))
     {
       m_streaminfo.samplerate = audioframe.format.m_sampleRate;
+      if (SwitchCodecIfNeeded())
+      {
+        audioframe.nb_frames = 0;
+        return false;
+      }
+    }
+
+    // if stream switches to realtime, disable pass through or switch to resample（:491-501）
+    if (m_processInfo.IsRealtimeStream() && m_synctype != SYNC_RESAMPLE)
+    {
+      m_synctype = SYNC_RESAMPLE;
+      if (SwitchCodecIfNeeded())
+      {
+        audioframe.nb_frames = 0;
+        return false;
+      }
+    }
+
+    // Display reset event has occurred. See if we should enable passthrough（:503-511）
+    if (m_displayReset)
+    {
+      if (SwitchCodecIfNeeded())
+      {
+        audioframe.nb_frames = 0;
+        return false;
+      }
     }
 
     // 解码出一帧：格式不匹配就重建 sink（Kodi VideoPlayerAudio.cpp:507-522）
@@ -555,7 +644,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame& audioframe)
     m_audioSink->SetDynamicRangeCompression(
         static_cast<long>(m_processInfo.GetVideoSettings().m_VolumeAmplification * 100));
 
-    SetSyncType();
+    SetSyncType(audioframe.passthrough);
   }
 
   if (m_synctype == SYNC_DISCON)
@@ -610,9 +699,12 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame& audioframe)
   return true;
 }
 
-void CVideoPlayerAudio::SetSyncType()
+void CVideoPlayerAudio::SetSyncType(bool passthrough)
 {
-  // Kodi VideoPlayerAudio.cpp:586-610（去掉 passthrough 分支）
+  // 22.0 VideoPlayerAudio.cpp:595-625（#142 S3 恢复 passthrough 分支）
+  if (passthrough && m_synctype == SYNC_RESAMPLE)
+    m_synctype = SYNC_DISCON;
+
   double maxspeedadjust = 0.0;
   if (m_synctype == SYNC_RESAMPLE)
     maxspeedadjust = m_maxspeedadjust;
@@ -628,6 +720,43 @@ void CVideoPlayerAudio::SetSyncType()
     m_prevsynctype = m_synctype;
     m_audioSink->SetResampleMode(m_synctype == SYNC_RESAMPLE ? 1 : 0);
   }
+}
+
+// 22.0 VideoPlayerAudio.cpp:650-680（#142 S3）
+bool CVideoPlayerAudio::SwitchCodecIfNeeded()
+{
+  if (m_displayReset)
+    CLog::LogF(LOGINFO, "CVideoPlayerAudio: display reset occurred, checking for passthrough");
+  else
+    CLog::LogF(LOGDEBUG, "CVideoPlayerAudio: stream props changed, checking for passthrough");
+
+  m_displayReset = false;
+
+  bool allowpassthrough = true;
+  if (auto* sc = CServiceBroker::GetSettingsComponent())
+    allowpassthrough =
+        !sc->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+  if (m_processInfo.IsRealtimeStream() || m_synctype == SYNC_RESAMPLE)
+    allowpassthrough = false;
+  // #142 S5：直通打开失败回退后本流保持 PCM；官方倍速 ≠ 1.0 强制关闭直通（暂停不算）
+  if (m_passthroughFallback ||
+      (m_speed != DVD_PLAYSPEED_NORMAL && m_speed != DVD_PLAYSPEED_PAUSE))
+    allowpassthrough = false;
+
+  CAEStreamInfo::DataType streamType = m_audioSink->GetPassthroughStreamType(
+      m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
+  std::unique_ptr<IAudioCodec> codec = m_codecFactory(
+      m_streaminfo, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
+
+  if (!codec || codec->NeedPassthrough() == m_pAudioCodec->NeedPassthrough())
+  {
+    // passthrough state has not changed
+    return false;
+  }
+
+  m_pAudioCodec = std::move(codec);
+
+  return true;
 }
 
 void CVideoPlayerAudio::OnExit()
@@ -700,4 +829,10 @@ int CVideoPlayerAudio::GetAudioChannels()
 double CVideoPlayerAudio::GetCurrentPts()
 {
   return m_audioSink->GetPlayingPts();
+}
+
+bool CVideoPlayerAudio::IsPassthrough() const
+{
+  std::unique_lock<CCriticalSection> lock(m_info_section);
+  return m_info.passthrough;
 }

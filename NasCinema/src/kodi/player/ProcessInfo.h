@@ -78,11 +78,22 @@ public:
   std::vector<AVPixelFormat> GetPixFormats();
   void SetPixFormats(std::vector<AVPixelFormat>& formats);
 
-  // Dolby Vision RPU 导出开关（22.0 ProcessInfo.h:100 默认 false；Windows 版
-  // ProcessInfoWin10.cpp:49 在设置开启且 DolbyVisionEffect 可用时返回 true）。
-  // 本项目还没有 DolbyVisionEffect（Xbox 的 DV 渲染效果），保持 false：
-  // CDVDVideoCodecFFmpeg 因此不会导出 doviRpu（dovi/MEL/FEL 检测那段的输入因此为空）。
-  virtual bool WantsDolbyVisionRpu() { return false; }
+  // --- Dolby Vision RPU 导出（#143；对齐 22.0rc2 ProcessInfoWin10.cpp:49-58）---
+  // 上游：设置 videoplayer.usemfdolbyvision 开 && CDolbyVisionEffect::IsAvailable()。
+  // 本仓无 Kodi 设置框架，且 player 层不直接链接 render/dx/DolbyVisionEffect.cpp（多个桌面自测
+  // 只链 player 层）：两个条件合并后的结论由 render/WinSystem.cpp 的 SyncDolbyVisionRpuAllowed()
+  // 注入（同 CSysInfo::SetXbox 的跨层注入模式）—— 图像显示档位为 自动(0)/杜比视界(3) 且系统
+  // DV 渲染 effect 可用时为 true（CDVDVideoCodecFFmpeg 据此导出 doviRpu）。
+  virtual bool WantsDolbyVisionRpu();
+  static void SetDolbyVisionRpuAllowed(bool allowed);
+
+  // --- 音频直通（#142；对齐 22.0 ProcessInfo.h:86 / ProcessInfo.cpp:525,764）
+  // WantsRawPassthrough：Windows/默认 false（上游只有 Android 覆写为 RAW 直通）
+  virtual bool WantsRawPassthrough() { return false; }
+  // AllowDTSHDDecode：上游恒 true（DTS-HD 允许解码；选项键 allowdtshddecode 只影响硬解音频）
+  bool AllowDTSHDDecode();
+  // GetMaxPassthroughOffSyncDuration：上游读 advancedsettings 的默认值 50 ms（本仓无 advancedsettings）
+  unsigned int GetMaxPassthroughOffSyncDuration() const;
 
   // --- 音频解码信息
   void ResetAudioCodecInfo();

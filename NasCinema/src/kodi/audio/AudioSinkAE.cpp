@@ -3,7 +3,8 @@
 //
 // 补丁（相对 Kodi）：
 //   1. IAEStream → CActiveAE 的单流接口（B 方案没有多流）。
-//   2. 去掉 GetPassthroughStreamType/SupportsRaw（不做直通）。
+//   2. GetPassthroughStreamType 已按 22.0 恢复（#142 S3），引擎查询从 CServiceBroker::GetActiveAE()
+//      改为成员 m_engine；RAW 直通数据路径本身随 S4（引擎）落地。
 //   3. 重采样由引擎统一承担（AESinkXAudio 侧固定 48 kHz float），所以 needresampler 只记录不分支。
 // 22.0rc2 对齐（#138 S7）：AddPackets 的送完超时改用与播放速度无关的 steady_clock 截止时间
 // （修掉「绝对时钟 × ClockSpeed」量纲错误，见 .cpp）。未跟：Create 日志 codec 名（本地无
@@ -66,6 +67,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame& audioframe, AVCodecID codec, bool
   m_sampleRate = audioframe.format.m_sampleRate;
   m_iBitsPerSample = audioframe.bits_per_sample;
   m_bPassthrough = audioframe.passthrough;
+  m_dataType = audioframe.format.m_streamInfo.m_type;
   m_channelLayout = audioframe.format.m_channelLayout;
   m_bPaused = true;
 
@@ -233,6 +235,10 @@ bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame& audioframe)
       m_channelLayout != audioframe.format.m_channelLayout)
     return false;
 
+  // 22.0 AudioSinkAE.cpp:229-232：直通流类型变化也要重建
+  if (m_bPassthrough && m_dataType != audioframe.format.m_streamInfo.m_type)
+    return false;
+
   return true;
 }
 
@@ -321,4 +327,67 @@ double CAudioSinkAE::GetClockSpeed()
   if (m_pClock)
     return m_pClock->GetClockSpeed();
   return 1.0;
+}
+
+bool CAudioSinkAE::ConsumePassthroughFailure()
+{
+  return m_engine.ConsumePassthroughFailure();
+}
+
+// 上游 cores/VideoPlayer/AudioSinkAE.cpp:344-398（#142 S3）。上游通过
+// CServiceBroker::GetActiveAE()->SupportsRaw/UsesDtsCoreFallback 查询引擎；本仓引擎是成员 m_engine。
+CAEStreamInfo::DataType CAudioSinkAE::GetPassthroughStreamType(AVCodecID codecId,
+                                                               int samplerate,
+                                                               int profile)
+{
+  AEAudioFormat format;
+  format.m_dataFormat = AE_FMT_RAW;
+  format.m_sampleRate = samplerate;
+  format.m_streamInfo.m_type = CAEStreamInfo::DataType::STREAM_TYPE_NULL;
+  switch (codecId)
+  {
+    case AV_CODEC_ID_AC3:
+      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
+      format.m_streamInfo.m_sampleRate = samplerate;
+      break;
+
+    case AV_CODEC_ID_EAC3:
+      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_EAC3;
+      format.m_streamInfo.m_sampleRate = samplerate;
+      break;
+
+    case AV_CODEC_ID_DTS:
+      if (profile == AV_PROFILE_DTS_HD_HRA)
+        format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD;
+      else if (profile == AV_PROFILE_DTS_HD_MA || profile == AV_PROFILE_DTS_HD_MA_X ||
+               profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
+        format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
+      else
+        format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
+      format.m_streamInfo.m_sampleRate = samplerate;
+      break;
+
+    case AV_CODEC_ID_TRUEHD:
+      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_TRUEHD;
+      format.m_streamInfo.m_sampleRate = samplerate;
+      break;
+
+    default:
+      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_NULL;
+  }
+
+  bool supports = m_engine.SupportsRaw(format);
+
+  if (!supports && codecId == AV_CODEC_ID_DTS &&
+      format.m_streamInfo.m_type != CAEStreamInfo::STREAM_TYPE_DTSHD_CORE &&
+      m_engine.UsesDtsCoreFallback())
+  {
+    format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_CORE;
+    supports = m_engine.SupportsRaw(format);
+  }
+
+  if (supports)
+    return format.m_streamInfo.m_type;
+  else
+    return CAEStreamInfo::DataType::STREAM_TYPE_NULL;
 }
