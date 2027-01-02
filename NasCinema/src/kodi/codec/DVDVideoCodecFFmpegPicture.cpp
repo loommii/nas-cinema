@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp:1022-1084
 // （SetPictureParams）与 :1086-1300（GetPictureCommon）。归类 b。
 // 补丁清单见 DVDVideoCodecFFmpeg.h。
@@ -12,6 +12,7 @@
 
 #include "kodi/codec/DVDVideoCodecFFmpeg.h"
 
+#include "kodi/codec/DolbyVisionRpu.h"
 #include "kodi/platform/KodiLog.h"
 #include "kodi/player/ProcessInfo.h"
 
@@ -19,6 +20,7 @@
 #include <cmath>
 
 extern "C" {
+#include <libavutil/dovi_meta.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 }
@@ -118,7 +120,18 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
     pVideoPicture->iFlags |= DVP_FLAG_DROPPED;
 
   // ---------------------------------------------------------------- 色彩
+  // 22.0：sw_pix_fmt 对「自己分配帧」的解码器不会被 libavcodec 赋值，回退到帧格式，
+  // 但绝不回退到硬件 surface 格式（那不代表像素布局）
   pVideoPicture->pixelFormat = m_pCodecContext->sw_pix_fmt;
+  if (pVideoPicture->pixelFormat == AV_PIX_FMT_NONE)
+  {
+    const auto frameFormat = static_cast<AVPixelFormat>(m_pFrame->format);
+    const AVPixFmtDescriptor* frameDesc = av_pix_fmt_desc_get(frameFormat);
+    if (frameDesc && !(frameDesc->flags & AV_PIX_FMT_FLAG_HWACCEL))
+    {
+      pVideoPicture->pixelFormat = frameFormat;
+    }
+  }
 
   pVideoPicture->chroma_position = m_pCodecContext->chroma_sample_location;
   pVideoPicture->color_primaries = m_pCodecContext->color_primaries == AVCOL_PRI_UNSPECIFIED
@@ -131,24 +144,9 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->color_space = m_pCodecContext->colorspace == AVCOL_SPC_UNSPECIFIED
                                    ? m_hints.colorSpace
                                    : m_pCodecContext->colorspace;
-  pVideoPicture->colorBits = 8;
-
-  // 判定源有多少位深：这条链决定渲染侧走 8bit 还是 10bit 输出
-  if (m_pCodecContext->pix_fmt == AV_PIX_FMT_YUV420P12)
-    pVideoPicture->colorBits = 12;
-  else if (m_pCodecContext->pix_fmt == AV_PIX_FMT_YUV420P10)
-    pVideoPicture->colorBits = 10;
-  else if (m_pCodecContext->codec_id == AV_CODEC_ID_HEVC &&
-           m_pCodecContext->profile == FF_PROFILE_HEVC_MAIN_10)
-    pVideoPicture->colorBits = 10;
-  else if (m_pCodecContext->codec_id == AV_CODEC_ID_H264 &&
-           (m_pCodecContext->profile == FF_PROFILE_H264_HIGH_10 ||
-            m_pCodecContext->profile == FF_PROFILE_H264_HIGH_10_INTRA))
-    pVideoPicture->colorBits = 10;
-  else if ((m_pCodecContext->codec_id == AV_CODEC_ID_VP9 ||
-            m_pCodecContext->codec_id == AV_CODEC_ID_AV1) &&
-           m_pCodecContext->sw_pix_fmt == AV_PIX_FMT_YUV420P10)
-    pVideoPicture->colorBits = 10;
+  // 22.0：位深直接从像素格式描述符取（上游 :1104-1105，替代原来按 codec/profile 枚举的链）
+  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(pVideoPicture->pixelFormat);
+  pVideoPicture->colorBits = desc ? desc->comp[0].depth : 8;
 
   if (m_pCodecContext->color_range == AVCOL_RANGE_JPEG ||
       m_pCodecContext->pix_fmt == AV_PIX_FMT_YUVJ420P)
@@ -162,6 +160,24 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   pVideoPicture->qscale_type = 0;
 
   pVideoPicture->hdrType = m_hints.hdrType;
+
+#if defined(TARGET_DARWIN_TVOS)
+  // 22.0 新增（上游 :1123-1140）：tvOS 自适应清单可能漏标 HDR 信令，从解码帧颜色信息回推。
+  // Windows/Xbox 不编译本段（保留上游原文以便对照）。
+  if ((pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_NONE ||
+       pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION) &&
+      pVideoPicture->color_primaries == AVCOL_PRI_BT2020)
+  {
+    const bool noDolbyVision =
+        pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_NONE && m_hints.dovi.dv_profile == 0;
+    if (pVideoPicture->color_transfer == AVCOL_TRC_SMPTE2084 &&
+        (noDolbyVision || m_hints.HasHDR10DolbyVisionBaseLayer()))
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
+    else if (pVideoPicture->color_transfer == AVCOL_TRC_ARIB_STD_B67 &&
+             (noDolbyVision || m_hints.HasHLGDolbyVisionBaseLayer()))
+      pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HLG;
+  }
+#endif
 
   // HDR 静态元数据：渲染器的 tone map 要用（FACTOR_1/FACTOR_2 换算）
   pVideoPicture->hasDisplayMetadata = false;
@@ -196,6 +212,74 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
   {
     pVideoPicture->lightMetadata = *m_hints.contentLightMetadata;
     pVideoPicture->hasLightMetadata = true;
+  }
+
+  // ---------------------------------------------------------------- Dolby Vision / HDR10+（22.0 新增）
+  // 对应上游 :1196-1260。
+  pVideoPicture->doviRpu.reset();
+  if (m_exportDoviRpu)
+  {
+    std::vector<uint8_t> rpu;
+    if (m_hints.codec == AV_CODEC_ID_AV1)
+    {
+      const auto it = m_av1DoviRpus.find(m_pFrame->pts);
+      if (it != m_av1DoviRpus.end())
+      {
+        rpu = std::move(it->second);
+        m_av1DoviRpus.erase(m_av1DoviRpus.begin(), std::next(it));
+      }
+    }
+    else
+    {
+      AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+      if (sd && sd->size > 0)
+        rpu = KODI::UTILS::DOLBYVISION::HevcRpuToNal(sd->data, sd->size);
+    }
+
+    if (!rpu.empty())
+      pVideoPicture->doviRpu = std::make_shared<DoviRpu>(DoviRpu{
+          m_hints.dovi.dv_profile, m_hints.dovi.dv_bl_signal_compatibility_id, std::move(rpu)});
+  }
+
+  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_METADATA);
+    if (sd)
+    {
+      AVDOVIMetadata* dovi = reinterpret_cast<AVDOVIMetadata*>(sd->data);
+      const AVDOVIRpuDataHeader* hdr = av_dovi_get_header(dovi);
+      const AVDOVIDataMapping* mapping = av_dovi_get_mapping(dovi);
+
+      if (hdr != nullptr && hdr->el_spatial_resampling_filter_flag == 1 &&
+          hdr->disable_residual_flag == 0)
+      {
+        pVideoPicture->strDVELType = "MEL";
+        for (int i = 0; i < 3; i++)
+        {
+          if (mapping != nullptr &&
+              (mapping->nlq[i].nlq_offset != 0 || mapping->nlq[i].vdr_in_max != 8388608 ||
+               mapping->nlq[i].linear_deadzone_slope != 0 ||
+               mapping->nlq[i].linear_deadzone_threshold != 0))
+          {
+            pVideoPicture->strDVELType = "FEL";
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+      pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+  {
+    AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    if (sd)
+    {
+      if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10)
+        pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
+      else
+        pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
+    }
   }
 
   // ---------------------------------------------------------------- pts / dts

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // 移植自 Kodi 21.1-Omega cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp 与 ActiveAEStream.cpp
 // （GPL-2.0-or-later）。
+// 22.0rc2 对齐（#138 S7，对应 ActiveAE.cpp / ActiveAEStream.cpp 上游 diff）：
+//   · SyncStream：晚起步音频（无重采样、误差 -500..0ms）不静音/不跳帧，直接回 INSYNC 并把误差
+//     立即交给播放器时钟（m_lateStartHandedOver + 平均误差丢弃 + GetSoFar 可闻判定）
+//   · CalcResampleRatio：积分项限幅 ±0.04
+//   · GetErrorInterval：atempo 生效时不放大 3 倍
+//   · ResetPipeline（Flush）：清 m_resampleIntegral 与 m_errorInterval
+// 未移植：设备切换/低延迟模式（lowLatencyMode ≈ 目标水位 ramp-up）/混音子电平 sublevel/直通编码器
+// 等——本引擎是单流固定 sink 的精简版（见 ActiveAE.h 头注释）。
 
 #include "kodi/audio/ActiveAE.h"
 
@@ -224,6 +232,9 @@ void CActiveAE::ResetPipeline()
   m_resampleRatio = 1.0;
   m_swrRR = 1.0;
   if (m_resampler) m_resampler->SetRR(1.0);
+  // 22.0 SFlushStream：清伺服状态（误差积分、错误窗口），seek/换流后不沿用旧累计
+  m_resampleIntegral = 0.0;
+  m_errorInterval = std::chrono::milliseconds(1000);
 }
 
 unsigned int CActiveAE::AddData(const uint8_t* const* data,
@@ -500,8 +511,13 @@ std::chrono::milliseconds CActiveAE::GetErrorInterval()
   // Kodi ActiveAEStream.cpp:207-213 —— 用有效 rr（= swrRR/atempo）判断是否放大窗口。
   // 我们的 m_resampleRatio 只装纠偏（≈1.0），直接拿它判断永远不放大，误差窗口就停在
   // 基准值上；基准按 Kodi 也必须是 1000 ms（ActiveAEStream.h:212）。
-  const double effectiveRR = m_atempo > 0.01 ? m_swrRR / m_atempo : 1.0;
   std::chrono::milliseconds ret = m_errorInterval;
+  // 22.0：atempo 生效时不放大检查间隔（3 倍等待只服务普通重采样的平滑，
+  // 对 atempo 会让倍速下的同步恢复拖太久）。对应上游 `IsAtempoActive()`。
+  if (std::fabs(m_atempo - 1.0) > 1e-4)
+    return ret;
+
+  const double effectiveRR = m_atempo > 0.01 ? m_swrRR / m_atempo : 1.0;
   if (effectiveRR > 1.02 || effectiveRR < 0.98)
     ret *= 3;
   return ret;
@@ -520,7 +536,12 @@ double CActiveAE::CalcResampleRatio(double error)
   if (std::fabs(error) > 1000)
     m_resampleIntegral = 0;
   else if (std::fabs(error) > 5)
-    m_resampleIntegral += error / 1000 / 50;
+  {
+    // 22.0：积分项限幅 ±0.04，防止大偏差修正后系统向反方向过冲
+    constexpr double MAX_RESAMPLE_INTEGRAL = 0.04;
+    m_resampleIntegral = std::clamp(m_resampleIntegral + error / 1000 / 50,
+                                    -MAX_RESAMPLE_INTEGRAL, MAX_RESAMPLE_INTEGRAL);
+  }
 
   double proportional = 0.0;
   const double proportionaldiv = 2.0;
@@ -737,6 +758,8 @@ CSampleBuffer* CActiveAE::SyncStream()
     m_syncError.Flush(100ms);
     SetRR(1.0);
     m_resampleIntegral = 0;
+    // 22.0：起播重新开始时清掉「晚起步已交给播放器时钟」标志
+    m_lateStartHandedOver = false;
     CLog::LogF(LOGDEBUG, "ActiveAE - start sync of audio stream");
   }
 
@@ -755,7 +778,27 @@ CSampleBuffer* CActiveAE::SyncStream()
 
   const std::chrono::milliseconds timeout =
       (m_syncState != CAESyncInfo::SYNC_INSYNC) ? 100ms : GetErrorInterval();
-  const bool newerror = m_syncError.Get(error, timeout);
+  bool newerror = m_syncError.Get(error, timeout);
+
+  // 22.0：上一次「晚起步交给播放器时钟」之后的第一份平均误差，多半是移交前就取好平均的，
+  // 双方都不会按它行动，丢掉不报。
+  if (newerror && m_lateStartHandedOver)
+  {
+    m_lateStartHandedOver = false;
+    m_syncError.Flush(timeout);
+    newerror = false;
+    CLog::LogF(LOGDEBUG, "ActiveAE::SyncStream - average error {:f} dropped", error);
+  }
+
+  // 22.0：无重采样时播放器在误差超限后会把时钟挪向音频，因此「音频起步晚」不跳帧（跳掉会
+  // 丢开头），交给播放器时钟去追；上限 500ms。本工程不做直通（上游另有 !IsTrueHDPassthrough()）。
+  constexpr double MAX_LATE_START_MS = 500.0;
+  const bool clockFollowsAudio = !m_resampleMode;
+  const auto keepAudible = [&](double syncError)
+  {
+    return std::fabs(syncError) <= threshold ||
+           (clockFollowsAudio && syncError < 0 && -syncError <= MAX_LATE_START_MS);
+  };
 
   if (newerror && std::fabs(error) > threshold && m_syncState == CAESyncInfo::SYNC_INSYNC)
   {
@@ -769,12 +812,33 @@ CSampleBuffer* CActiveAE::SyncStream()
   }
   else if (newerror && m_syncState == CAESyncInfo::SYNC_MUTE)
   {
-    m_syncState = CAESyncInfo::SYNC_ADJUST;
-    m_lastSyncError = error;
-    CLog::LogF(LOGDEBUG, "ActiveAE::SyncStream - average error of {:f}, start adjusting", error);
+    if (clockFollowsAudio && error < 0 && -error <= MAX_LATE_START_MS)
+    {
+      // 22.0：音频起步晚且误差在 500ms 内 → 不静音/不跳帧，直接回 INSYNC 并把误差立即上报给
+      // 播放器（Flush 换了时间戳 + SetLastError 填误差，CAudioSinkAE 下一次 AddPackets 就会读到
+      // 并转给 GetSyncError，由播放器把时钟挪向音频）。上游此处是 Correction(error)，
+      // 因本地 Correction 语义不同改用 SetLastError（见 ActiveAE.h 注释）。
+      m_syncState = CAESyncInfo::SYNC_INSYNC;
+      m_syncError.Flush(1000ms);
+      m_syncError.SetLastError(error);
+      m_resampleIntegral = 0;
+      m_lateStartHandedOver = true;
+      CLog::LogF(LOGDEBUG, "ActiveAE::SyncStream - average error of {:f}, left to the player's clock",
+                 error);
+    }
+    else
+    {
+      m_syncState = CAESyncInfo::SYNC_ADJUST;
+      m_lastSyncError = error;
+      CLog::LogF(LOGDEBUG, "ActiveAE::SyncStream - average error of {:f}, start adjusting", error);
+    }
   }
 
-  if (m_syncState == CAESyncInfo::SYNC_MUTE)
+  // 22.0：误差还在取平均时，那些注定不会被跳掉的样本保持可闻（静音只在将跳帧时生效）。
+  // 本工程不做直通（上游另有 m_mode != MODE_RAW 条件）。
+  double errorSoFar{0.0};
+  const bool audible = m_syncError.GetSoFar(errorSoFar) && keepAudible(errorSoFar);
+  if (m_syncState == CAESyncInfo::SYNC_MUTE && !audible)
   {
     if (!m_outFifo.empty())
     {

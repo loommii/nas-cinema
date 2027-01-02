@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayer.cpp（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayer.cpp（GPL-2.0-or-later）。
 //
 // 补丁（相对 Kodi，逐条；剪裁清单见下）：
 //   1. 下游四个模块用 PlayerFactories 注入，不直接 new（见 PlayerFactory.h）。
@@ -20,6 +20,43 @@
 //  11. 解码方式（issue #103）：OpenVideoStream 按 CPlayerOptions.forceSoftwareDecode 给
 //      hint.codecOptions 置/清 CODEC_FORCE_SOFTWARE（上游由设置项的「允许硬解」决定，
 //      本仓库没有设置页，改由播放页选项传入）。
+//  12. 22.0 对齐（#138 S5c，逐项与上游 diff 对照）：
+//      · 流式状态：`SetStateStreaming(EvaluateIsStreaming())` 在 Prepare 与主循环（输入/解封装打开后）
+//        各刷一次；新增公开 `IsStreaming()`/`IsLiveStream()`；`EvaluateIsStreaming` 用 S4a/S4b 的
+//        `IInputStream::IsStreaming`/`IDemuxer::IsStreaming`，URL 后缀判 `.m3u8/.mpd/.ism/.isml` 与
+//        `.ism/manifest`（上游还看 CFileItem 属性/mime，我们没有 FileItem，改为按 URL 路径判）；
+//      · 起播同步：`SStartMsg::timestampPending` → `m_CurrentVideo.starttimePending`；新增
+//        `ShouldDeferSync`/`m_syncStartPtsWait`（视频起点未定且音频起点也未知时最多等 2 s 再锚定时钟），
+//        `starttimePending` 在 syncVideo / video&&audio 对齐、OpenVideoStream、FlushBuffers 时清零；
+//      · `GetCaughtUpClock()` + `m_stateClock`：UpdatePlayState 的 time 用「时钟追平 startpts」，
+//        写 m_State 时记 m_stateClock（22.0 起 SETSPEED 修正时间也刷新它——本项目暂无 EDL 消费者）；
+//      · `UpdateHasVideoAudio()`：OpenDefaultStreams 与 ReadPacket 流变化后统一重算 m_HasVideo/Audio；
+//      · `OpenInputStream` 开头 `m_overlayContainer.Clear()`；`OnExit` 关字幕流后再 `Clear()`；
+//      · `OpenStream` 字幕分支：PGS 的色域/primaries/trc 继承当前视频流 hints（BD-ROM Part 3 字幕与
+//        视频同色彩）；`OpenAudioStream`/`OpenVideoStream` 头 `m_syncStartPtsWait.reset()`（视频另清
+//        starttimePending）；
+//      · `HandlePlaySpeed`：缓存满阈值用 `m_messageQueueTimeSize`（不再硬编码 8.0）；实时流缓存解除改为
+//        「音频/视频队列都 >10% 或 m_cachingTimer 超时」；直播流速调时钟在 passthrough 下跳过；
+//        同步状态机按 22.0 重构（syncAudio/syncVideo/deferNoPts，maxAudioTime 用 m_messageQueueTimeSize）；
+//      · `FlushBuffers`：头 `m_syncStartPtsWait.reset()`、sync 时清 starttimePending、
+//        `if (sync) DiscardBuffer()`（避免占满渲染池导致 seek 后字幕被丢）、tempo 判据用
+//        `IsTempoAllowed(m_playSpeed/NORMAL)`；`CheckContinuity` 大跳阈值 500ms→1000ms；
+//      · `HandleMessages`：GENERAL_FLUSH 在流未开时只 flush 字幕（不冲掉随后打开流的首包）；
+//        SETSPEED 修正时间后刷新 `m_stateClock`，且「从 FF/RW 回到 1.0x 或 tempo 档」都补 seek
+//        （tempo 档判定用 IsTempoAllowed；本项目不区分 SetTempo 消息，processInfo 仍记 SetSpeed）；
+//        PLAYER_STARTED 视频分支带 `starttimePending`；
+//      · `Process`：连续空包（>10 个）让出 10ms；`GetQueueTime` 用 `m_messageQueueTimeSize * 1000`；
+//        `UpdatePlayState` 的 cache_level 分母用 `m_messageQueueTimeSize * 1000` 并记 `m_stateClock`。
+//      · 未移植（依赖未移植能力，保留 21.1 行为）：EDL 广告跳过（m_Edl/QueueAutoSceneSkip/
+//        MarkCommBreakSkipped/CheckAutoSceneSkip 重写/GetEdlTime/GetSourceStreamLength/IsNearStreamEnd）、
+//        章节与书签（GetChapterPosMs/ToRawChapter/CalculateCurrentChapter/bookmarks/ToVisibleChapter）、
+//        `CLanguageTag` 语言选流重写（PredicateSubtitleFilter/PredicateAudioFilter）、
+//        `SeekToNearestTarget`/SeekCandidate 重构（章节/书签/场景合并步进；我们的 SeekTimeEx/SetSpeed
+//        保持现状）、`SelectionStreams` 增删（本工程没有 CSelectionStreams）、demuxer EnableStream/
+//        demuxDisabled/ReopenSubtitleStream（IDemuxer 无 EnableStream）、CFileItem/UpdateFileItemStreamDetails/
+//        UpdateStack/SaveCurrentState（无 FileItem）、CDataCacheCore/AnnouncementManager/GUI 通告、
+//        RenderCapture/GetRects/GetOrientation/HasVisibleOverlay（渲染接口未移植）、
+//        CanTempo 虚函数（调用点仍在 UpdatePlayState 内联读设置）、unique_lock CTAD（同 S2 结论）。
 
 #include "kodi/player/VideoPlayer.h"
 
@@ -58,6 +95,13 @@ using namespace std::chrono_literals;
 namespace
 {
 using KodiInput::RedactUrl;
+
+// 22.0 EvaluateIsStreaming 的后缀判断（StringUtils 无 EndsWithNoCase，补一个本地版）
+bool HasSuffixNoCase(const std::string& str, const std::string& suffix)
+{
+  return str.size() >= suffix.size() &&
+         StringUtils::CompareNoCase(str.substr(str.size() - suffix.size()), suffix) == 0;
+}
 
 // 内嵌字幕切换由播放线程完成，成功或失败都要把调用方 token 原样带回；
 // 只带流号的 CDVDMsgInt 无法让迟到回执与最新一次 UI 选择对上。
@@ -139,12 +183,14 @@ void CVideoPlayer::CreatePlayers()
   {
     m_VideoPlayerVideo = std::make_unique<CVideoPlayerVideo>(&m_clock, m_messenger, *m_renderManager,
                                                             *m_processInfo,
+                                                            m_messageQueueTimeSize,
                                                             m_factories.createVideoCodec,
                                                             &m_overlayContainer);
   }
   if (m_factories.createAudioCodec)
   {
     m_VideoPlayerAudio = std::make_unique<CVideoPlayerAudio>(&m_clock, m_messenger, *m_processInfo,
+                                                            m_messageQueueTimeSize,
                                                             m_factories.createAudioCodec);
   }
 
@@ -295,12 +341,16 @@ bool CVideoPlayer::IsPlaying() const
 
 void CVideoPlayer::OnStartup()
 {
+  m_syncStartPtsWait.reset();
   m_CurrentVideo.Clear();
   m_CurrentAudio.Clear();
 }
 
 bool CVideoPlayer::OpenInputStream()
 {
+  // 22.0：上一次的盘片菜单 overlay 不会被已关闭的输入流移除，开新输入流前先清空容器
+  m_overlayContainer.Clear();
+
   CLog::LogF(LOGINFO, "Creating InputStream");
 
   if (!m_factories.createInputStream)
@@ -379,6 +429,15 @@ void CVideoPlayer::CloseDemuxer()
   m_pDemuxer.reset();
 }
 
+// 22.0：切换曲目（或流变化）复用同一播放器实例时，上一项的 HasVideo/HasAudio 不能残留
+void CVideoPlayer::UpdateHasVideoAudio()
+{
+  if (m_CurrentVideo.id < 0)
+    m_HasVideo = false;
+  if (m_CurrentAudio.id < 0)
+    m_HasAudio = false;
+}
+
 void CVideoPlayer::OpenDefaultStreams(bool reset)
 {
   if (!m_pDemuxer)
@@ -436,6 +495,8 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
     CloseStream(m_CurrentAudio, true);
     m_processInfo->ResetAudioCodecInfo();
   }
+
+  UpdateHasVideoAudio();
 
   // 音轨/字幕的选流见上（`m_AudioStream` 两趟 / 第一条能开的字幕流）；
   // 运行中切换走 `HandleMessages` 的 PLAYER_SET_AUDIOSTREAM / PLAYER_SET_SUBTITLESTREAM
@@ -526,6 +587,9 @@ void CVideoPlayer::OpenDefaultStreams(bool reset)
         CloseStream(m_CurrentSubtitle, false);
     }
   }
+  if (!valid)
+    m_processInfo->ResetSubtitleCodecInfo(); // 22.0：没有字幕流在用时清掉字幕解码器名
+
   if (m_VideoPlayerVideo)
     m_VideoPlayerVideo->EnableSubtitle(
         valid && m_subtitleStart.load() != PlayerSubtitleStart::Disabled &&
@@ -543,11 +607,7 @@ bool CVideoPlayer::ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream)
     if (packet->iStreamId == DMX_SPECIALID_STREAMCHANGE)
     {
       OpenDefaultStreams(false);
-
-      if (m_CurrentVideo.id < 0)
-        m_HasVideo = false;
-      if (m_CurrentAudio.id < 0)
-        m_HasAudio = false;
+      UpdateHasVideoAudio();
 
       return true;
     }
@@ -653,6 +713,9 @@ void CVideoPlayer::Prepare()
     m_error = true;
     return;
   }
+  if (m_processInfo)
+    m_processInfo->SetStateStreaming(EvaluateIsStreaming());
+
   // 编解码器已知后给播放器一次重新考虑的机会
   CreatePlayers();
 
@@ -702,6 +765,8 @@ void CVideoPlayer::Process()
 {
   Prepare();
 
+  unsigned int emptyPackets = 0;
+
   while (!m_bAbortRequest)
   {
     // 显示丢失（HDR/模式切换）时先停一停
@@ -746,6 +811,9 @@ void CVideoPlayer::Process()
       UpdatePlayState(0);
       ProcessPendingSubtitleCommands();
     }
+
+    if (m_processInfo)
+      m_processInfo->SetStateStreaming(EvaluateIsStreaming());
 
     // 处理由播放速度引发的 seek
     HandlePlaySpeed();
@@ -820,8 +888,15 @@ void CVideoPlayer::Process()
     {
       // 大概是空包，释放掉继续
       CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+
+      // 22.0：跟不上码率的源会把空包立刻连续塞回来；连续 10 个以上时让出 10ms
+      if (++emptyPackets > 10)
+        CThread::Sleep(10ms);
+
       continue;
     }
+
+    emptyPackets = 0;
 
     if (!pPacket)
     {
@@ -1097,7 +1172,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   }
 
   // 大跨度跳变要先确认再修正
-  if (pPacket->dts + DVD_MSEC_TO_TIME(500) < current.dts_end())
+  if (pPacket->dts + DVD_MSEC_TO_TIME(1000) < current.dts_end())
   {
     CLog::LogF(LOGDEBUG,
               "CVideoPlayer::CheckContinuity - resync backward :{}, prev:{:f}, curr:{:f}, diff:{:f}",
@@ -1145,6 +1220,31 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
   return true;
 }
 
+// 22.0 新增（上游 VideoPlayer.cpp:2120-2143）：视频 worker 还在起步（EOF 报了 NOPTS 起点、
+// 稍后会再报有效时间戳）时，等它一下再锚定时钟；最多等 2 秒，超时就带告警照常锚定。
+bool CVideoPlayer::ShouldDeferSync(bool ready, std::chrono::steady_clock::time_point now)
+{
+  // EOF can report a NOPTS start while the video worker keeps decoding. Ordinary
+  // PLAYER_STARTED messages put the worker in WAITSYNC, where waiting cannot help.
+  if (!ready || !m_CurrentVideo.starttimePending || m_CurrentAudio.starttime != DVD_NOPTS_VALUE ||
+      m_CurrentVideo.starttime != DVD_NOPTS_VALUE)
+  {
+    m_syncStartPtsWait.reset();
+    return false;
+  }
+
+  if (!m_syncStartPtsWait)
+    m_syncStartPtsWait = now;
+  else if (now - *m_syncStartPtsWait >= 2000ms)
+  {
+    m_syncStartPtsWait.reset();
+    CLog::LogF(LOGWARNING,
+               "VideoPlayer::Sync - no valid start pts after 2000ms, anchoring clock anyway");
+    return false;
+  }
+  return true;
+}
+
 void CVideoPlayer::HandlePlaySpeed()
 {
   const bool tolerateStall = (m_CurrentVideo.hint.flags & AV_DISPOSITION_STILL_IMAGE) != 0;
@@ -1166,7 +1266,7 @@ void CVideoPlayer::HandlePlaySpeed()
       // Note: Previously used cache.level >= 1 would keep video stalled
       // event after cache was full
       // Talk link: https://github.com/xbmc/xbmc/pull/23760
-      if (cache.level < 0.0 || cache.time > 8.0)
+      if (cache.level < 0.0 || cache.time > m_messageQueueTimeSize)
         SetCaching(CACHESTATE_INIT);
       // 低速率（cache.level<0）时 Kodi 还弹一条 toast（CGUIDialogKaiToast::QueueNotification）；
       // 我们 UI 层没有对应组件，这里只切状态（与 Kodi 的缓存决策一致）。
@@ -1177,11 +1277,24 @@ void CVideoPlayer::HandlePlaySpeed()
         SetCaching(CACHESTATE_INIT);
     }
 
-    // 实时流：音频队列填到 10% 就进 INIT
-    if (m_pInputStream && m_pInputStream->IsRealtime() &&
-        (m_CurrentAudio.id < 0 || audioLevel > 10))
+    // 22.0：实时流起播/缓冲恢复时音频与视频队列都要到 10%；视频长时间没恢复时等
+    // m_cachingTimer 超时后放行（避免音视频只恢复一路时永远卡在缓冲态）
+    if (m_pInputStream && m_pInputStream->IsRealtime())
     {
-      SetCaching(CACHESTATE_INIT);
+      const bool audioReady = m_CurrentAudio.id < 0 || audioLevel > 10;
+      const bool videoReady = m_CurrentVideo.id < 0 || m_processInfo->GetLevelVQ() > 10;
+
+      if (audioReady && (videoReady || m_cachingTimer.IsTimePast()))
+      {
+        if (!videoReady)
+        {
+          CLog::LogF(LOGDEBUG,
+                     "Stream stalled, caching timeout reached before video recovered. "
+                     "Audio: {} - Video: {}",
+                     audioLevel, m_processInfo->GetLevelVQ());
+        }
+        SetCaching(CACHESTATE_INIT);
+      }
     }
   }
 
@@ -1258,6 +1371,7 @@ void CVideoPlayer::HandlePlaySpeed()
         }
       }
       // 直播流：按音频队列水位微调时钟速度
+      // （22.0 在条件里加了 !IsPassthrough()：直通包小、队列水位没意义；本项目不做出直通，恒满足）
       else if (m_pInputStream && m_pInputStream->IsRealtime())
       {
         if (m_CurrentAudio.id >= 0)
@@ -1296,9 +1410,19 @@ void CVideoPlayer::HandlePlaySpeed()
                  (m_CurrentAudio.packets == 0 && m_CurrentVideo.packets > threshold) ||
                  (!videoAccepts && audioLevel < 10);
 
-    if (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+    // 22.0：把原两个长条件提成局部量，并判断是否需要「等视频报出有效起点」再锚定时钟
+    const bool syncAudio =
+        m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
         (m_CurrentAudio.avsync == CCurrentStream::AV_SYNC_CONT ||
-         m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC))
+         m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC);
+    const bool syncVideo =
+        m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
+        (m_CurrentVideo.avsync == CCurrentStream::AV_SYNC_CONT ||
+         m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC);
+    const bool deferNoPts = ShouldDeferSync(video && audio && !syncAudio && !syncVideo,
+                                            std::chrono::steady_clock::now());
+
+    if (syncAudio)
     {
       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
@@ -1306,17 +1430,16 @@ void CVideoPlayer::HandlePlaySpeed()
         m_VideoPlayerAudio->SendMessage(
             std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, m_clock.GetClock()), 1);
     }
-    else if (m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
-             (m_CurrentVideo.avsync == CCurrentStream::AV_SYNC_CONT ||
-              m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC))
+    else if (syncVideo)
     {
       m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_NONE;
+      m_CurrentVideo.starttimePending = false;
       if (m_VideoPlayerVideo)
         m_VideoPlayerVideo->SendMessage(
             std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, m_clock.GetClock()), 1);
     }
-    else if (video && audio)
+    else if (video && audio && !deferNoPts)
     {
       double clock = 0;
       if (m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC)
@@ -1346,8 +1469,9 @@ void CVideoPlayer::HandlePlaySpeed()
           }
           else if (m_CurrentVideo.starttime > m_CurrentAudio.starttime && !realtime)
           {
-            // @todo 与 Kodi 相同：8 秒的消息队列上限是硬编码的
-            double maxAudioTime = clock + DVD_MSEC_TO_TIME(80 * audioLevel);
+            // 22.0：不再硬编码 8 秒队列——按 messageQueueTimeSize 与音频水位折算可等的上限
+            const double audioTimeMs = m_messageQueueTimeSize * 1000.0 * audioLevel / 100.0;
+            const double maxAudioTime = clock + DVD_MSEC_TO_TIME(audioTimeMs);
             if ((m_CurrentVideo.starttime - m_CurrentVideo.cachetotal) > maxAudioTime)
               clock = maxAudioTime;
             else
@@ -1360,11 +1484,13 @@ void CVideoPlayer::HandlePlaySpeed()
         clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
       }
 
+      m_syncStartPtsWait.reset();
       m_clock.Discontinuity(clock);
       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
       m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_INSYNC;
       m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_NONE;
+      m_CurrentVideo.starttimePending = false;
       if (m_VideoPlayerAudio)
         m_VideoPlayerAudio->SendMessage(
             std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
@@ -1394,6 +1520,8 @@ void CVideoPlayer::HandlePlaySpeed()
       }
     }
   }
+  else
+    m_syncStartPtsWait.reset();
 
   // 处理 ff/rw
   if (m_playSpeed != DVD_PLAYSPEED_NORMAL && m_playSpeed != DVD_PLAYSPEED_PAUSE)
@@ -1523,6 +1651,7 @@ void CVideoPlayer::OnExit()
   // 字幕线程不是真正的流线程，Kodi 注释里 waitForBuffers 在这里借作「清 overlay 容器」。
   // 视频流先关再清 overlay，顺序与 Kodi VideoPlayer.cpp:2538 一致。
   CloseStream(m_CurrentSubtitle, false); // clear overlay container
+  m_overlayContainer.Clear();
 
   // 致命 HTTP 4xx 先抄下来（下面会 reset 解封装器/输入流）：官方把分片 4xx 当致命错误、
   // 立即 onError，不能按 EOF 走播完页（「切 720P 后直接变成播放结束」）。
@@ -2014,7 +2143,12 @@ void CVideoPlayer::HandleMessages()
     }
     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
     {
-      FlushBuffers(DVD_NOPTS_VALUE, true, true);
+      // 22.0：流还没开时（例如导航/外部触发的 flush 消息）只清字幕 overlay；
+      // 直接 FlushBuffers 会把随后打开流的首包一起冲掉
+      if (m_CurrentAudio.id >= 0 || m_CurrentVideo.id >= 0)
+        FlushBuffers(DVD_NOPTS_VALUE, true, true);
+      else if (m_VideoPlayerSubtitle)
+        m_VideoPlayerSubtitle->Flush();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_SET_SUBTITLESTREAM))
     {
@@ -2150,6 +2284,7 @@ void CVideoPlayer::HandleMessages()
           offset = -1000;
         m_State.time += offset;
         m_State.timestamp = m_clock.GetAbsoluteClock();
+        m_stateClock = GetCaughtUpClock();
       }
 
       if (speed != DVD_PLAYSPEED_PAUSE && m_playSpeed != DVD_PLAYSPEED_PAUSE && speed != m_playSpeed)
@@ -2158,9 +2293,18 @@ void CVideoPlayer::HandleMessages()
         m_processInfo->SeekFinished(0);
       }
 
-      // 倒放回到正常速度后要 seek 一次（时钟与当前 pts 已经不同步）
-      if ((speed == DVD_PLAYSPEED_NORMAL) && (m_playSpeed != DVD_PLAYSPEED_NORMAL) &&
-          (m_playSpeed != DVD_PLAYSPEED_PAUSE))
+      // 22.0：从 FF/RW（超出 tempo 区间）回到 1.0x 或 tempo 档（0.5x–2.0x）都要 seek 一次：
+      // 倒放回来是时钟与当前 pts 不同步；快进回来是音频队列在 FF 期间被排空，需要重填。
+      // 是否属于 tempo 档与 FlushBuffers 的放行判据同源（IsTempoAllowed）。
+      // 偏差：上游按消息的 IsTempo() 分 SetTempo/SetSpeed，我们消息只有 int，统一记 SetSpeed。
+      const bool isTempoSpeed =
+          speed != DVD_PLAYSPEED_NORMAL && speed != DVD_PLAYSPEED_PAUSE &&
+          m_processInfo->IsTempoAllowed(static_cast<float>(speed) / DVD_PLAYSPEED_NORMAL);
+      const bool wasFFRW = m_playSpeed != DVD_PLAYSPEED_NORMAL &&
+                           m_playSpeed != DVD_PLAYSPEED_PAUSE &&
+                           !m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed.load()) /
+                                                          DVD_PLAYSPEED_NORMAL);
+      if ((speed == DVD_PLAYSPEED_NORMAL || isTempoSpeed) && wasFFRW)
       {
         double iTime = m_VideoPlayerVideo ? m_VideoPlayerVideo->GetCurrentPts() : DVD_NOPTS_VALUE;
         if (iTime == DVD_NOPTS_VALUE)
@@ -2205,6 +2349,7 @@ void CVideoPlayer::HandleMessages()
         m_CurrentVideo.cachetime = msg.cachetime;
         m_CurrentVideo.cachetotal = msg.cachetotal;
         m_CurrentVideo.starttime = msg.timestamp;
+        m_CurrentVideo.starttimePending = msg.timestampPending;
       }
       CLog::LogF(LOGDEBUG, "CVideoPlayer::HandleMessages - player started {}", msg.player);
     }
@@ -2717,6 +2862,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
       res = OpenVideoStream(hint, reset);
       break;
     case STREAM_SUBTITLE:
+      // 22.0：PGS 调色板自身不带色彩信息，按 BD-ROM Part 3 与所属视频流同色域
+      if (hint.codec == AV_CODEC_ID_HDMV_PGS_SUBTITLE)
+      {
+        hint.colorSpace = m_CurrentVideo.hint.colorSpace;
+        hint.colorPrimaries = m_CurrentVideo.hint.colorPrimaries;
+        hint.colorTransferCharacteristic = m_CurrentVideo.hint.colorTransferCharacteristic;
+      }
       res = OpenSubtitleStream(hint, reset);
       break;
     default:
@@ -2754,6 +2906,7 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current,
 
 bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
 {
+  m_syncStartPtsWait.reset();
   IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentAudio.player);
   if (player == nullptr)
   {
@@ -2787,6 +2940,8 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
 
 bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
 {
+  m_syncStartPtsWait.reset();
+  m_CurrentVideo.starttimePending = false;
   if (hint.flags & AV_DISPOSITION_ATTACHED_PIC)
     return false;
 
@@ -2922,6 +3077,7 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
 
 void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
 {
+  m_syncStartPtsWait.reset();
   CLog::LogF(LOGDEBUG, "CVideoPlayer::FlushBuffers - flushing buffers");
 
   double startpts;
@@ -2940,6 +3096,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
     m_CurrentVideo.inited = false;
     m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_FORCE;
     m_CurrentVideo.starttime = DVD_NOPTS_VALUE;
+    m_CurrentVideo.starttimePending = false;
   }
 
   m_CurrentAudio.dts = DVD_NOPTS_VALUE;
@@ -2966,7 +3123,8 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
   // 原实现用的是平台默认 0.75–1.55：2.0x 下整块被跳过 → 两侧 syncState 不复位成
   // SYNC_STARTING、PLAYER_STARTED 不清 → 音频 Pause 后没人再发 RESYNC，永久卡死（121 日志）。
   if (m_playSpeed == DVD_PLAYSPEED_NORMAL || m_playSpeed == DVD_PLAYSPEED_PAUSE ||
-      m_processInfo->IsTempoAllowed(GetSpeed()))
+      m_processInfo->IsTempoAllowed(static_cast<float>(m_playSpeed.load()) /
+                                    DVD_PLAYSPEED_NORMAL))
   {
     // 确保两个流线程真的 flush 完（会进 stalled 状态）
     if (m_VideoPlayerAudio || m_VideoPlayerVideo)
@@ -2990,6 +3148,11 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
       m_CurrentVideo.syncState = IDVDStreamPlayer::SYNC_STARTING;
     }
   }
+
+  // 22.0：丢掉 seek 前排队的画面，避免占满 RenderManager 缓冲池导致 seek 后的
+  // 字幕 overlay/字幕被丢弃
+  if (sync && m_renderManager)
+    m_renderManager->DiscardBuffer();
 
   if (pts != DVD_NOPTS_VALUE && sync)
     m_clock.Discontinuity(pts);
@@ -3023,7 +3186,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   if (m_pDemuxer)
   {
-    state.time = m_clock.GetClock(false) * 1000 / DVD_TIME_BASE;
+    // 22.0：seek 后等时钟追平 startpts，避免把 seek 瞬间的旧时钟写进状态
+    state.time = DVD_TIME_TO_MSEC(GetCaughtUpClock());
     state.timeMax = m_pDemuxer->GetStreamLength();
   }
 
@@ -3060,8 +3224,8 @@ void CVideoPlayer::UpdatePlayState(double timeout)
   }
   else
   {
-    // 缓存水位：输入流没有缓存状态（补丁 4），用队列时长当水位（Kodi 的兜底分支也是 8000ms 满）
-    state.cache_level = std::min(1.0, queueTime / 8000.0);
+    // 缓存水位：输入流没有缓存状态（补丁 4），用队列时长当水位（22.0：分母 = 队列时间窗）
+    state.cache_level = std::min(1.0, queueTime / (m_messageQueueTimeSize * 1000.0));
     state.cache_offset = state.timeMax > 0.0 ? queueTime / state.timeMax : 0.0;
     state.cache_time = queueTime / 1000.0;
   }
@@ -3108,6 +3272,16 @@ void CVideoPlayer::UpdatePlayState(double timeout)
 
   std::unique_lock<CCriticalSection> lock(m_StateSection);
   m_State = state;
+  m_stateClock = GetCaughtUpClock();
+}
+
+// 22.0 新增（上游 VideoPlayer.cpp:6056-6064）：seek 刚完成、时钟还没追上 startpts 时先报 startpts
+double CVideoPlayer::GetCaughtUpClock()
+{
+  const double clock{m_clock.GetClock()};
+  if (m_CurrentVideo.startpts != DVD_NOPTS_VALUE && clock < m_CurrentVideo.startpts)
+    return m_CurrentVideo.startpts;
+  return clock;
 }
 
 int64_t CVideoPlayer::GetUpdatedTime()
@@ -3120,7 +3294,44 @@ double CVideoPlayer::GetQueueTime()
 {
   int a = m_VideoPlayerAudio ? m_VideoPlayerAudio->GetLevel() : 0;
   int v = m_processInfo->GetLevelVQ();
-  return std::max(a, v) * 8000.0 / 100;
+  return std::max(a, v) * m_messageQueueTimeSize * 1000.0 / 100.0;
+}
+
+// 22.0 新增（上游 VideoPlayer.cpp:6153-6210）：实时流 / 流式源状态与判定。
+// 上游还检查 CFileItem 的 STREAM_PROPERTY_INPUTSTREAM 属性与 mime 类型；本工程 m_item 是 URL
+// 字符串、没有 FileItem/mime，按动态路径后缀（去 query/fragment）判。
+bool CVideoPlayer::IsLiveStream() const
+{
+  if (!m_processInfo)
+    return false;
+  return m_processInfo->IsRealtimeStream();
+}
+
+bool CVideoPlayer::IsStreaming() const
+{
+  if (!m_processInfo)
+    return false;
+  return m_processInfo->IsStreaming();
+}
+
+bool CVideoPlayer::EvaluateIsStreaming() const
+{
+  if (m_pInputStream && m_pInputStream->IsStreaming())
+    return true;
+
+  if (m_pDemuxer && m_pDemuxer->IsStreaming())
+    return true;
+
+  // Dyn path extensions（对应上游 m_item.IsType(".m3u8") 等）
+  std::string path = m_item;
+  const auto cut = path.find_first_of("?#");
+  if (cut != std::string::npos)
+    path.resize(cut);
+
+  // Smoothstreaming urls may look like https://server/path/subpath.ism/manifest?foo=bar
+  return HasSuffixNoCase(path, ".m3u8") || HasSuffixNoCase(path, ".mpd") ||
+         HasSuffixNoCase(path, ".ism") || HasSuffixNoCase(path, ".isml") ||
+         HasSuffixNoCase(path, ".ism/manifest") || HasSuffixNoCase(path, ".isml/manifest");
 }
 
 void CVideoPlayer::GetGeneralInfo(std::string& strGeneralInfo)
@@ -3394,6 +3605,11 @@ bool CVideoPlayer::Supports(ESCALINGMETHOD method) const
 
 bool CVideoPlayer::Supports(ERENDERFEATURE feature) const
 {
+  // 22.0：没有 postproc 的构建里明确不声明后处理（我们 FFmpeg 9 已无 postproc，恒走这条）
+#ifndef HAVE_LIBPOSTPROC
+  if (feature == RENDERFEATURE_POSTPROCESS)
+    return false;
+#endif
   return m_renderManager && m_renderManager->Supports(feature);
 }
 

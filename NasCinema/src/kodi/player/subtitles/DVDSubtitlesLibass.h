@@ -4,9 +4,9 @@
 //
 // 已实现：事件管理（CreateTrack / CreateStyle / AddEvent / AppendTextToEvent /
 // ChangeEventStopTime / DeleteEvents / FlushEvents / GetEvents / GetNrOfEvents / GetPlayResY）
-// + RenderImage（ass_render_frame + ADAPTED 样式应用）。
-// 未实现：NATIVE 片源的 ConfigureAssOverride（用户强制字体/颜色覆盖），见 .cpp 末尾；
-// 不影响字能显示 —— ASS 片源按内嵌样式渲染。
+// + RenderImage（ass_render_frame + ADAPTED 样式应用）+ ConfigureAssOverride（NATIVE 覆盖）。
+// 22.0：RenderImage 去掉 updateStyle 参数，改为按「样式对象指针变化」决定是否 ApplyStyle
+// （m_appliedStyle，见 .cpp）。
 //
 // 【与 Kodi 的偏离（全部）】
 //  1. 字体配置 Configure() 用 libass 自带的 DirectWrite provider，不读 Kodi 的
@@ -45,9 +45,14 @@ public:
   */
   void Configure();
 
+  /*!
+  * \brief Render the track at a PTS
+  * \param subStyle Applied when it is a different object from the last one applied, whether
+  * or not anything is on screen; a new style is a new object
+  * \return The images to draw, or nullptr when nothing is on screen
+  */
   ASS_Image* RenderImage(double pts,
                          KODI::SUBTITLES::STYLE::renderOpts opts,
-                         bool updateStyle,
                          const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
                          int* changes = nullptr);
 
@@ -157,13 +162,17 @@ private:
   void ConfigureAssOverride(const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
                             ASS_Style* style);
   void ApplyStyle(const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
-                  KODI::SUBTITLES::STYLE::renderOpts opts);
+                  const KODI::SUBTITLES::STYLE::renderOpts& opts);
 
   ASS_Library* m_library = nullptr;
   ASS_Track* m_track = nullptr;
   ASS_Renderer* m_renderer = nullptr;
   mutable CCriticalSection m_section;
   ASSSubType m_subtitleType{NATIVE};
+
+  // 22.0：上次 ApplyStyle 的样式对象。RenderImage 按指针变化判断是否需要重新应用样式
+  // （调用方每次改样式必须换一个新 style 对象，不能就地改同一个）。
+  std::shared_ptr<const struct KODI::SUBTITLES::STYLE::style> m_appliedStyle;
 
   // 当前 ASS track 的默认样式 ID
   int m_currentDefaultStyleId{ASS_NO_ID};

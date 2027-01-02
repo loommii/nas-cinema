@@ -1,7 +1,12 @@
 # 文件系统缓存层（src/kodi/filesystem/，issue #99）
 
-按需移植 Kodi 21.1-Omega 的 **FileCache 缓存三件套**（不移植 VFS 整层：`CFile`/`FileFactory`/`CurlFile`/
+按需移植 Kodi 的 **FileCache 缓存三件套**（2.0.0 起基线 22.0rc2-Piers，原 21.1-Omega；不移植 VFS 整层：`CFile`/`FileFactory`/`CurlFile`/
 `URL`/`URIUtils` 都不在，原因见 #99 方案评论）；磁盘缓存是 #99 方案 2 + 并发的**自研块缓存**。
+
+**2.0.0 起基线为 Kodi 22.0rc2-Piers（#138 S4c）**：`IFileTypes.h` 的枚举改名（`enum class IOControl` /
+`FileProperty` / `CacheBufferMode`，删 `READ_CHUNKED`）、`FileCache` 的源 seek 失败状态机
+（`m_seekError` / `m_sourcePositionValid`，Read/Seek 在源 seek 失败后返回 -1 + `SetLastError`）、
+`IoControl` 新签名已对齐；细节见 `tmp/issue138/PROGRESS.md` S4c 小节。
 
 | Kodi 源 | 本目录 | 移植类别 | 说明 |
 |---|---|---|---|
@@ -22,7 +27,7 @@
 - **预读窗口**：只领取 `[读指针, 读指针 + 预读窗口)` 内的块；窗口满了下载器睡眠，读指针前移 / seek
   唤醒。不限速（官方 `sn0.J0(0) = 0`）。
 
-### 并发参数（照官方 APK fncache；出处 `tmp/_jadx`）
+### 并发参数（照官方 APK fncache；出处 `tmp/参考项目/_jadx`）
 
 | 参数 | 值 | 官方出处 |
 |---|---|---|
@@ -40,7 +45,7 @@
 ## 适配层（src/kodi/input/，自研 c 类）
 
 - `CHttpFileAdapter`：`XFILE::IFile` → `CHttpInputStream`（`Read/Seek/GetLength/GetChunkSize/
-  IoControl(IOCTRL_SEEK_POSSIBLE)`；`Abort()` 直通）。
+  IoControl(IOControl::SEEK_POSSIBLE)`；`Abort()` 直通）。
 - `CCachedInputStream`：`IInputStream` → `CFileCache` + `CHttpFileAdapter`；`Open()` 建缓存并启动
   填充线程/下载器，`Read/Seek` 只读缓存；`Abort()/Close()` 先打断内层读再 join（不重演 22:23 的
   CloseFile 卡死）；`CreateNested()` 透传内层（HLS 子流不缓存）。磁盘块缓存路径下用
@@ -52,13 +57,13 @@
 ## 自测
 
 `selfcheck/run-selfcheck.cmd`：内存假源驱动 `CFileCache`——全量读、seek（缓存内/外/远处已滑出块）、
-`IOCTRL_CACHE_STATUS/SETRATE`、Abort 后 `StopThread` 不死锁；磁盘块缓存另测 2 下载器都在读源、
+`IOControl::CACHE_STATUS/CACHE_SETRATE`、源 seek 失败 → Seek 返回 -1 且源恢复后重试成功、Abort 后 `StopThread` 不死锁；磁盘块缓存另测 2 下载器都在读源、
 缓存文件大小 ≤ 上限（环形槽位）、Close 后删除。覆盖「链路能跑」，不证明「与 Kodi 一致」；
 与 Kodi 的一致性靠 `tools/kodi-port-diff.js --file filesystem/*.cpp`（不含 BlockFileCache）。
 
 ## 结论性事实（换人接手先看）
 
-- 默认配置照 Kodi 21.1 `system/settings/settings.xml`（filecache）：内存 20 MB（front 3/4 + back 1/4）、
+- 默认配置照 Kodi 21.1 `system/settings/settings.xml`（filecache；22.0 对这三项默认值无变化）：内存 20 MB（front 3/4 + back 1/4）、
   readFactor=400（固定 4.0x；自适应是选项 0，Kodi 默认不用）、chunk 128 KB（源 `GetChunkSize()` 更大时取源的，
   所以 HTTP 输入的 256 KB 优先）。
 - **#99 方案 2 + 并发（2026-12-24 拍板）**：`UiPlaybackBridge` 传 `FileCacheConfig{memorySizeMB=0,

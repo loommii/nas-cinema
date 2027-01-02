@@ -158,12 +158,23 @@ bool CCharArrayParser::ReadNextLine(std::string& line)
   line.assign(m_data + m_position, lineLimit - m_position);
   m_position = lineLimit;
 
-  // Kodi 原文这里会读 m_data[m_position]，到末尾时越界（读 1 字节）。加边界判断，
-  // 行为不变（越界读的结果本来也不影响逻辑）。
+  // Skip EOL chars（22.0：支持畸形 \r\r\n；Kodi 原文这里会读 m_data[m_position]，
+  // 到末尾时越界（读 1 字节）。加边界判断，行为不变（越界读的结果本来也不影响逻辑）。）
   if (m_position < m_limit && m_data[m_position] == '\r')
+  {
     m_position++;
-  if (m_position < m_limit && m_data[m_position] == '\n')
+
+    if (m_position < m_limit && m_data[m_position] == '\n')
+      m_position++;
+    // Malformed EOL as \r\r\n
+    else if (m_position + 1 < m_limit && m_data[m_position] == '\r' &&
+             m_data[m_position + 1] == '\n')
+      m_position += 2;
+  }
+  else if (m_position < m_limit && m_data[m_position] == '\n')
+  {
     m_position++;
+  }
 
   return true;
 }

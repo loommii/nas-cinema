@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DXVA.cpp 的缓冲与池部分（:700-1130），归类 b。
 // 补丁清单见 DXVA.h。本文件只放 CVideoBuffer / CVideoBufferPoolD3D11 / CContext；
 // CDecoder 在 DXVA.cpp 的第二个编译单元 DXVAContext.cpp 里（上游 59 KB 拆两半）。
 
+// 22.0 对齐（#138 S3b）：FF_PROFILE_* → AV_PROFILE_*、补 <libavcodec/defs.h>（FFmpeg 9 删除了 FF_ 别名）；
+// 上游其余 22.0 diff 只是 unique_lock CTAD 与 CWIN32Util::FormatHRESULT 日志格式化，前者未跟，后者我们没有 WIN32Util。
 #include "kodi/codec/DXVA.h"
 
 #include "kodi/platform/KodiLog.h"
 // t34：CContext::Check 要读「当前设备」来比对上下文绑定的设备
 #include "kodi/render/dx/DeviceResources.h"
+
+// 22.0：AV_PROFILE_* / AV_LEVEL_UNKNOWN 定义处（FFmpeg 9 删除了 FF_* 别名）
+extern "C" {
+#include <libavcodec/defs.h>
+}
 
 #include <algorithm>
 #include <chrono>
@@ -94,23 +101,23 @@ const GUID DXVA2_ModeAV1_VLD_Profile2_GUID = {
 // 不能合并：HEVC Main/Main10 与 VP9 P0/P2 各合成一张的话，
 // 「Main10 的流能匹配到 Main 的 GUID」「VP9 10bit 能匹配到 8bit 的 GUID」，
 // 虽然会被 CheckVideoDecoderFormat 兜住，但顺序与判据都与 Kodi 不一致（t5）。
-const int PROFILES_MPEG2_SIMPLE[] = {FF_PROFILE_MPEG2_SIMPLE, FF_PROFILE_UNKNOWN};
-const int PROFILES_MPEG2_MAIN[] = {FF_PROFILE_MPEG2_SIMPLE, FF_PROFILE_MPEG2_MAIN,
-                                   FF_PROFILE_UNKNOWN};
-// 【t19 修复】原表漏了 FF_PROFILE_H264_CONSTRAINED_BASELINE（值 578），
+const int PROFILES_MPEG2_SIMPLE[] = {AV_PROFILE_MPEG2_SIMPLE, AV_PROFILE_UNKNOWN};
+const int PROFILES_MPEG2_MAIN[] = {AV_PROFILE_MPEG2_SIMPLE, AV_PROFILE_MPEG2_MAIN,
+                                   AV_PROFILE_UNKNOWN};
+// 【t19 修复】原表漏了 AV_PROFILE_H264_CONSTRAINED_BASELINE（值 578），
 // 它不在 BASELINE(66) 的数值范围内（CONSTRAINED_BASELINE = 66|128 = 578），
 // Constrained Baseline 的片源（直播/低延迟/手机拍摄/Web 转码常见）会被拒，
 // 表现为 `Unsupported profile 578` 后永久软解。同时删掉上游没有的 H264_EXTENDED。
-const int PROFILES_H264_HIGH[] = {FF_PROFILE_H264_BASELINE, FF_PROFILE_H264_CONSTRAINED_BASELINE,
-                                  FF_PROFILE_H264_MAIN, FF_PROFILE_H264_HIGH, FF_PROFILE_UNKNOWN};
-const int PROFILES_HEVC_MAIN[] = {FF_PROFILE_HEVC_MAIN, FF_PROFILE_UNKNOWN};
-const int PROFILES_HEVC_MAIN10[] = {FF_PROFILE_HEVC_MAIN, FF_PROFILE_HEVC_MAIN_10,
-                                    FF_PROFILE_UNKNOWN};
-const int PROFILES_VP9_0[] = {FF_PROFILE_VP9_0, FF_PROFILE_UNKNOWN};
-const int PROFILES_VP9_10_2[] = {FF_PROFILE_VP9_2, FF_PROFILE_UNKNOWN};
-const int PROFILES_AV1_MAIN[] = {FF_PROFILE_AV1_MAIN, FF_PROFILE_UNKNOWN};
-const int PROFILES_AV1_HIGH[] = {FF_PROFILE_AV1_HIGH, FF_PROFILE_UNKNOWN};
-const int PROFILES_AV1_PROFESSIONAL[] = {FF_PROFILE_AV1_PROFESSIONAL, FF_PROFILE_UNKNOWN};
+const int PROFILES_H264_HIGH[] = {AV_PROFILE_H264_BASELINE, AV_PROFILE_H264_CONSTRAINED_BASELINE,
+                                  AV_PROFILE_H264_MAIN, AV_PROFILE_H264_HIGH, AV_PROFILE_UNKNOWN};
+const int PROFILES_HEVC_MAIN[] = {AV_PROFILE_HEVC_MAIN, AV_PROFILE_UNKNOWN};
+const int PROFILES_HEVC_MAIN10[] = {AV_PROFILE_HEVC_MAIN, AV_PROFILE_HEVC_MAIN_10,
+                                    AV_PROFILE_UNKNOWN};
+const int PROFILES_VP9_0[] = {AV_PROFILE_VP9_0, AV_PROFILE_UNKNOWN};
+const int PROFILES_VP9_10_2[] = {AV_PROFILE_VP9_2, AV_PROFILE_UNKNOWN};
+const int PROFILES_AV1_MAIN[] = {AV_PROFILE_AV1_MAIN, AV_PROFILE_UNKNOWN};
+const int PROFILES_AV1_HIGH[] = {AV_PROFILE_AV1_HIGH, AV_PROFILE_UNKNOWN};
+const int PROFILES_AV1_PROFESSIONAL[] = {AV_PROFILE_AV1_PROFESSIONAL, AV_PROFILE_UNKNOWN};
 
 // 顺序即优先级（上游注释「XXX Preferred modes must come first」）。
 // 保留顺序：MPEG2 → H.264（FGT/Intel/NoFGT/FMO-ASO/Flash）→ VC-1 → HEVC(Main/Main10) → VP9 → AV1。
@@ -517,10 +524,10 @@ bool CContext::GetFormatAndConfig(AVCodecContext* avctx, D3D11_VIDEO_DECODER_DES
       continue;
 
     // profile 过滤
-    if (mode.profiles != nullptr && avctx->profile != FF_PROFILE_UNKNOWN)
+    if (mode.profiles != nullptr && avctx->profile != AV_PROFILE_UNKNOWN)
     {
       bool profileOk = false;
-      for (const int* pProfile = &mode.profiles[0]; *pProfile != FF_PROFILE_UNKNOWN; ++pProfile)
+      for (const int* pProfile = &mode.profiles[0]; *pProfile != AV_PROFILE_UNKNOWN; ++pProfile)
       {
         if (*pProfile == avctx->profile)
         {
@@ -541,9 +548,9 @@ bool CContext::GetFormatAndConfig(AVCodecContext* avctx, D3D11_VIDEO_DECODER_DES
       const bool bHighBits =
           (avctx->codec_id == AV_CODEC_ID_HEVC &&
            (avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ||
-            avctx->profile == FF_PROFILE_HEVC_MAIN_10)) ||
+            avctx->profile == AV_PROFILE_HEVC_MAIN_10)) ||
           (avctx->codec_id == AV_CODEC_ID_VP9 &&
-           (avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 || avctx->profile == FF_PROFILE_VP9_2)) ||
+           (avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 || avctx->profile == AV_PROFILE_VP9_2)) ||
           (avctx->codec_id == AV_CODEC_ID_AV1 && avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10);
 
       if (bHighBits && render_targets_dxgi[j] < DXGI_FORMAT_P010)

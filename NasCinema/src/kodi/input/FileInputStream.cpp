@@ -125,7 +125,7 @@ int64_t CFileInputStream::Seek(int64_t offset, int whence)
   if (!m_handle)
     return -1;
 
-  if (whence == SEEK_POSSIBLE)
+  if (whence == DVDSTREAM_SEEK_POSSIBLE)
     return 1;
   if (whence == AVSEEK_SIZE)
     return m_length;

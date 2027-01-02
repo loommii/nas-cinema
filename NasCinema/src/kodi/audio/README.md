@@ -1,6 +1,6 @@
 # 音频链（audio/）
 
-蓝本：`tmp/kodi-xbmc`（tag `21.1-Omega`）。方案是 **B 方案**：单流、无混音、无直通——
+蓝本：`tmp/参考项目/kodi-xbmc-22.0rc2-Piers`（tag `22.0rc2-Piers`；2.0.0 起基线，原 `kodi-xbmc-21.1-Omega`；#138 S7 已对齐 22.0 的晚起步移交、atempo 窗口与 swr 余量补偿）。方案是 **B 方案**：单流、无混音、无直通——
 同步数学（SyncStream / CalcResampleRatio / swr 补偿）与 Kodi 逐项一致，设备层换成 XAudio2。
 
 ## 一、文件
@@ -102,10 +102,12 @@ dataFormat 已知（不是 `AE_FMT_INVALID`）、每样本字节数 >0、采样�
 ffmpeg -v error -y -i tmp\probe-test.mp4 -vn -acodec pcm_f32le -ar 44100 -ac 1 -f f32le obj\player-audio-engineer\audio\probe.f32
 
 # 2) 编成控制台程序（-DFNT_AUDIO_SELFCHECK_MAIN 打开自测；链接 xaudio2.lib / ole32.lib）
-cl /std:c++17 /permissive- /utf-8 /EHsc /W3 /DFNT_AUDIO_SELFCHECK_MAIN /I NasCinema\src /I tmp\ffmpeg-uwp\include ^
+cl /std:c++17 /permissive- /utf-8 /EHsc /W3 /DFNT_AUDIO_SELFCHECK_MAIN /I NasCinema\src /I tmp\ffmpeg-uwp-9.0.2\include ^
    NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread}.cpp ^
    NasCinema\src\kodi\clock\{DVDClock,VideoReferenceClock}.cpp ^
+   NasCinema\src\kodi\demux\DVDStreamInfo.cpp ^
    NasCinema\src\kodi\audio\{AudioFormat,AEResampler,AESinkXAudio,ActiveAE,AudioSinkAE}.cpp ^
+   NasCinema\src\kodi\player\{ProcessInfo,VideoPlayerAudio}.cpp ^
    NasCinema\src\kodi\audio\selfcheck\{AudioSelfCheck,StubSwresample}.cpp ^
    /Fe:AudioSelfCheck.exe /link /SUBSYSTEM:CONSOLE xaudio2.lib ole32.lib
 
@@ -113,7 +115,11 @@ cl /std:c++17 /permissive- /utf-8 /EHsc /W3 /DFNT_AUDIO_SELFCHECK_MAIN /I NasCin
 AudioSelfCheck.exe probe.f32 44100 1 6
 ```
 
-**注意（为什么有 `StubSwresample.cpp`）**：`tmp/ffmpeg-uwp/lib/*.a` 是针对 UWP CRT 编的，
+> `CVideoPlayerAudio` 的构造在 22.0 多了一个 `messageQueueTimeSize` 参（队列时间窗秒数，8.0 即
+> 21.1 的 18 MB 常量），自测里传 `8.0`。VideoPlayerAudio.cpp 依赖 `CDVDStreamInfo`，所以还要带
+> `demux/DVDStreamInfo.cpp` 与 `player/ProcessInfo.cpp`。
+
+**注意（为什么有 `StubSwresample.cpp`）**：`tmp/ffmpeg-uwp-9.0.2/lib/*.lib` 是针对 UWP CRT 编的，
 链进桌面 exe 会缺 `__imp_*` / `BCrypt*`（本机没有桌面版 ffmpeg SDK），所以桌面自测用
 **线性插值 + rr 变步长**的替身占据 `swr_*` 符号。它验证时序（供给/延迟/SyncStream/rr 生效），
 不验证音质——音质由 UWP 构建里真正的 `libswresample` 负责。

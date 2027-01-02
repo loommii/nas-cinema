@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerAudio.cpp（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerAudio.cpp（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5b）：构造增 messageQueueTimeSize（SetMaxDataSize=18*t/8 MB、SetMaxTimeSize=t）；
+// UpdatePlayerInfo 输出队列时长并把 LiveBitRate/QueueLevel/QueueDataLevel 上报 ProcessInfo。
+// 未跟：unique_lock CTAD（同 S2 结论）。
 //
 // 补丁（相对 Kodi，逐条）：
 //   1. CDVDFactoryCodec::CreateAudioCodec → m_codecFactory 注入（见 PlayerFactory.h）。
@@ -64,6 +67,7 @@ public:
 CVideoPlayerAudio::CVideoPlayerAudio(IClock* pClock,
                                      CDVDMessageQueue& parent,
                                      CProcessInfo& processInfo,
+                                     double messageQueueTimeSize,
                                      AudioCodecFactory codecFactory)
   : CThread("VideoPlayerAudio"),
     IDVDStreamPlayerAudio(processInfo),
@@ -83,8 +87,10 @@ CVideoPlayerAudio::CVideoPlayerAudio(IClock* pClock,
   m_prevskipped = false;
   m_maxspeedadjust = 0.0;
 
-  // 18 MB：18 Mbit/s（TrueHD 峰值）跑 8 秒
-  m_messageQueue.SetMaxDataSize(18 * 1024 * 1024);
+  // 22.0：队列按时间窗换算 —— 18 * t/8 MB 装得下 18 Mbit/s（TrueHD 峰值）跑 t 秒
+  //（默认 t=8.0 s → 18 MB，与 21.1 常量相同）
+  m_messageQueue.SetMaxDataSize(static_cast<int>(18 * messageQueueTimeSize / 8 * 1024 * 1024));
+  m_messageQueue.SetMaxTimeSize(messageQueueTimeSize);
 
   m_engine->Initialize();
   // 与 Kodi 一致：AE 负责造流（IAE::MakeStream），并把 IClock 交给它读
@@ -218,8 +224,9 @@ void CVideoPlayerAudio::OnStartup()
 void CVideoPlayerAudio::UpdatePlayerInfo()
 {
   std::ostringstream s;
-  s << "aq:" << std::setw(2) << std::min(99, m_messageQueue.GetLevel()) << "%";
-  s << ", Kb/s:" << std::fixed << std::setprecision(2) << m_audioStats.GetBitrate() / 1024.0;
+  s << "aq:" << std::setw(2) << std::min(99, m_messageQueue.GetLevel());
+  s << "% " << std::fixed << std::setprecision(3) << m_messageQueue.GetTimeSize();
+  s << "s, Kb/s:" << std::fixed << std::setprecision(2) << m_audioStats.GetBitrate() / 1024.0;
 
   if (m_synctype == SYNC_DISCON)
     s << ", a/v corrections (" << m_disconAdjustTimeMs << "ms): " << m_disconAdjustCounter;
@@ -233,6 +240,11 @@ void CVideoPlayerAudio::UpdatePlayerInfo()
 
   std::unique_lock<CCriticalSection> lock(m_info_section);
   m_info = info;
+
+  // 22.0：直播码率与队列水位上报 ProcessInfo（供状态视图/调试）
+  m_processInfo.SetAudioLiveBitRate(static_cast<int>(m_audioStats.GetBitrate()));
+  m_processInfo.SetAudioQueueLevel(std::min(99, m_messageQueue.GetLevel()));
+  m_processInfo.SetAudioQueueDataLevel(std::min(99, m_messageQueue.GetLevel(true)));
 }
 
 void CVideoPlayerAudio::Process()

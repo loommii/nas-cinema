@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp 的流枚举与选择部分
-// （:1491-2494）。归类 b。补丁清单见 DVDDemuxFFmpeg.cpp 文件头（两个文件共用）。
+// （:1491-2494；22.0 到 :2400 左右）。归类 b。补丁清单见 DVDDemuxFFmpeg.cpp 文件头（两个文件共用）。
+// 22.0 对齐（#138 S4a）：CreateStreams changes 递增；AddStream 丢弃封面附件帧、BPS 码率、
+// 声道布局直读、av_guess_frame_rate + mkv 统计帧率吸附；ParsePacket 改 av_parser_parse2；
+// GetStreamCodecName 的 FF_PROFILE_DTS_* → AV_PROFILE_DTS_*；StreamSideData 去旧 API 回退。
 //
 // 为什么拆成两个 .cpp：上游 2570 行，单文件超出可审阅的尺度。
 // 拆分边界取「生命周期/读包」与「流与元数据」两件事，两边互不引用对方的状态。
@@ -19,6 +22,7 @@
 #include <cstring>
 
 extern "C" {
+#include <libavcodec/defs.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
 #include <libavutil/mastering_display_metadata.h>
@@ -63,26 +67,17 @@ std::string LanguageCodeFromTitle(const std::string& title)
   return std::string();
 }
 
-// 6.1 把流的 side data 放在 codecpar->coded_side_data，旧的 av_stream_get_side_data 已 deprecated。
-// 两条路都查：mov/mkv 写 codecpar，个别封装器仍写 AVStream。
+// 22.0：只读 codecpar->coded_side_data（av_packet_side_data_get）。
+// 旧的 av_stream_get_side_data 在 FFmpeg 9 已删除，回退路径随之去掉。
 const uint8_t* StreamSideData(const AVStream* stream, AVPacketSideDataType type, size_t* size)
 {
   const AVPacketSideData* sd = av_packet_side_data_get(
       stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, type);
-  if (sd)
-  {
-    if (size)
-      *size = sd->size;
-    return sd->data;
-  }
-
-  // 兼容旧路径（AVStream::side_data）：6.1 的 demuxer 已迁到 codecpar，
-  // 这里只为第三方封装器/测试代码留一条退路。FF_DISABLE_DEPRECATION_WARNINGS
-  // 是 ffmpeg 内部宏（libavutil/internal.h），不在公开头里，所以用 MSVC pragma 压掉。
-#pragma warning(push)
-#pragma warning(disable : 4996)
-  return av_stream_get_side_data(stream, type, size);
-#pragma warning(pop)
+  if (!sd)
+    return nullptr;
+  if (size)
+    *size = sd->size;
+  return sd->data;
 }
 } // namespace
 
@@ -129,6 +124,22 @@ double CDVDDemuxFFmpeg::SelectAspect(AVStream* st, bool& forced)
 // 对应 DVDDemuxFFmpeg.cpp:1529-1587
 void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
 {
+  // 22.0：重建后 changes 必须继续递增（消费方靠比较值发现重建）
+  std::map<int, int> prevChanges;
+  for (const auto& [streamIdx, stream] : m_streams)
+    prevChanges[streamIdx] = stream->changes;
+
+  // only carries on the rebuild path; on Open() m_streams is empty and there is nothing to carry
+  const auto addStreamKeepingChanges = [this, &prevChanges](int streamIdx)
+  {
+    CDemuxStream* stream = AddStream(streamIdx);
+    if (!stream)
+      return;
+
+    if (const auto it = prevChanges.find(streamIdx); it != prevChanges.end())
+      stream->changes = it->second + 1;
+  };
+
   DisposeStreams();
 
   // 把 ffmpeg 的流映射到我们自己的 stream map
@@ -163,7 +174,7 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
       {
         const int streamIdx = m_pFormatContext->programs[m_program]->stream_index[i];
         m_pFormatContext->streams[streamIdx]->discard = AVDISCARD_NONE;
-        AddStream(streamIdx);
+        addStreamKeepingChanges(streamIdx);
       }
 
       // 选中节目之外的流全部丢弃
@@ -184,7 +195,7 @@ void CDVDDemuxFFmpeg::CreateStreams(unsigned int program)
   if (m_program == UINT_MAX)
   {
     for (unsigned int i = 0; i < m_pFormatContext->nb_streams; i++)
-      AddStream(static_cast<int>(i));
+      addStreamKeepingChanges(static_cast<int>(i));
   }
 
   // 主清单剥离后的字幕 rendition（issue #48）：ffmpeg 已经看不到它们，这里按 rendition
@@ -259,6 +270,14 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
     return nullptr;
   }
 
+  // 22.0：FFmpeg 把图片附件（封面）当 video stream 报出来，丢掉（上游 :1838-1844）
+  if ((pStream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0)
+  {
+    CLog::LogF(LOGDEBUG, "discarding image attachment");
+    pStream->discard = AVDISCARD_ALL;
+    return nullptr;
+  }
+
   CDemuxStream* stream = nullptr;
 
   switch (pStream->codecpar->codec_type)
@@ -270,17 +289,25 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
       st->iChannels = pStream->codecpar->ch_layout.nb_channels;
       st->iSampleRate = pStream->codecpar->sample_rate;
       st->iBlockAlign = pStream->codecpar->block_align;
-      st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+
+      // 22.0：MKV 流头缺 bitrate 时读 BPS tag
+      if (pStream->codecpar->bit_rate == 0 && av_dict_get(pStream->metadata, "BPS", NULL, 0))
+      {
+        st->iBitRate = static_cast<int>(
+            strtol(av_dict_get(pStream->metadata, "BPS", NULL, 0)->value, NULL, 10));
+      }
+      else
+      {
+        st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+      }
       st->iBitsPerSample = pStream->codecpar->bits_per_raw_sample;
       if (st->iBitsPerSample == 0)
         st->iBitsPerSample = pStream->codecpar->bits_per_coded_sample;
 
-      // 契约没有 iChannelLayout/m_channelLayoutName，声道布局名落到 strAudioCodecName
+      // 22.0：直接从 codecpar 的 ch_layout 描述声道布局名（上游 :1888-1890）
+      // 契约没有 iChannelLayout/m_channelLayoutName，布局名落到 strAudioCodecName
       char buf[32] = {};
-      AVChannelLayout layout = {};
-      av_channel_layout_from_mask(&layout, pStream->codecpar->ch_layout.u.mask);
-      av_channel_layout_describe(&layout, buf, sizeof(buf));
-      av_channel_layout_uninit(&layout);
+      av_channel_layout_describe(&pStream->codecpar->ch_layout, buf, sizeof(buf));
       st->strAudioCodecName = buf;
 
       if (AVDictionaryEntry* title = av_dict_get(pStream->metadata, "title", nullptr, 0))
@@ -298,29 +325,44 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
       if (m_bAVI && pStream->codecpar->codec_id == AV_CODEC_ID_H264)
         st->bPTSInvalid = true;
 
-      const AVRational r_frame_rate = pStream->r_frame_rate;
+      AVRational frameRate = av_guess_frame_rate(m_pFormatContext, pStream, nullptr);
 
-      // mkv 用 avg_frame_rate 更准
-      if (m_bMatroska && pStream->avg_frame_rate.den && pStream->avg_frame_rate.num)
+      // 22.0：av_guess_frame_rate 偏好 r_frame_rate（VFR 的峰值），容器给了 avg 时以 avg 为准
+      if (m_bMatroska && pStream->avg_frame_rate.num > 0 && pStream->avg_frame_rate.den > 0)
+        frameRate = pStream->avg_frame_rate;
+
+      if (frameRate.num > 0 && frameRate.den > 0)
       {
-        st->iFpsRate = pStream->avg_frame_rate.num;
-        st->iFpsScale = pStream->avg_frame_rate.den;
-      }
-      else if (r_frame_rate.den && r_frame_rate.num)
-      {
-        st->iFpsRate = r_frame_rate.num;
-        st->iFpsScale = r_frame_rate.den;
-      }
-      else
-      {
-        st->iFpsRate = 0;
-        st->iFpsScale = 0;
+        st->iFpsRate = frameRate.num;
+        st->iFpsScale = frameRate.den;
       }
 
       st->interlaced = pStream->codecpar->field_order == AV_FIELD_TT ||
                        pStream->codecpar->field_order == AV_FIELD_BB ||
                        pStream->codecpar->field_order == AV_FIELD_TB ||
                        pStream->codecpar->field_order == AV_FIELD_BT;
+
+      // 22.0：mkv 的整毫秒 DefaultDuration（如 42ms = 23.976 或 24）用统计 tag 消歧
+      if (m_bMatroska && pStream->codecpar->field_order == AV_FIELD_PROGRESSIVE)
+      {
+        const AVDictionaryEntry* statFrames =
+            av_dict_get(pStream->metadata, "NUMBER_OF_FRAMES", nullptr, AV_DICT_IGNORE_SUFFIX);
+        const AVDictionaryEntry* statDuration =
+            av_dict_get(pStream->metadata, "DURATION", nullptr, AV_DICT_IGNORE_SUFFIX);
+        if (statFrames && statDuration)
+        {
+          const double statsFps =
+              CDVDDemuxUtils::FrameRateFromStatistics(statFrames->value, statDuration->value);
+          const int declaredRate = st->iFpsRate;
+          const int declaredScale = st->iFpsScale;
+          if (CDVDDemuxUtils::SnapMsQuantisedFrameRate(st->iFpsRate, st->iFpsScale, statsFps))
+            CLog::Log(LOGINFO,
+                      "CDVDDemuxFFmpeg::AddStream - stream {}: correcting ms-quantised fps "
+                      "{}/{} to {}/{} (statistics fps: {:.3f})",
+                      pStream->index, declaredRate, declaredScale, st->iFpsRate, st->iFpsScale,
+                      statsFps);
+        }
+      }
 
       st->iWidth = pStream->codecpar->width;
       st->iHeight = pStream->codecpar->height;
@@ -329,7 +371,17 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
         st->fAspect *= static_cast<double>(pStream->codecpar->width) / pStream->codecpar->height;
       st->iOrientation = 0;
       st->iBitsPerPixel = pStream->codecpar->bits_per_coded_sample;
-      st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+
+      // 22.0：MKV 流头缺 bitrate 时读 BPS tag
+      if (pStream->codecpar->bit_rate == 0 && av_dict_get(pStream->metadata, "BPS", NULL, 0))
+      {
+        st->iBitRate = static_cast<int>(
+            strtol(av_dict_get(pStream->metadata, "BPS", NULL, 0)->value, NULL, 10));
+      }
+      else
+      {
+        st->iBitRate = static_cast<int>(pStream->codecpar->bit_rate);
+      }
 
       st->bitDepth = 8;
       const AVPixFmtDescriptor* desc =
@@ -342,6 +394,16 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
       st->colorTransferCharacteristic = pStream->codecpar->color_trc;
       st->colorRange = pStream->codecpar->color_range;
       st->hdr_type = DetermineHdrType(pStream);
+
+      // Dolby Vision 配置记录：hints.dovi（22.0 DVDDemuxFFmpeg.cpp:1977-1980；
+      // CDVDVideoCodecFFmpeg 的 RPU 导出按 dv_profile 判定）
+      if (st->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION)
+      {
+        size_t doviSize = 0;
+        if (const uint8_t* side = StreamSideData(pStream, AV_PKT_DATA_DOVI_CONF, &doviSize);
+            side && doviSize >= sizeof(AVDOVIDecoderConfigurationRecord))
+          st->dovi = *reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side);
+      }
 
       // HDR 静态元数据（渲染器的 tone map 要用）
       size_t size = 0;
@@ -493,6 +555,8 @@ void CDVDDemuxFFmpeg::AddStream(int streamIdx, CDemuxStream* stream)
   }
   else
   {
+    // 22.0：替换时 changes 必须继续递增（消费方靠比较值发现替换）
+    stream->changes = res.first->second->changes + 1;
     delete res.first->second;
     res.first->second = stream;
   }
@@ -577,9 +641,9 @@ void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
     if (!stream)
       return;
 
-    // 没有容器级 extradata 时（mpegts 常见），从第一帧里抽（上游 :2316-2350）
+    // 没有容器级 extradata 时（mpegts 常见），从第一帧里抽（上游 :2316-2350 / 22.0 :2600-2630）
     if (parser->second->m_parserCtx && parser->second->m_parserCtx->parser &&
-        !st->codecpar->extradata)
+        parser->second->m_codecCtx && !st->codecpar->extradata)
     {
       std::shared_ptr<uint8_t[]> extraData;
       int extraDataSize = 0;
@@ -597,29 +661,31 @@ void CDVDDemuxFFmpeg::ParsePacket(AVPacket* pkt)
           st->codecpar->extradata_size = extraDataSize;
         }
 
-        if (parser->second->m_parserCtx->parser->parser_parse)
+        parser->second->m_codecCtx->extradata = st->codecpar->extradata;
+        parser->second->m_codecCtx->extradata_size = st->codecpar->extradata_size;
+        uint8_t* outbufptr = nullptr;
+        int bufSize = 0;
+        parser->second->m_parserCtx->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        const int ret = av_parser_parse2(parser->second->m_parserCtx, parser->second->m_codecCtx,
+                                         &outbufptr, &bufSize, pkt->data, pkt->size, pkt->pts,
+                                         pkt->dts, pkt->pos);
+        parser->second->m_codecCtx->extradata = nullptr;
+        parser->second->m_codecCtx->extradata_size = 0;
+
+        if (ret < 0)
         {
-          parser->second->m_codecCtx->extradata = st->codecpar->extradata;
-          parser->second->m_codecCtx->extradata_size = st->codecpar->extradata_size;
+          CLog::LogF(LOGERROR, "error parsing packet: {}", ret);
+          return;
+        }
 
-          const uint8_t* outbufptr = nullptr;
-          int bufSize = 0;
-          parser->second->m_parserCtx->flags |= PARSER_FLAG_COMPLETE_FRAMES;
-          parser->second->m_parserCtx->parser->parser_parse(
-              parser->second->m_parserCtx, parser->second->m_codecCtx, &outbufptr, &bufSize,
-              pkt->data, pkt->size);
-          parser->second->m_codecCtx->extradata = nullptr;
-          parser->second->m_codecCtx->extradata_size = 0;
-
-          if (parser->second->m_parserCtx->width != 0)
-          {
-            st->codecpar->width = parser->second->m_parserCtx->width;
-            st->codecpar->height = parser->second->m_parserCtx->height;
-          }
-          else
-          {
-            CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket() invalid width/height");
-          }
+        if (parser->second->m_parserCtx->width != 0)
+        {
+          st->codecpar->width = parser->second->m_parserCtx->width;
+          st->codecpar->height = parser->second->m_parserCtx->height;
+        }
+        else
+        {
+          CLog::Log(LOGERROR, "CDVDDemuxFFmpeg::ParsePacket() invalid width/height");
         }
       }
     }
@@ -858,9 +924,9 @@ std::string CDVDDemuxFFmpeg::GetStreamCodecName(int iStreamId)
     // DTS 的子类型靠 profile 区分（音轨切换菜单要用）
     if (stream->codec == AV_CODEC_ID_DTS)
     {
-      if (stream->profile == FF_PROFILE_DTS_HD_MA)
+      if (stream->profile == AV_PROFILE_DTS_HD_MA)
         return "dtshd_ma";
-      if (stream->profile == FF_PROFILE_DTS_HD_HRA)
+      if (stream->profile == AV_PROFILE_DTS_HD_HRA)
         return "dtshd_hra";
       return "dca";
     }

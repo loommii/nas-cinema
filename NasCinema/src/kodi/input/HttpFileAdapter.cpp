@@ -76,15 +76,15 @@ int CHttpFileAdapter::GetChunkSize()
   return m_inner ? m_inner->GetBlockSize() : 0;
 }
 
-int CHttpFileAdapter::IoControl(XFILE::EIoControl request, void* param)
+int CHttpFileAdapter::IoControl(XFILE::IOControl request, void* param)
 {
   if (!m_inner)
     return -1;
 
-  if (request == XFILE::IOCTRL_SEEK_POSSIBLE)
-    return m_inner->Seek(0, SEEK_POSSIBLE) != 0 ? 1 : 0;
+  if (request == XFILE::IOControl::SEEK_POSSIBLE)
+    return m_inner->Seek(0, DVDSTREAM_SEEK_POSSIBLE) != 0 ? 1 : 0;
 
-  if (request == XFILE::IOCTRL_CACHE_STATUS || request == XFILE::IOCTRL_CACHE_SETRATE)
+  if (request == XFILE::IOControl::CACHE_STATUS || request == XFILE::IOControl::CACHE_SETRATE)
     return -1; // 缓存状态由外层 CFileCache 提供，内层 HTTP 流没有
 
   return -1;
@@ -92,7 +92,7 @@ int CHttpFileAdapter::IoControl(XFILE::EIoControl request, void* param)
 
 const std::string CHttpFileAdapter::GetProperty(XFILE::FileProperty type, const std::string& /*name*/) const
 {
-  if (type == XFILE::FILE_PROPERTY_CONTENT_TYPE && m_inner)
+  if (type == XFILE::FileProperty::CONTENT_TYPE && m_inner)
     return m_inner->GetContent();
   return "";
 }

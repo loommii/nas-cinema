@@ -179,13 +179,37 @@ enum class HDR_STATUS
   HDR_TOGGLE_FAILED
 };
 
-// Interface/StreamInfo.h
+// Interface/StreamInfo.h（22.0rc2 增加 HDR10+ 与哨兵值 HDR_TYPE_COUNT）
 enum class StreamHdrType
 {
   HDR_TYPE_NONE = 0,
   HDR_TYPE_HDR10 = 1,
   HDR_TYPE_DOLBYVISION = 2,
-  HDR_TYPE_HLG = 3
+  HDR_TYPE_HLG = 3,
+  HDR_TYPE_HDR10PLUS = 4,
+  HDR_TYPE_COUNT = 5
+};
+
+// 22.0 起 Kodi 把 RENDER_STEREO_MODE 宏改成 enum class RenderStereoMode（rendering/RenderSystemTypes.h:18-35）；
+// 数值与 21.1 的 RENDER_STEREO_MODE_* 一致（OFF=0, SPLIT_HORIZONTAL=1, SPLIT_VERTICAL=2, ...）。
+// CVideoSettings::m_StereoMode 是 int（设置序列化值），读时 static_cast<RenderStereoMode>(...)。
+enum class RenderStereoMode
+{
+  OFF,
+  SPLIT_HORIZONTAL,
+  SPLIT_VERTICAL,
+  ANAGLYPH_RED_CYAN,
+  ANAGLYPH_GREEN_MAGENTA,
+  ANAGLYPH_YELLOW_BLUE,
+  INTERLACED,
+  CHECKERBOARD,
+  HARDWAREBASED,
+  MONO,
+  COUNT,
+
+  // Pseudo modes
+  AUTO = 100,
+  UNDEFINED = 999,
 };
 
 // windowing/Resolution.h:18-24

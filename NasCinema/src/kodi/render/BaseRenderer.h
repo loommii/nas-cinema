@@ -62,6 +62,11 @@ public:
   void GetVideoRect(CRect& source, CRect& dest, CRect& view) const override;
   float GetAspectRatio() const override;
 
+  // 22.0：只变帧率时由 RenderManager::Configure 直接改，免重建渲染器。
+  void SetFps(float fps) override { m_fps = fps; }
+  // 22.0：当前旋转角（度）。
+  unsigned int GetOrientation() const override { return m_renderOrientation; }
+
   // --- 视图模式（IRenderer 里没有，留给子类与 UI 阶段用）
   void EnableAlwaysClip() { m_alwaysClip = true; }
 

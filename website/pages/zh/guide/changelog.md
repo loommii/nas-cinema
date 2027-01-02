@@ -7,7 +7,21 @@ NAS 影院各版本的更新内容。侧载版安装包可在每个版本下方�
 ## 当前版本 {#current-versions}
 
 - **微软商店**：v1.8.0.0（已上架）
-- **开源 / 侧载版**：v1.9.1.0（[GitHub Releases](https://github.com/loommii/nas-cinema/releases) 已发布）
+- **开源 / 侧载版**：v2.0.0.0（[GitHub Releases](https://github.com/loommii/nas-cinema/releases) 已发布）
+
+## v2.0.0.0 {#v2-0-0-0}
+
+*2027-01-02* · [下载 NasCinema-2.0.0.0-x64.zip](https://github.com/loommii/nas-cinema/releases/download/v2.0.0.0/NasCinema-2.0.0.0-x64.zip) · [GitHub Release](https://github.com/loommii/nas-cinema/releases/tag/v2.0.0.0)
+
+播放内核大版本升级：底层从 Kodi 21.1 升到 Kodi 22，并换用 FFmpeg 9。解封装、解码、字幕渲染与音频同步都换成了新版实现，播放更稳、对更多片源的兼容更好。
+
+转码播放时的字幕时间处理修正了分段 HLS 字幕的时间戳映射与跨段回绕问题，字幕对时更准确；字幕行距改由字幕样式统一控制，带背景框的字幕不会再多出一截行距，字幕文件缺少分辨率标记时也能正常显示。
+
+声音比画面起播稍晚时，改为让播放时钟轻微追赶，不再静音或丢帧，片头不会丢字；倍速播放时的音画同步更稳；暂停、切换清晰度、只改帧率时的画面切换更平稳。
+
+说明：这次是播放内核的大版本更新，个别片源的播放表现可能与旧版有细微差别；遇到问题请反馈。HDR10 / 4K 输出的实机验证受测试显示设备限制，将在后续版本补测；「音频直通」「杜比视界」输出仍暂不支持。
+
+升级：直接从 1.9.1.0 安装即可，不用卸载，服务器和账号都会保留。
 
 ## v1.9.1.0 {#v1-9-1-0}
 

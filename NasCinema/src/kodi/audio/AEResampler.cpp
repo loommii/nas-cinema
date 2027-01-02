@@ -131,6 +131,8 @@ bool CAEResampler::Init(const AEAudioFormat& inputFormat, const AEAudioFormat& o
   m_doesResample = inputFormat.m_sampleRate != outputFormat.m_sampleRate ||
                    inChannels != outChannels || inFmt != outFmt;
   m_rr = 1.0;
+  m_compensationRemainder = 0.0;
+  m_compensationInput = 0;
   return true;
 }
 
@@ -139,20 +141,37 @@ int CAEResampler::Resample(uint8_t* out, int outMaxFrames, const uint8_t* in, in
   if (!m_pContext)
     return -1;
 
-  int delta = 0;
-  int distance = 0;
   if (m_rr != 1.0 && inFrames > 0)
   {
-    // Kodi 的补偿公式（ActiveAEResampleFFMPEG.cpp:195-200）
-    delta = static_cast<int>((inFrames * m_rr - inFrames) * m_outFormat.m_sampleRate /
-                             m_inFormat.m_sampleRate);
-    distance = inFrames * m_outFormat.m_sampleRate / m_inFormat.m_sampleRate;
+    // 22.0 补偿公式（ActiveAEResampleFFMPEG.cpp:196-220）：补偿以整样本计，ratio 接近 1 或
+    // 单次喂入很短时请求量不足一个样本；未补偿的部分随输入累计到凑够一个整样本。
+    m_compensationRemainder += (inFrames * m_rr - inFrames) * m_outFormat.m_sampleRate /
+                               m_inFormat.m_sampleRate;
+    m_compensationInput += inFrames;
+    const int delta = static_cast<int>(m_compensationRemainder);
+    // libswresample 把这批补偿摊到 distance 个输出样本上：累计输入能产出的量加上补偿本身，
+    // 变速（负补偿）时可能不足也要摊；没有可设置量时保持正在进行的补偿不变。
+    const int distance =
+        static_cast<int>(m_compensationInput * m_outFormat.m_sampleRate / m_inFormat.m_sampleRate) +
+        delta;
+    if (delta != 0 && distance > 0)
+    {
+      if (swr_set_compensation(m_pContext, delta, distance) < 0)
+      {
+        CLog::LogF(LOGERROR, "CAEResampler::Resample - set compensation failed");
+        return -1;
+      }
+      m_compensationRemainder -= delta;
+      m_compensationInput = 0;
+    }
     m_doesResample = true;
   }
-
-  if (m_doesResample)
+  else if (m_doesResample)
   {
-    if (swr_set_compensation(m_pContext, delta, distance) < 0)
+    // 回到 1.0：清掉未用完的累计量，并把 swr 的补偿归零（22.0）
+    m_compensationRemainder = 0.0;
+    m_compensationInput = 0;
+    if (swr_set_compensation(m_pContext, 0, 0) < 0)
     {
       CLog::LogF(LOGERROR, "CAEResampler::Resample - set compensation failed");
       return -1;

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/Process/ProcessInfo.cpp（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/Process/ProcessInfo.cpp（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5a）：补齐 22.0 新增的实时码率/队列水位/字幕解码器名/Streaming 状态接口；
+// 上游这些 setter 里的 `m_dataCache->Set...` 通知在本工程不存在（无 CDataCacheCore，见头注释剪裁）。
+// 未跟：`std::ranges::find`（项目是 C++17）、unique_lock CTAD（同 S2 结论）。
 
 #include "kodi/player/ProcessInfo.h"
 
@@ -31,6 +34,9 @@ void CProcessInfo::ResetVideoCodecInfo()
   m_videoHeight = 0;
   m_videoFPS = 0.0f;
   m_videoDAR = 0.0f;
+  m_videoLiveBitRate = 0;
+  m_videoQueueLevel = 0;
+  m_videoQueueDataLevel = 0;
   m_videoIsInterlaced = false;
   m_deintMethods.clear();
   m_deintMethods.push_back(EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE);
@@ -130,6 +136,43 @@ float CProcessInfo::GetVideoDAR()
   return m_videoDAR;
 }
 
+// 22.0（上游 ProcessInfo.cpp:191-244）新增的实时指标；本工程无 dataCache，只记字段
+void CProcessInfo::SetVideoLiveBitRate(int bitRate)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoLiveBitRate = bitRate;
+}
+
+int CProcessInfo::GetVideoLiveBitRate()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoLiveBitRate;
+}
+
+void CProcessInfo::SetVideoQueueLevel(int level)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoQueueLevel = level;
+}
+
+int CProcessInfo::GetVideoQueueLevel()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoQueueLevel;
+}
+
+void CProcessInfo::SetVideoQueueDataLevel(int level)
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  m_videoQueueDataLevel = level;
+}
+
+int CProcessInfo::GetVideoQueueDataLevel()
+{
+  std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
+  return m_videoQueueDataLevel;
+}
+
 void CProcessInfo::SetVideoInterlaced(bool interlaced)
 {
   std::unique_lock<CCriticalSection> lock(m_videoCodecSection);
@@ -224,6 +267,9 @@ void CProcessInfo::ResetAudioCodecInfo()
   m_audioChannels = "unknown";
   m_audioSampleRate = 0;
   m_audioBitsPerSample = 0;
+  m_audioLiveBitRate = 0;
+  m_audioQueueLevel = 0;
+  m_audioQueueDataLevel = 0;
 }
 
 void CProcessInfo::SetAudioDecoderName(const std::string& name)
@@ -272,6 +318,63 @@ int CProcessInfo::GetAudioBitsPerSample()
 {
   std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
   return m_audioBitsPerSample;
+}
+
+// 22.0（上游 ProcessInfo.cpp:473-553）新增的实时指标；本工程无 dataCache，只记字段
+void CProcessInfo::SetAudioLiveBitRate(int bitRate)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioLiveBitRate = bitRate;
+}
+
+int CProcessInfo::GetAudioLiveBitRate()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioLiveBitRate;
+}
+
+void CProcessInfo::SetAudioQueueLevel(int level)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioQueueLevel = level;
+}
+
+int CProcessInfo::GetAudioQueueLevel()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioQueueLevel;
+}
+
+void CProcessInfo::SetAudioQueueDataLevel(int level)
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  m_audioQueueDataLevel = level;
+}
+
+int CProcessInfo::GetAudioQueueDataLevel()
+{
+  std::unique_lock<CCriticalSection> lock(m_audioCodecSection);
+  return m_audioQueueDataLevel;
+}
+
+// ---------------------------------------------------------------- 字幕解码信息（22.0 新增，上游 :525-553）
+
+void CProcessInfo::ResetSubtitleCodecInfo()
+{
+  std::unique_lock<CCriticalSection> lock(m_subtitleCodecSection);
+  m_subtitleDecoderName.clear();
+}
+
+void CProcessInfo::SetSubtitleDecoderName(const std::string& name)
+{
+  std::unique_lock<CCriticalSection> lock(m_subtitleCodecSection);
+  m_subtitleDecoderName = name;
+}
+
+std::string CProcessInfo::GetSubtitleDecoderName()
+{
+  std::unique_lock<CCriticalSection> lock(m_subtitleCodecSection);
+  return m_subtitleDecoderName;
 }
 
 // ---------------------------------------------------------------- 渲染信息
@@ -352,6 +455,19 @@ bool CProcessInfo::IsRealtimeStream()
   return m_realTimeStream;
 }
 
+// 22.0（上游 ProcessInfo.cpp:657-668）：EvaluateIsStreaming 的结果缓存（VideoPlayer 写、状态视图读）
+void CProcessInfo::SetStateStreaming(bool isStreaming)
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  m_isStreaming = isStreaming;
+}
+
+bool CProcessInfo::IsStreaming()
+{
+  std::unique_lock<CCriticalSection> lock(m_stateSection);
+  return m_isStreaming;
+}
+
 void CProcessInfo::SetSpeed(float speed)
 {
   std::unique_lock<CCriticalSection> lock(m_stateSection);
@@ -412,6 +528,8 @@ float CProcessInfo::MaxTempoPlatform()
 
 bool CProcessInfo::IsTempoAllowed(float tempo)
 {
+  // 22.0 把上限容差从 `| 0` 改成 `m_maxTempo + 0.05f`（上游 :756-759）；我们本来就按官方的
+  // 固定区间 [0.5, 2.0] 放行（见下），不依赖 m_maxTempo，故不涉及该改动。
   // Kodi 的判据（ProcessInfo.cpp:593-600）：
   //   tempo > MinTempoPlatform() && (tempo < MaxTempoPlatform() || tempo < m_maxTempo)
   // 平台默认 0.75–1.55，但 AdvancedSettings 的 m_maxTempo（默认 1.55，可配到 2.1）是

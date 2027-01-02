@@ -5,7 +5,7 @@ REM This script lives at <repo>\NasCinema\src\kodi\player\selfcheck; repo root i
 cd /d "%~dp0..\..\..\..\.."
 if not exist obj\tmp-subtitle-selfcheck mkdir obj\tmp-subtitle-selfcheck
 set "P=%CD%\tmp\libass-uwp"
-set "F=%CD%\tmp\ffmpeg-uwp"
+set "F=%CD%\tmp\ffmpeg-uwp-9.0.2"
 cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_SUBTITLE_SELFCHECK_MAIN /I NasCinema\src /I %F%\include /I %P%\include ^
    /Fo:obj\tmp-subtitle-selfcheck\ ^
    NasCinema\src\kodi\platform\CriticalSection.cpp ^
@@ -41,9 +41,12 @@ cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_SUBTITLE_SELFCHECK_MAI
    NasCinema\src\kodi\player\subtitles\DVDSubtitleTagMicroDVD.cpp ^
    NasCinema\src\kodi\player\subtitles\DVDFactorySubtitle.cpp ^
    NasCinema\src\kodi\input\FileInputStream.cpp ^
+   NasCinema\src\kodi\input\Url.cpp ^
+   NasCinema\src\kodi\demux\HlsPlaylistStrip.cpp ^
+   NasCinema\src\kodi\player\subtitles\hls\HlsSubtitleSource.cpp ^
    NasCinema\src\kodi\player\VideoPlayerSubtitle.cpp ^
    NasCinema\src\kodi\player\selfcheck\SubtitleSelfCheck.cpp ^
    /Fe:obj\tmp-subtitle-selfcheck\SubtitleSelfCheck.exe ^
-   /link /SUBSYSTEM:CONSOLE %P%\lib\libass.a %P%\lib\libharfbuzz.a %P%\lib\freetype.lib %P%\lib\libfribidi.a dwrite.lib ole32.lib bcrypt.lib secur32.lib crypt32.lib ws2_32.lib mfplat.lib mfuuid.lib mf.lib strmiids.lib d3d11.lib dxgi.lib %F%\lib\libavcodec.a %F%\lib\libavformat.a %F%\lib\libavutil.a %F%\lib\libswresample.a %F%\lib\libavcodec.a %F%\lib\libavformat.a
+   /link /SUBSYSTEM:CONSOLE %P%\lib\libass.a %P%\lib\libharfbuzz.a %P%\lib\freetype.lib %P%\lib\libfribidi.a dwrite.lib ole32.lib bcrypt.lib secur32.lib crypt32.lib ws2_32.lib mfplat.lib mfuuid.lib mf.lib strmiids.lib d3d11.lib dxgi.lib %F%\lib\avcodec.lib %F%\lib\avformat.lib %F%\lib\avutil.lib %F%\lib\swresample.lib %F%\lib\avcodec.lib %F%\lib\avformat.lib d3d12.lib
 if errorlevel 1 ( echo [FAIL] build & exit /b 1 )
 echo [OK] built obj\tmp-subtitle-selfcheck\SubtitleSelfCheck.exe

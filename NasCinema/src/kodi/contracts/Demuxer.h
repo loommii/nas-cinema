@@ -22,8 +22,8 @@
 #include <string>
 #include <vector>
 
-// DVDInputStream.h:37-40
-#define SEEK_POSSIBLE 0x10 // 用于检测协议是否支持 seek（DVDDemuxFFmpeg.cpp:352）
+// DVDInputStream.h:37-41（22.0 起把 SEEK_POSSIBLE 改名为 DVDSTREAM_SEEK_POSSIBLE，避免与 POSIX 名冲突）
+#define DVDSTREAM_SEEK_POSSIBLE 0x10 // 用于检测协议是否支持 seek（DVDDemuxFFmpeg.cpp:352）
 #define DVDSTREAM_BLOCK_SIZE_FILE (2048 * 16)
 
 enum DVDStreamType
@@ -47,7 +47,8 @@ public:
 
   // 返回实际读到的字节数；<=0 视为 EOF/错误（Kodi 语义：0=EOF，<0=错误）
   virtual int Read(uint8_t* buf, int buf_size) = 0;
-  // whence 用 SEEK_SET/SEEK_CUR/SEEK_END 或 SEEK_POSSIBLE；返回新位置，SEEK_POSSIBLE 返回非 0 表示可 seek
+  // whence 用 SEEK_SET/SEEK_CUR/SEEK_END 或 DVDSTREAM_SEEK_POSSIBLE；返回新位置，
+  // DVDSTREAM_SEEK_POSSIBLE 返回非 0 表示可 seek
   virtual int64_t Seek(int64_t offset, int whence) = 0;
   virtual int64_t GetLength() = 0;
 
@@ -89,6 +90,13 @@ public:
   // 429 例外：它按瞬时错误退避重试，不记致命（否则已恢复的播放会被 Aborted() 打断）。
   // 首次写入为准（后续分片不覆盖先到的码）；解封装器据此终止并上报。
   virtual int GetFatalHttpStatus() const { return 0; }
+
+  // 22.0（additive、带默认实现）：输入层是否属于「流式源」。上游 CDVDInputStream::IsStreaming()
+  // （DVDInputStream.cpp:306-309）只在流类型为 ADDON / FFMPEG 时返回 true —— 文件与 HTTP
+  // （CDVDInputStreamFile）都算 false，所以我们的 HTTP / 文件 / 内存输入同样保持 false；
+  // HLS 等流式容器由解封装器按容器名（DVDDemuxFFmpeg::IsStreaming）兜底判定。
+  // 需要更精确语义的输入实现可覆写（CCachedInputStream 透传给内层）。
+  virtual bool IsStreaming() const { return false; }
 };
 
 // 对应 IDemux + CDVDDemux
@@ -138,6 +146,10 @@ public:
   // 错误页；我们由解封装器读每个嵌套流后检查、并同时让 `Aborted()` 返回 true 把 ffmpeg hls
   // 的逐段跳过打断。
   virtual int GetFatalError() const { return 0; }
+
+  // 22.0（DVDDemux.h:377，additive、默认 false）：解封装器当前是否是流式源
+  // （输入层 IsStreaming 或容器名 hls/applehttp/dash/rtsp/live_flv）。
+  virtual bool IsStreaming() const { return false; }
 };
 
 // DemuxPacket 的分配/释放（对应 CDVDDemuxUtils，cores/VideoPlayer/DVDDemuxUtils.cpp）

@@ -12,6 +12,17 @@
 //   4. CWinSystemBase::GetFrameLatencyAdjustment() 在契约里没有（Windows 上 Kodi 也返回 0），按 0 处理。
 //   5. 时钟类型 CDVDClock& → IClock&（契约 Clock.h），方法名一致。
 //   6. 渲染器由渲染器工厂建（CRendererFactory），m_pRenderer 类型 CBaseRenderer* → IRenderer*。
+//
+// 22.0rc2 对齐（#138 S6）：
+//   a. Configure 改用 VideoPicture::IsSameParams / SetParams（m_picture 替代 m_width/.../m_stereomode）；
+//      只有帧率变化时不再重建渲染器，改 SetFps + 置 m_bTriggerUpdateResolution + 清 clockSync/vsync 状态。
+//   b. ConfigureRenderer 后 UpdateLatencyTweak()；UpdateVideoRender 改用 VideoBypassesFramebuffer()（本工程恒 false）。
+//   c. PrepareNextRender：m_displayLatency 改 atomic；时钟暂停且渲染器非 bypass 时不再叠加显示延迟与
+//      VSync 偏移（m_dvdClock.IsPaused()）。
+//   d. 新增 GetOrientation() / GetDisplayLatency()；删除 IsVideoLayer()（22.0 由 VideoBypassesFramebuffer 取代）。
+//   e. 未跟：Captures/CaptureService（本工程无截图使命）、m_overlays.PrepareOverlays / HasVisibleOverlay
+//      （SubtitleRenderer 是自研精简版，仍在 Render 时渲染）、RenderHDOoverlays（无 HDR overlay 路径）、
+//      GetLatencyTweak 的 HDR 参数（本工程 AdvancedSettings 桩恒 0）。
 
 #include "RenderManager.h"
 
@@ -62,6 +73,14 @@ float CRenderManager::GetAspectRatio() const
   return m_pRenderer ? m_pRenderer->GetAspectRatio() : 1.0f;
 }
 
+unsigned int CRenderManager::GetOrientation() const
+{
+  std::unique_lock<CCriticalSection> lock(m_statelock);
+  if (m_pRenderer)
+    return m_pRenderer->GetOrientation();
+  return 0;
+}
+
 void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 {
   std::unique_lock<CCriticalSection> lock(m_statelock);
@@ -104,11 +123,23 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     if (!m_bRenderGUI)
       return true;
 
-    if (m_width == picture.iWidth && m_height == picture.iHeight &&
-        m_dwidth == picture.iDisplayWidth && m_dheight == picture.iDisplayHeight && m_fps == fps &&
-        m_orientation == orientation && m_stereomode == picture.stereoMode &&
-        m_NumberBuffers == buffers && m_pRenderer != nullptr && !m_pRenderer->ConfigChanged(picture))
+    // 22.0：用 VideoPicture::IsSameParams（尺寸/显示尺寸/立体模式/色彩/hdrType/亮度元数据）
+    if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
+        m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
     {
+      if (m_fps != fps)
+      {
+        // 22.0：只有帧率变了不重建渲染器，就地 SetFps 并让上层重选显示模式；
+        // 旧帧率留下的 vsync/丢帧状态一并清掉（CheckEnableClockSync 下一轮重算）。
+        CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
+                  m_fps, fps);
+        m_fps = fps;
+        m_pRenderer->SetFps(fps);
+        m_bTriggerUpdateResolution = true;
+        m_clockSync.Reset();
+        m_dvdClock.SetVsyncAdjust(0);
+        m_lateframes = -1;
+      }
       return true;
     }
   }
@@ -138,13 +169,9 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
 
   {
     std::unique_lock<CCriticalSection> lock(m_statelock);
-    m_width = picture.iWidth;
-    m_height = picture.iHeight;
-    m_dwidth = picture.iDisplayWidth;
-    m_dheight = picture.iDisplayHeight;
+    m_picture.SetParams(picture);
     m_fps = fps;
     m_orientation = orientation;
-    m_stereomode = picture.stereoMode;
     m_NumberBuffers = buffers;
     m_renderState = STATE_CONFIGURING;
     m_stateEvent.Reset();
@@ -155,7 +182,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
 
     // 对应 Kodi RenderManager.cpp:230-231：重建时重置字幕 overlay 与立体模式。
     m_overlays.Reset();
-    m_overlays.SetStereoMode(m_stereomode);
+    m_overlays.SetStereoMode(m_picture.stereoMode);
 
     std::unique_lock<CCriticalSection> lock2(m_presentlock);
     m_presentstep = PRESENT_READY;
@@ -222,7 +249,8 @@ bool CRenderManager::ConfigureRenderer()
     {
       m_playerPort->UpdateRenderInfo(info);
       m_playerPort->UpdateGuiRender(true);
-      m_playerPort->UpdateVideoRender(!m_pRenderer->IsGuiLayer());
+      // 22.0：UpdateVideoRender(VideoBypassesFramebuffer())（21.1 是 !IsGuiLayer()；本工程恒 false）
+      m_playerPort->UpdateVideoRender(m_pRenderer->VideoBypassesFramebuffer());
     }
 
     m_queued.clear();
@@ -315,6 +343,8 @@ void CRenderManager::FrameMove()
       if (!ConfigureRenderer())
         return;
 
+      // 22.0：配置完成后按新显示模式刷新延迟补偿（Kodi 同位置）
+      UpdateLatencyTweak();
       firstFrame = true;
       FrameWait(50ms);
     }
@@ -407,8 +437,7 @@ void CRenderManager::UnInit()
   m_renderedOverlay = false;
 
   m_renderState = STATE_UNCONFIGURED;
-  m_width = 0;
-  m_height = 0;
+  m_picture.Reset();
   m_bRenderGUI = false;
 
   m_initEvent.Set();
@@ -498,7 +527,8 @@ RESOLUTION CRenderManager::GetResolution()
   if (settingsComponent &&
       settingsComponent->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) !=
           ADJUST_REFRESHRATE_OFF)
-    res = CResolutionUtils::ChooseBestResolution(m_fps, m_width, m_height, !m_stereomode.empty());
+    res = CResolutionUtils::ChooseBestResolution(m_fps, m_picture.iWidth, m_picture.iHeight,
+                                                 !m_picture.stereoMode.empty());
 
   return res;
 }
@@ -586,16 +616,6 @@ bool CRenderManager::IsGuiLayer()
   return false;
 }
 
-bool CRenderManager::IsVideoLayer()
-{
-  std::unique_lock<CCriticalSection> lock(m_statelock);
-
-  if (!m_pRenderer)
-    return false;
-
-  return !m_pRenderer->IsGuiLayer();
-}
-
 /* simple present method */
 void CRenderManager::PresentSingle(bool clear, uint32_t flags, uint32_t alpha)
 {
@@ -677,8 +697,8 @@ void CRenderManager::UpdateResolution()
           ADJUST_REFRESHRATE_OFF &&
       m_fps > 0.0f)
   {
-    const RESOLUTION res = CResolutionUtils::ChooseBestResolution(m_fps, m_width, m_height,
-                                                                 !m_stereomode.empty());
+    const RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+        m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty());
     gfx.SetVideoResolution(res, false);
     UpdateLatencyTweak();
     if (m_pRenderer)
@@ -694,9 +714,9 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
   if (width)
   {
     m_fps = fps;
-    m_width = width;
-    m_height = height;
-    m_stereomode = stereomode;
+    m_picture.iWidth = width;
+    m_picture.iHeight = height;
+    m_picture.stereoMode = stereomode;
   }
   m_bTriggerUpdateResolution = true;
 }
@@ -886,11 +906,17 @@ void CRenderManager::PrepareNextRender()
   m_displayLatency = DVD_MSEC_TO_TIME(m_latencyTweak +
                                      static_cast<double>(gfx.GetDisplayLatency()) - m_videoDelay - 0.0);
 
-  double renderPts = frameOnScreen + m_displayLatency;
+  // 22.0：暂停时时钟不前进，再加显示延迟会挑到比实际画面更靠前的一帧。
+  // 仅对「画进后缓冲、每次刷新重挑」的渲染器成立；硬件平面队列渲染器（VideoBypassesFramebuffer）
+  // 不能收回已释放的帧，暂停期间仍要按原样提前一帧。本工程所有渲染器都为 false。
+  const bool isPaused =
+      m_dvdClock.IsPaused() && !(m_pRenderer && m_pRenderer->VideoBypassesFramebuffer());
+  double renderPts = frameOnScreen;
+  if (!isPaused)
+    renderPts += m_displayLatency.load();
 
-  double nextFramePts = m_Queue[m_queued.front()].pts;
-  if (m_dvdClock.GetClockSpeed() < 0)
-    nextFramePts = renderPts;
+  const double nextFramePts =
+      m_dvdClock.GetClockSpeed() < 0 ? renderPts : m_Queue[m_queued.front()].pts;
 
   if (m_clockSync.m_enabled)
   {
@@ -907,7 +933,8 @@ void CRenderManager::PrepareNextRender()
 
       m_dvdClock.SetVsyncAdjust(-average);
     }
-    renderPts += frametime / 2 - m_clockSync.m_syncOffset;
+    if (!isPaused)
+      renderPts += frametime / 2 - m_clockSync.m_syncOffset;
   }
   else
   {
@@ -968,7 +995,7 @@ void CRenderManager::PrepareNextRender()
     MarkBuffer(idx, BUF_SOURCE);
     m_bufSourceCount[idx]++;
     m_queued.pop_front();
-    m_presentpts = m_Queue[idx].pts - m_displayLatency;
+    m_presentpts = m_Queue[idx].pts - m_displayLatency.load();
     m_presentevent.notifyAll();
 
     if (m_playerPort)
@@ -987,7 +1014,7 @@ void CRenderManager::PrepareNextRender()
     MarkBuffer(m_presentsource, BUF_SOURCE);
     m_bufSourceCount[m_presentsource]++;
     m_queued.pop_front();
-    m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency - frametime / 2;
+    m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency.load() - frametime / 2;
     m_presentevent.notifyAll();
   }
 }
@@ -1050,7 +1077,7 @@ void CRenderManager::LogAVDiag()
              "render diag: clock={:.3f}s srcPts={} frontPts={} vpts={} latency={:.3f}s fps={:.3f} "
              "queued={} discard={} free={} showVideo={} presentstep={}({}) src={} past={} bufs[{}]",
              m_dvdClock.GetClock() / DVD_TIME_BASE, ptsText(srcPts), ptsText(frontPts),
-             ptsText(m_presentpts), m_displayLatency / DVD_TIME_BASE, m_fps,
+             ptsText(m_presentpts), m_displayLatency.load() / DVD_TIME_BASE, m_fps,
              static_cast<int>(m_queued.size()), static_cast<int>(m_discard.size()),
              static_cast<int>(m_free.size()), m_showVideo.load() ? 1 : 0,
              static_cast<int>(m_presentstep), PresentStepName(static_cast<int>(m_presentstep)),

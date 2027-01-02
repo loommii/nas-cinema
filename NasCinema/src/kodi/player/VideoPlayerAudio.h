@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayerAudio.{h,cpp}（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayerAudio.{h,cpp}（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5b）：构造增 messageQueueTimeSize（队列数据/时间窗按它算）、UpdatePlayerInfo 上报 ProcessInfo。
 #pragma once
 
 // 音频流线程：收包 → 解码 → 交给 CDVDAudio（音频引擎）→ 起播/同步状态推进。
@@ -9,7 +10,7 @@
 //   · 直通（passthrough / NeedPassthrough / GetPassthroughStreamType / SwitchCodecIfNeeded）
 //   · 显示重置、ID3/遥测、CProcessInfo 的 CDataCacheCore 统计项
 //   · downmix 的矩阵与音量计算（没有混音路径，单流直出）
-// 保留：包队列（18 MB）、Process/ProcessDecoderOutput、SetSyncType、SYNC_DISCON/SYNC_RESAMPLE 两条纠偏路径
+// 保留：包队列（22.0：按 messageQueueTimeSize 算，默认 8 s → 18 MB）、Process/ProcessDecoderOutput、SetSyncType、SYNC_DISCON/SYNC_RESAMPLE 两条纠偏路径
 
 #include "kodi/audio/ActiveAE.h"
 #include "kodi/audio/AudioSinkAE.h"
@@ -39,6 +40,7 @@ public:
   CVideoPlayerAudio(IClock* pClock,
                     CDVDMessageQueue& parent,
                     CProcessInfo& processInfo,
+                    double messageQueueTimeSize,
                     AudioCodecFactory codecFactory);
   ~CVideoPlayerAudio() override;
 

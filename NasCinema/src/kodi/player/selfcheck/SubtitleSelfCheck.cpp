@@ -10,7 +10,7 @@
 //
 // 跑法（桌面 cl，链接 libass 静态栈）：
 //   cl /std:c++17 /utf-8 /EHsc /DFNT_SUBTITLE_SELFCHECK_MAIN /I NasCinema\src
-//      /I tmp\ffmpeg-uwp\include /I tmp\libass-uwp\include ...
+//      /I tmp\ffmpeg-uwp-9.0.2\include /I tmp\libass-uwp\include ...
 //   见 NasCinema/src/kodi/player/selfcheck/build-subtitle-selfcheck.cmd
 //
 // 为什么整份包在宏里：工程用通配符 src\kodi\**\*.cpp 收编，宏未定义时它是空 TU，
@@ -29,6 +29,7 @@
 #include "kodi/player/overlay/DVDOverlayContainer.h"
 #include "kodi/player/overlay/DVDOverlaySSA.h"
 #include "kodi/player/overlay/DVDOverlayText.h"
+#include "kodi/player/subtitles/CharArrayParser.h"
 #include "kodi/player/subtitles/DVDSubtitlesLibass.h"
 #include "kodi/player/subtitles/hls/HlsSubtitleSource.h"
 #include "kodi/player/subtitles/SubtitlesStyle.h"
@@ -70,6 +71,16 @@ void Check(bool condition, const char* what, const std::string& detail = std::st
               detail.c_str());
   if (!condition)
     ++g_failures;
+}
+
+// 22.0（#138 S5a）：CVideoPlayerSubtitle 把同一显示窗口的连续 overlay 合并成 CDVDOverlayGroup 再进
+// 容器（VideoPlayerSubtitle.cpp 的 InitialiseNewOverlayGroup），断言真实 overlay 前要先拆一层。
+std::shared_ptr<CDVDOverlay> UnwrapGroupOverlay(const std::shared_ptr<CDVDOverlay>& overlay)
+{
+  if (auto group = std::dynamic_pointer_cast<CDVDOverlayGroup>(overlay);
+      group && !group->m_overlays.empty())
+    return group->m_overlays.front();
+  return overlay;
 }
 
 // 构造一个 SRT 文本包（ffmpeg 的 subrip 解码器会把它转成 ASS 覆盖标签，但我们的
@@ -133,7 +144,7 @@ int main()
     std::shared_ptr<CDVDOverlayText> textOverlay; // 保存 shared_ptr：Flush 会清空容器，不能再按下标取
     if (overlays && !overlays->empty())
     {
-      textOverlay = std::dynamic_pointer_cast<CDVDOverlayText>((*overlays)[0]);
+      textOverlay = std::dynamic_pointer_cast<CDVDOverlayText>(UnwrapGroupOverlay((*overlays)[0]));
       if (textOverlay && textOverlay->GetLibassHandler())
       {
         eventCount = textOverlay->GetLibassHandler()->GetNrOfEvents();
@@ -191,7 +202,7 @@ int main()
       // 在 1.0s（第一条字幕的区间内）渲染
       int changes = 0;
       ASS_Image* imgs = textOverlay->GetLibassHandler()->RenderImage(
-          1.0 * DVD_TIME_BASE, rOpts, true, defaultStyle, &changes);
+          1.0 * DVD_TIME_BASE, rOpts, defaultStyle, &changes);
       int imgCount = 0;
       int minY = 1 << 30;
       int maxY = -1;
@@ -214,7 +225,7 @@ int main()
       // 空区间（2.7s：三条字幕分别是 1.0-2.5 / 3.0-4.5 / 5.0-6.5，落在第一条与第二条之间）
       int changes2 = 0;
       ASS_Image* imgs2 = textOverlay->GetLibassHandler()->RenderImage(
-          2.7 * DVD_TIME_BASE, rOpts, false, defaultStyle, &changes2);
+          2.7 * DVD_TIME_BASE, rOpts, defaultStyle, &changes2);
       int visible2 = 0;
       for (ASS_Image* p = imgs2; p; p = p->next)
       {
@@ -236,12 +247,12 @@ int main()
         o200.fontScale = 2.0;
         int c1 = 0, c2 = 0;
         ASS_Image* a = textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, o100,
-                                                                    true, s100, &c1);
+                                                                    s100, &c1);
         for (ASS_Image* p = a; p; p = p->next)
           if (p->w > 0 && p->h > 0 && (p->color & 0xff) != 0xff)
             h100 = std::max(h100, p->h);
         ASS_Image* b = textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, o200,
-                                                                    true, s200, &c2);
+                                                                    s200, &c2);
         for (ASS_Image* p = b; p; p = p->next)
           if (p->w > 0 && p->h > 0 && (p->color & 0xff) != 0xff)
             h200 = std::max(h200, p->h);
@@ -251,9 +262,9 @@ int main()
 
       // ---- changes 语义（纹理缓存的前提）——同一时刻连续渲染两次，第二次应为 0
       int chA = 0, chB = 0;
-      textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, rOpts, true, defaultStyle,
+      textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, rOpts, defaultStyle,
                                                    &chA);
-      textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, rOpts, false, defaultStyle,
+      textOverlay->GetLibassHandler()->RenderImage(1.0 * DVD_TIME_BASE, rOpts, defaultStyle,
                                                    &chB);
       Check(chB == 0, "同一时刻第二次渲染 changes==0（缓存可命中）",
             "第二次 changes=" + std::to_string(chB));
@@ -369,7 +380,7 @@ int main()
     int eventCount = -1;
     if (overlays && !overlays->empty())
     {
-      ssaOverlay = std::dynamic_pointer_cast<CDVDOverlaySSA>((*overlays)[0]);
+      ssaOverlay = std::dynamic_pointer_cast<CDVDOverlaySSA>(UnwrapGroupOverlay((*overlays)[0]));
       if (ssaOverlay && ssaOverlay->GetLibassHandler())
         eventCount = ssaOverlay->GetLibassHandler()->GetNrOfEvents();
     }
@@ -534,7 +545,7 @@ int main()
     VecOverlays* overlays = container.GetOverlays();
     std::shared_ptr<CDVDOverlayText> textOverlay;
     if (overlays && !overlays->empty())
-      textOverlay = std::dynamic_pointer_cast<CDVDOverlayText>((*overlays)[0]);
+      textOverlay = std::dynamic_pointer_cast<CDVDOverlayText>(UnwrapGroupOverlay((*overlays)[0]));
     Check(textOverlay && textOverlay->GetLibassHandler(), "WebVTT 数据包：overlay 持有 libass 句柄");
 
     if (textOverlay && textOverlay->GetLibassHandler())
@@ -566,7 +577,7 @@ int main()
       defaultStyle->borderStyle = KODI::SUBTITLES::STYLE::BorderType::OUTLINE;
       defaultStyle->alignment = KODI::SUBTITLES::STYLE::FontAlign::SUB_CENTER;
       int changes = 0;
-      ASS_Image* imgs = libass->RenderImage(1.5 * DVD_TIME_BASE, rOpts, true, defaultStyle, &changes);
+      ASS_Image* imgs = libass->RenderImage(1.5 * DVD_TIME_BASE, rOpts, defaultStyle, &changes);
       int visible = 0;
       for (ASS_Image* p = imgs; p; p = p->next)
         if (p->w > 0 && p->h > 0 && (p->color & 0xff) != 0xff)
@@ -655,7 +666,7 @@ int main()
     std::shared_ptr<CDVDOverlayText> ov;
     VecOverlays* overlays = container.GetOverlays();
     if (overlays && !overlays->empty())
-      ov = std::dynamic_pointer_cast<CDVDOverlayText>((*overlays)[0]);
+      ov = std::dynamic_pointer_cast<CDVDOverlayText>(UnwrapGroupOverlay((*overlays)[0]));
     Check(ov && ov->GetLibassHandler(), "HLS 旁路：overlay 持有 libass 句柄");
     if (ov && ov->GetLibassHandler())
     {
@@ -721,7 +732,7 @@ int main()
       if (container.GetSize() > 0)
       {
         std::shared_ptr<CDVDOverlayText> ov2 =
-            std::dynamic_pointer_cast<CDVDOverlayText>((*container.GetOverlays())[0]);
+            std::dynamic_pointer_cast<CDVDOverlayText>(UnwrapGroupOverlay((*container.GetOverlays())[0]));
         Check(ov2 && ov2->GetLibassHandler() && ov2->GetLibassHandler()->GetNrOfEvents() == 1,
               "HLS 旁路：同段 Flush 后事件表恢复（1 条）",
               ov2 && ov2->GetLibassHandler()
@@ -765,7 +776,7 @@ int main()
       if (c2.GetSize() > 0)
       {
         std::shared_ptr<CDVDOverlayText> ov2 =
-            std::dynamic_pointer_cast<CDVDOverlayText>((*c2.GetOverlays())[0]);
+            std::dynamic_pointer_cast<CDVDOverlayText>(UnwrapGroupOverlay((*c2.GetOverlays())[0]));
         ASS_Event* ev = ov2 && ov2->GetLibassHandler() ? ov2->GetLibassHandler()->GetEvents()
                                                        : nullptr;
         const int n = ov2 && ov2->GetLibassHandler()
@@ -863,6 +874,25 @@ int main()
     std::remove(seg0Path.c_str());
     std::remove(seg1Path.c_str());
     std::remove(playlistPath.c_str());
+  }
+
+  // ---- CharArrayParser::ReadNextLine 行尾（22.0：畸形 \r\r\n 算一次换行）----
+  {
+    CCharArrayParser parser;
+    const std::string data = "line1\r\nline2\r\r\nline3\nline4\rlast";
+    parser.Reset(data.c_str(), static_cast<int>(data.size()));
+    std::vector<std::string> lines;
+    std::string line;
+    while (parser.ReadNextLine(line))
+      lines.push_back(line);
+    Check(lines.size() == 5, "CharArrayParser：\\r\\r\\n 算一次换行（共 5 行）",
+          "实际 " + std::to_string(lines.size()));
+    if (lines.size() == 5)
+    {
+      Check(lines[0] == "line1" && lines[1] == "line2" && lines[2] == "line3" &&
+                lines[3] == "line4" && lines[4] == "last",
+            "CharArrayParser：各行内容正确（无残留 \\r）");
+    }
   }
 
   // ---- WebVTT 处理器单测（不依赖 libass 像素，只验解析结果）----

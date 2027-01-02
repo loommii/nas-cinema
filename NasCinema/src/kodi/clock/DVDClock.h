@@ -33,10 +33,10 @@ public:
   void Reset() override { m_bReset = true; }
   void SetSpeed(int iSpeed) override;
   void SetSpeedAdjust(double adjust) override;
-  double GetSpeedAdjust() override;
+  double GetSpeedAdjust() const override;
 
   // 相对正常系统时间的当前倍速（音频引擎判断「要不要大改」的输入）
-  double GetClockSpeed() override;
+  double GetClockSpeed() const override;
 
   // 告诉时钟视频帧率是多少，让参考时钟按刷新率整数倍微调速度（:231-262）
   int UpdateFramerate(double fps, double* interval = nullptr) override;
@@ -51,6 +51,7 @@ public:
   double GetVsyncAdjust() override;
 
   void Pause(bool pause) override;
+  bool IsPaused() const override;
   void Advance(double time) override;
 
   // 偏离 Kodi（新增）：UWP 没有 vblank 线程，显示刷新率与「显示时钟是否在跑」
@@ -58,11 +59,12 @@ public:
   void SetRefreshRate(double refreshRate, bool useDisplayAsClock);
 
 protected:
-  double SystemToAbsolute(int64_t system);
-  int64_t AbsoluteToSystem(double absolute);
+  double SystemToAbsolute(int64_t system) const;
+  int64_t AbsoluteToSystem(double absolute) const;
   double SystemToPlaying(int64_t system);
 
-  CCriticalSection m_critSection;
+  // 22.0：mutable（GetSpeedAdjust/GetClockSpeed/IsPaused 均为 const，要在 const 里加锁）
+  mutable CCriticalSection m_critSection;
   int64_t m_systemUsed;
   int64_t m_startClock;
   int64_t m_pauseClock;

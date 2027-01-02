@@ -97,10 +97,16 @@ void COverlayCodecWebVTT::DecodeLines(const std::string& payload)
     }
     else
     {
-      // \r\n 当一次换行（上游同）。
+      // \r\n 当一次换行；畸形 \r\r\n 整个算一次换行（22.0 CharArrayParser::ReadNextLine 同）。
       start = pos + 1;
-      if (payload[pos] == '\r' && start < payload.size() && payload[start] == '\n')
-        ++start;
+      if (payload[pos] == '\r')
+      {
+        if (start < payload.size() && payload[start] == '\n')
+          ++start;
+        else if (start + 1 < payload.size() && payload[start] == '\r' &&
+                 payload[start + 1] == '\n')
+          start += 2;
+      }
     }
     m_webvttHandler.DecodeLine(line, &subtitleList);
   }

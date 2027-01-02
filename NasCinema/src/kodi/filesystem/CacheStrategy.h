@@ -7,6 +7,9 @@
 //      `CWin32File`/`CPosixFile`，而 #99 方案 2 + 并发需要块位图与 N 个下载器，不是 Kodi 的顺序写。
 //      磁盘实现改为自研的 `CBlockFileCache`（BlockFileCache.h/.cpp，AGPL-3.0-or-later）。
 //   3. `CDoubleCache` 原样保留（对应 Kodi 的 READ_MULTI_STREAM 双缓冲；本工程暂不启用）。
+//   4. 22.0 对齐（#138 S4c）：上游 CacheStrategy.h 的 diff 只是去掉 `CSimpleFileCache` 三个位置字段的
+//      `volatile`（本工程未移植 `CSimpleFileCache`，磁盘缓存是自研 `CBlockFileCache`），
+//      `CCacheStrategy`/`CDoubleCache` 接口无变化；CacheStrategy.cpp 无 diff。
 #pragma once
 
 #include "kodi/platform/Event.h"

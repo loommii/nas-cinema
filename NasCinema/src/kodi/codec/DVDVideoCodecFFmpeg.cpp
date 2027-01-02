@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega（GPL-2.0-or-later）。
+// 移植自 Kodi 22.0rc2-Piers（GPL-2.0-or-later）。
 // 源：xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp（40 KB），归类 b。
 // 补丁清单见 DVDVideoCodecFFmpeg.h。
 //
@@ -8,6 +8,7 @@
 
 #include "kodi/codec/DVDVideoCodecFFmpeg.h"
 
+#include "kodi/codec/DolbyVisionRpu.h"
 #include "kodi/codec/DVDFactoryCodec.h"
 #include "kodi/platform/CriticalSection.h"
 #include "kodi/platform/KodiLog.h"
@@ -19,8 +20,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iterator>
+#include <utility>
 
 extern "C" {
+#include <libavcodec/defs.h>
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavutil/opt.h>
@@ -228,7 +232,7 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext* avctx,
 
   // 帧线程开着时不允许硬解；VC1 的 profile 会先被报成 UNKNOWN，跳过这一次
   if (ctx->m_decoderState != STATE_HW_SINGLE ||
-      (avctx->codec_id == AV_CODEC_ID_VC1 && avctx->profile == FF_PROFILE_UNKNOWN))
+      (avctx->codec_id == AV_CODEC_ID_VC1 && avctx->profile == AV_PROFILE_UNKNOWN))
   {
     const AVPixelFormat defaultFmt = avcodec_default_get_format(avctx, fmt);
     pixFmtName = av_get_pix_fmt_name(defaultFmt);
@@ -413,23 +417,38 @@ int CDVDVideoCodecFFmpeg::FilterOpen(const std::string& filters, bool scale)
       m_pCodecContext->sample_aspect_ratio.num != 0 ? m_pCodecContext->sample_aspect_ratio.num : 1,
       m_pCodecContext->sample_aspect_ratio.num != 0 ? m_pCodecContext->sample_aspect_ratio.den : 1);
 
+  // 22.0：先建 out 并设好像素格式再建 src（上游 :1322-1356）。
+  // 注：上游那行 `if ((result = avfilter_init_str(...) < 0))` 括号写错（result 会变成 0/1），
+  // 这里按本意写成 `(result = ...) < 0`。
+  if (!((m_pFilterOut = avfilter_graph_alloc_filter(m_pFilterGraph, outFilter, "out"))))
+  {
+    CLog::LogF(LOGERROR, "unable to alloc filter out");
+    return -1;
+  }
+
+#if LIBAVFILTER_BUILD >= AV_VERSION_INT(10, 6, 100)
+  if ((result = av_opt_set_array(m_pFilterOut, "pixel_formats", AV_OPT_SEARCH_CHILDREN, 0,
+                                 m_formats.size(), AV_OPT_TYPE_PIXEL_FMT, m_formats.data())) < 0)
+#else
+  if ((result = av_opt_set_int_list(m_pFilterOut, "pix_fmts", m_formats.data(), AV_PIX_FMT_NONE,
+                                    AV_OPT_SEARCH_CHILDREN)) < 0)
+#endif
+  {
+    CLog::LogF(LOGERROR, "failed setting pix formats");
+    return result;
+  }
+
+  if ((result = avfilter_init_str(m_pFilterOut, nullptr)) < 0)
+  {
+    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_init_str: out");
+    avfilter_free(m_pFilterOut);
+    return result;
+  }
+
   if ((result = avfilter_graph_create_filter(&m_pFilterIn, srcFilter, "src", args.c_str(), NULL,
                                              m_pFilterGraph)) < 0)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_create_filter: src");
-    return result;
-  }
-
-  if ((result = avfilter_graph_create_filter(&m_pFilterOut, outFilter, "out", NULL, NULL,
-                                             m_pFilterGraph)) < 0)
-  {
-    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - avfilter_graph_create_filter: out");
-    return result;
-  }
-  if ((result = av_opt_set_int_list(m_pFilterOut, "pix_fmts", &m_formats[0], AV_PIX_FMT_NONE,
-                                    AV_OPT_SEARCH_CHILDREN)) < 0)
-  {
-    CLog::Log(LOGERROR, "CDVDVideoCodecFFmpeg::FilterOpen - failed settings pix formats");
     return result;
   }
 
@@ -552,13 +571,23 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, const CDVDCodecOptions& o
   m_hints = hints;
   m_options = options;
 
+  // 22.0：Dolby Vision RPU 导出开关（上游 :342-346）。只在 ProcessInfo 放行时导出
+  // （本项目 ProcessInfo::WantsDolbyVisionRpu 默认 false，见 player/ProcessInfo.h）。
+  const int doviProfile = hints.dovi.dv_profile;
+  m_exportDoviRpu =
+      (doviProfile == 5 || doviProfile == 7 || doviProfile == 8 || doviProfile == 10) &&
+      m_processInfo.WantsDolbyVisionRpu();
+  m_av1DoviRpus.clear();
+
   const AVCodec* pCodec = nullptr;
 
   m_iOrientation = hints.orientation;
 
   m_formats.clear();
   m_formats = m_processInfo.GetPixFormats();
+#if LIBAVFILTER_BUILD < AV_VERSION_INT(10, 6, 100)
   m_formats.push_back(AV_PIX_FMT_NONE); // ffmpeg 要一个 AV_PIX_FMT_NONE 结尾的清单
+#endif
   m_processInfo.SetSwDeinterlacingMethods();
   m_processInfo.SetVideoInterlaced(false);
 
@@ -754,6 +783,18 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
   avpkt->side_data_elems = packet.iSideDataElems;
 
+  // 22.0：FFmpeg 不导出 AV1 的 RPU，按包 pts 自己存一份给同 pts 的帧（上游 :630-641）
+  if (m_exportDoviRpu && m_hints.codec == AV_CODEC_ID_AV1 && avpkt->pts != AV_NOPTS_VALUE)
+  {
+    std::vector<uint8_t> rpu = KODI::UTILS::DOLBYVISION::ExtractAv1Rpu(packet.pData, packet.iSize);
+    if (!rpu.empty())
+    {
+      m_av1DoviRpus[avpkt->pts] = std::move(rpu);
+      if (m_av1DoviRpus.size() > 64)
+        m_av1DoviRpus.erase(m_av1DoviRpus.begin());
+    }
+  }
+
   const int ret = avcodec_send_packet(m_pCodecContext, avpkt);
 
   // 借 ffmpeg 的 side_data 指针，只能解引用不能释放
@@ -802,9 +843,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     if (ret == CDVDVideoCodec::VC_PICTURE)
     {
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
+      {
+        m_hwFailedCount = 0;
         return CDVDVideoCodec::VC_PICTURE;
+      }
       return CDVDVideoCodec::VC_ERROR;
     }
+    if (ret == CDVDVideoCodec::VC_FATAL)
+      return HandleHwFatal();
     if (ret != CDVDVideoCodec::VC_BUFFER)
       return ret;
   }
@@ -871,7 +917,10 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       if (m_pHardware->Decode(m_pCodecContext, nullptr) == CDVDVideoCodec::VC_PICTURE)
       {
         if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
+        {
+          m_hwFailedCount = 0;
           return CDVDVideoCodec::VC_PICTURE;
+        }
         return CDVDVideoCodec::VC_ERROR;
       }
     }
@@ -933,6 +982,13 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     m_started = true;
     m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;
   }
+  // 22.0：AV1 keyframe-filtering=2 会编出 show_frame=0 的隐藏关键帧（解出来但不输出），
+  // 第一帧可见帧是 INTER。解码器只吐出有参考帧的帧，这里信它。
+  else if (m_pCodecContext->codec_id == AV_CODEC_ID_AV1 && !m_started)
+  {
+    m_started = true;
+    m_iLastKeyframe = m_pCodecContext->has_b_frames + 2;
+  }
   m_interlaced = (m_pDecodedFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
 
   if (!m_processInfo.GetVideoInterlaced() && m_interlaced)
@@ -980,14 +1036,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       return hwRet;
     }
     if (hwRet == CDVDVideoCodec::VC_FATAL)
-    {
-      m_decoderState = STATE_HW_FAILED;
-      return CDVDVideoCodec::VC_REOPEN;
-    }
+      return HandleHwFatal();
     if (hwRet == CDVDVideoCodec::VC_PICTURE)
     {
       if (m_pHardware->GetPicture(m_pCodecContext, pVideoPicture))
+      {
+        m_hwFailedCount = 0;
         return CDVDVideoCodec::VC_PICTURE;
+      }
       return CDVDVideoCodec::VC_ERROR;
     }
     return hwRet;
@@ -1098,6 +1154,8 @@ void CDVDVideoCodecFFmpeg::Reset()
   if (m_pHardware)
     m_pHardware->Reset();
 
+  m_av1DoviRpus.clear();
+
   m_filters = "";
   FilterClose();
   m_dropCtrl.Reset(false);
@@ -1109,6 +1167,18 @@ void CDVDVideoCodecFFmpeg::Reopen()
   Dispose();
   if (!Open(m_hints, m_options))
     Dispose();
+}
+
+// 22.0 新增（上游 :1008-1021）：硬解 fatal 不再直接判死（STATE_HW_FAILED），而是计数后
+// 回 STATE_NONE 让播放器重开并重新尝试硬解。
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::HandleHwFatal()
+{
+  m_hwFailedCount++;
+  CLog::Log(LOGWARNING,
+            "CDVDVideoCodecFFmpeg::{} - hw decode failure {} (consecutive), retrying hardware",
+            __FUNCTION__, m_hwFailedCount);
+  m_decoderState = STATE_NONE;
+  return CDVDVideoCodec::VC_REOPEN;
 }
 
 // 对应 DVDVideoCodecFFmpeg.cpp:1085-1112（收敛计数）

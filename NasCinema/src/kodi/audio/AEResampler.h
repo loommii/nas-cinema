@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // 移植自 Kodi 21.1-Omega cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.{h,cpp}
 // （GPL-2.0-or-later），归类 b：保留 swr 的用法与 SetRR 的补偿数学，删掉重映射矩阵/抖动/atempo。
+// 22.0rc2 对齐（#138 S7）：Resample 采用带整样本余量累计的 swr_set_compensation（见 .cpp）。
 #pragma once
 
 // 重采样器：把解码输出的 PCM 转到 sink 格式（48 kHz / float / 同声道数），并承担 A/V 纠偏的
@@ -47,4 +48,8 @@ private:
   AEAudioFormat m_outFormat;
   double m_rr{1.0};
   bool m_doesResample{false};
+  // 22.0：swr_set_compensation 的整样本换算余量（见 Resample）。ratio 接近 1 或单次喂入很短时
+  // 请求的补偿不足一个样本，直接截断会永久丢失；未凑整的部分随输入累计到下次。
+  double m_compensationRemainder{0.0};
+  int64_t m_compensationInput{0};
 };

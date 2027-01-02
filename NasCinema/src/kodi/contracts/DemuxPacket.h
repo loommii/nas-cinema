@@ -20,6 +20,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/frame.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixfmt.h>
@@ -124,8 +125,8 @@ public:
   int64_t demuxerId{-1};
   AVCodecID codec{AV_CODEC_ID_NONE};
   unsigned int codec_fourcc{0};
-  int profile{FF_PROFILE_UNKNOWN};
-  int level{FF_LEVEL_UNKNOWN};
+  int profile{AV_PROFILE_UNKNOWN};
+  int level{AV_LEVEL_UNKNOWN};
   StreamType type{STREAM_NONE};
   int source{STREAM_SOURCE_NONE};
   StreamFlags flags{StreamFlags::FLAG_NONE}; // DVDDemux.h:111（DVDStreamInfo 赋值要用）
@@ -174,6 +175,8 @@ public:
 
   std::string stereo_mode;
   StreamHdrType hdr_type{StreamHdrType::HDR_TYPE_NONE};
+  // Dolby Vision 配置（22.0 DVDDemux.h:181；21.1 就有，初版契约漏了，2027-01-02 S3 补回）
+  AVDOVIDecoderConfigurationRecord dovi{};
 };
 
 // 对应 DVDDemux.h:157-190
@@ -232,6 +235,9 @@ public:
   std::string filename;
   bool dvd{false};
   int codecOptions{0};
+  // extra identifier hints for decoding（DVDStreamInfo.h:107；21.1/22.0 都有，初版契约漏了，
+  // 2027-01-02 #138 S5a 补回 —— DVDAudio/OverlayCodecFFmpeg 的 Open 会读它）
+  unsigned int codec_tag{0};
 
   // VIDEO
   int fpsscale{0};
@@ -242,8 +248,8 @@ public:
   double aspect{0.0};
   bool vfr{false};
   bool stills{false};
-  int level{FF_LEVEL_UNKNOWN};
-  int profile{FF_PROFILE_UNKNOWN};
+  int level{AV_LEVEL_UNKNOWN};
+  int profile{AV_PROFILE_UNKNOWN};
   bool ptsinvalid{false};
   bool forced_aspect{false};
   int orientation{0};
@@ -257,6 +263,20 @@ public:
   std::shared_ptr<AVMasteringDisplayMetadata> masteringMetadata;
   std::shared_ptr<AVContentLightMetadata> contentLightMetadata;
   std::string stereo_mode;
+
+  // Dolby Vision 配置记录（DVDStreamInfo.h:82；21.1/22.0 都有，初版契约漏了）
+  AVDOVIDecoderConfigurationRecord dovi{};
+
+  // Dolby Vision profile 8 compatibility IDs 1 and 4 identify HDR10 and HLG
+  // base layers respectively.（DVDStreamInfo.h:87-95）
+  bool HasHDR10DolbyVisionBaseLayer() const
+  {
+    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 1;
+  }
+  bool HasHLGDolbyVisionBaseLayer() const
+  {
+    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 4;
+  }
 
   // AUDIO
   int channels{0};

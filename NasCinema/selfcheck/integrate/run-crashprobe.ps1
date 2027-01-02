@@ -29,6 +29,7 @@ try {
     'NasCinema\src\kodi\platform\SysInfo.cpp',
     'NasCinema\src\kodi\platform\Thread.cpp',
     'NasCinema\src\kodi\input\FileInputStream.cpp',
+    'NasCinema\src\kodi\input\MemoryInputStream.cpp',
     'NasCinema\src\kodi\input\HttpInputStream.cpp',
     'NasCinema\src\kodi\input\Authx.cpp',
     'NasCinema\src\kodi\input\Md5.cpp',
@@ -37,8 +38,10 @@ try {
     'NasCinema\src\kodi\demux\DVDDemuxFFmpegStreams.cpp',
     'NasCinema\src\kodi\demux\DVDStreamInfo.cpp',
     'NasCinema\src\kodi\demux\DemuxUtils.cpp',
+    'NasCinema\src\kodi\demux\HlsPlaylistStrip.cpp',
     'NasCinema\src\kodi\codec\DVDVideoCodecFFmpeg.cpp',
     'NasCinema\src\kodi\codec\DVDVideoCodecFFmpegPicture.cpp',
+    'NasCinema\src\kodi\codec\DolbyVisionRpu.cpp',
     'NasCinema\src\kodi\codec\DXVA.cpp',
     'NasCinema\src\kodi\codec\DXVAContext.cpp',
     'NasCinema\src\kodi\codec\DVDFactoryCodec.cpp',
@@ -50,11 +53,10 @@ try {
     'NasCinema\src\kodi\render\dx\D3DResource.cpp'
   )
 
-  $ff = Join-Path $root 'tmp\ffmpeg-uwp'
+  $ff = Join-Path $root 'tmp\ffmpeg-uwp-9.0.2'
   $libs = @(
-    "$ff\lib\libavformat.a", "$ff\lib\libavcodec.a", "$ff\lib\libswresample.a",
-    "$ff\lib\libswscale.a", "$ff\lib\libavutil.a", "$ff\lib\libavfilter.a",
-    "$ff\lib\libpostproc.a"
+    "$ff\lib\avformat.lib", "$ff\lib\avcodec.lib", "$ff\lib\swresample.lib",
+    "$ff\lib\swscale.lib", "$ff\lib\avutil.lib", "$ff\lib\avfilter.lib"
   ) | Where-Object { Test-Path $_ }
 
   $exe = Join-Path $out 'CrashProbe.exe'
@@ -63,7 +65,7 @@ try {
     /I NasCinema\src /I "$ff\include" `
     /Fo"$out\obj\\" /Fe"$exe" `
     @sources @libs `
-    /link /SUBSYSTEM:CONSOLE bcrypt.lib secur32.lib crypt32.lib ws2_32.lib d3d11.lib dxgi.lib `
+    /link /SUBSYSTEM:CONSOLE bcrypt.lib secur32.lib crypt32.lib ws2_32.lib d3d11.lib dxgi.lib d3d12.lib `
       mfplat.lib mfuuid.lib windowsapp.lib RuntimeObject.lib ole32.lib mfreadwrite.lib wmcodecdspuuid.lib
   if ($LASTEXITCODE -ne 0) { Write-Host "编译失败（$LASTEXITCODE）" -ForegroundColor Red; exit $LASTEXITCODE }
 

@@ -8,6 +8,9 @@
 //   3. CDisplaySettings 换成 src/kodi/render/DisplaySettings.h 的同名实现
 //   4. MarkDirty() 不发 GUI 脏矩形（本工程没有 Kodi GUI 层），函数体留空
 //   5. SettingOptionsRenderMethodsFiller / GetShaderFormat（GL 专用）未移植
+//   6. 22.0 对齐（#138 S6）：GetAspectRatio 直接返回 m_sourceFrameRatio（去掉相消的冗余乘法）；
+//      ManageRenderArea 的 viewRect 变化打 DEBUG；新增 SetFps / GetOrientation（契约见 VideoRenderer.h）；
+//      stereo_view 仍走本工程 GetStereoMode() 整数，未跟 22.0 的 RenderStereoView 枚举（不启 3D）。
 
 #include "BaseRenderer.h"
 
@@ -35,11 +38,9 @@ CBaseRenderer::~CBaseRenderer() = default;
 
 float CBaseRenderer::GetAspectRatio() const
 {
-  float width = (float)m_sourceWidth;
-  float height = (float)m_sourceHeight;
-  if (width <= 0.0f || height <= 0.0f)
-    return 1.0f;
-  return m_sourceFrameRatio * width / height * m_sourceHeight / m_sourceWidth;
+  // 22.0：直接返回 m_sourceFrameRatio（21.1 还乘 sourceWidth/sourceHeight * sourceHeight/sourceWidth，
+  // 两项正好相消；22.0 去掉了冗余乘法与宽/高为 0 时返回 1.0f 的守卫）
+  return m_sourceFrameRatio;
 }
 
 void CBaseRenderer::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
@@ -269,7 +270,12 @@ void CBaseRenderer::CalculateFrameAspectRatio(unsigned int desired_width, unsign
 
 void CBaseRenderer::ManageRenderArea()
 {
-  m_viewRect = CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow();
+  // 22.0：view 尺寸变化时打一条 DEBUG（排查分辨率切换用）
+  const CRect newRect = CServiceBroker::GetWinSystem()->GetGfxContext().GetViewWindow();
+  if (newRect.Width() != m_viewRect.Width() || newRect.Height() != m_viewRect.Height())
+    CLog::Log(LOGDEBUG, "CBaseRenderer::ManageRenderArea: viewRect {:.0f}x{:.0f} -> {:.0f}x{:.0f}",
+              m_viewRect.Width(), m_viewRect.Height(), newRect.Width(), newRect.Height());
+  m_viewRect = newRect;
 
   m_sourceRect.x1 = 0.0f;
   m_sourceRect.y1 = 0.0f;

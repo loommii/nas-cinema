@@ -344,7 +344,7 @@ bool CDVDMessageQueue::IsFull() const
   return GetLevel() == 100;
 }
 
-int CDVDMessageQueue::GetLevel() const
+int CDVDMessageQueue::GetLevel(bool dataLevel) const
 {
   std::lock_guard<std::mutex> lock(m_impl->mutex);
 
@@ -353,7 +353,7 @@ int CDVDMessageQueue::GetLevel() const
   if (m_impl->dataSize == 0)
     return 0;
 
-  if (IsDataBasedState(*m_impl))
+  if (IsDataBasedState(*m_impl) || dataLevel)
     return std::min(100, 100 * m_impl->dataSize / std::max(1, m_impl->maxDataSize));
 
   int level = static_cast<int>(std::min(
@@ -391,4 +391,25 @@ bool CDVDMessageQueue::IsDataBased() const
 {
   std::lock_guard<std::mutex> lock(m_impl->mutex);
   return IsDataBasedState(*m_impl);
+}
+
+void CDVDMessageQueue::SetMaxTimeSize(double sec)
+{
+  // 22.0：去掉旧的 std::max(1.0, sec) clamp
+  std::lock_guard<std::mutex> lock(m_impl->mutex);
+  m_impl->timeSize = 1.0 / sec;
+}
+
+double CDVDMessageQueue::GetMaxTimeSize() const
+{
+  std::lock_guard<std::mutex> lock(m_impl->mutex);
+  return m_impl->timeSize;
+}
+
+double CDVDMessageQueue::GetTimeSize() const
+{
+  std::lock_guard<std::mutex> lock(m_impl->mutex);
+  if (IsDataBasedState(*m_impl))
+    return 0.0;
+  return (m_impl->timeFront - m_impl->timeBack) / DVD_TIME_BASE;
 }

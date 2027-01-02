@@ -829,7 +829,7 @@ int64_t CHttpInputStream::Seek(int64_t offset, int whence)
   if (!m_impl)
     return -1;
 
-  if (whence == SEEK_POSSIBLE)
+  if (whence == DVDSTREAM_SEEK_POSSIBLE)
     return m_rangeSupported ? 1 : 0;
 
   if (whence == AVSEEK_SIZE)

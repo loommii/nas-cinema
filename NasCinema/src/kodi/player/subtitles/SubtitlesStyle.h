@@ -97,6 +97,9 @@ struct style
   // Vertical margin value in pixels scaled for VIEWPORT_HEIGHT
   int marginVertical = MARGIN_VERTICAL;
   int blur = 0; // In %
+  // 22.0：行距（设置 subtitles.linespacing，默认 12；0 = 无额外行距）。
+  // 22.0 之前 BOX 背景固定加 8.0*scale 行距，现在统一由该值控制（见 DVDSubtitlesLibass::ApplyStyle）。
+  int lineSpacing = 0;
 };
 
 struct subtitleOpts

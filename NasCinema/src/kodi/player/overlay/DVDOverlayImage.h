@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h（a 类：原样复制）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h（a 类：原样复制）。
+// 22.0 对齐（#138 S5a）：新增 m_isHDROverlay（PGS+HDR 字幕标记）。
 //
 // 剪裁：去掉 Kodi 的 PlatformDefs.h 依赖（只为 uint8_t/uint32_t 引入，这里直接用 <cstdint>）。
 #pragma once
@@ -40,6 +41,7 @@ public:
     height = sub_h;
     source_width = src.source_width;
     source_height = src.source_height;
+    m_isHDROverlay = src.m_isHDROverlay;
 
     pixels.resize(sub_h * linesize);
 
@@ -71,6 +73,9 @@ public:
 
   std::vector<uint8_t> pixels;
   std::vector<uint32_t> palette;
+
+  // pixels are already HDR, matching video's colorimetry（22.0：UHD BD 的 PGS 字幕像素按 HDR 编码）
+  bool m_isHDROverlay{false};
 
   int linesize{0};
   int x{0};

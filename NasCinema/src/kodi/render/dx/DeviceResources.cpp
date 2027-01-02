@@ -271,8 +271,9 @@ bool DeviceResources::CreateSwapChain(uint32_t width, uint32_t height)
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain;
 
   // Kodi 注释原文：Xbox needs 10 bit swapchain to output true 4K resolution
+  // 22.0：门槛从 feature level 11_0 放宽到 10_0（R10G10B10A2 交换链在 10_0 起就支持）
   m_tenBitHr = E_FAIL;
-  if (m_featureLevel >= D3D_FEATURE_LEVEL_11_0 && (isHdrEnabled || use10bit))
+  if (m_featureLevel >= D3D_FEATURE_LEVEL_10_0 && (isHdrEnabled || use10bit))
   {
     DXGI_SWAP_CHAIN_DESC1 tenBit = desc;
     tenBit.Format = DXGI_FORMAT_R10G10B10A2_UNORM;

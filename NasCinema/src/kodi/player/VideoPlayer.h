@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/VideoPlayer.h（GPL-2.0-or-later）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/VideoPlayer.h（GPL-2.0-or-later）。
+// 22.0 对齐（#138 S5c）：流式状态（SetStateStreaming/EvaluateIsStreaming/IsStreaming/IsLiveStream）、
+// StartMsg::timestampPending 的延迟同步（ShouldDeferSync/m_syncStartPtsWait）、GetCaughtUpClock/m_stateClock、
+// UpdateHasVideoAudio、PGS 字幕继承视频色彩信息、队列时间窗接入等；EDL 跳过/章节/书签/语言标签选流/
+// SeekToNearestTarget 重构/RenderCapture/GUI 通告等依赖未移植功能的部分不引入（见 .cpp 顶部补丁 12）。
 #pragma once
 
 // 播放控制。对应 Kodi VideoPlayer.h:35-592、VideoPlayer.cpp:5391 行，归类 b。
@@ -38,8 +42,10 @@
 #include "kodi/player/VideoPlayerVideo.h"
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 
 class CDemuxStream;
@@ -142,6 +148,7 @@ public:
     packets = 0;
     syncState = IDVDStreamPlayer::SYNC_STARTING;
     starttime = DVD_NOPTS_VALUE;
+    starttimePending = false;
     startpts = DVD_NOPTS_VALUE;
     lastdts = DVD_NOPTS_VALUE;
     avsync = AV_SYNC_FORCE;
@@ -169,6 +176,8 @@ public:
   unsigned int packets{0};
   IDVDStreamPlayer::ESyncState syncState{IDVDStreamPlayer::SYNC_STARTING};
   double starttime{DVD_NOPTS_VALUE};
+  // 22.0：视频 worker 仍在起步、稍后会再报一次正确时间戳（SStartMsg::timestampPending）
+  bool starttimePending{false};
   double cachetime{DVD_NOPTS_VALUE};
   double cachetotal{DVD_NOPTS_VALUE};
   const StreamType type;
@@ -195,6 +204,9 @@ public:
   bool OpenFile(const std::string& url, const CPlayerOptions& options = CPlayerOptions());
   bool CloseFile(bool reopen = false);
   bool IsPlaying() const;
+  // 22.0（VideoPlayer.h:392-394）：直播/实时流与流式源状态（状态视图/后续 UI 用）
+  bool IsLiveStream() const;
+  bool IsStreaming() const;
 
   // --- 播放控制
   void Pause();
@@ -324,10 +336,12 @@ protected:
   void DestroyPlayers();
 
   void Prepare();
+  bool ShouldDeferSync(bool ready, std::chrono::steady_clock::time_point now);
   bool OpenInputStream();
   bool OpenDemuxStream();
   void CloseDemuxer();
   void OpenDefaultStreams(bool reset = true);
+  void UpdateHasVideoAudio();
 
   bool ReadPacket(DemuxPacket*& packet, CDemuxStream*& stream);
   bool IsValidStream(const CCurrentStream& stream);
@@ -373,9 +387,11 @@ protected:
   bool CloseStream(CCurrentStream& current, bool bWaitForBuffers);
 
   void UpdatePlayState(double timeout);
+  double GetCaughtUpClock();
   void GetGeneralInfo(std::string& strVideoInfo);
   int64_t GetUpdatedTime();
   double GetQueueTime();
+  bool EvaluateIsStreaming() const;
 
   bool m_players_created{false};
 
@@ -445,6 +461,11 @@ protected:
 
   CDVDMessageQueue m_messenger;
 
+  // 22.0：队列时间窗（设置项 videoplayer.queuetimesize，单位 1/10 秒；默认 80 → 8.0 s）。
+  // 传给 CVideoPlayerVideo/CVideoPlayerAudio 定队列数据上限与时间窗，并用于缓存水位/同步等待。
+  // 本工程没有设置服务（SettingsComponent 在播放路径被裁掉），固定取默认值 8.0 s。
+  double m_messageQueueTimeSize{8.0};
+
   std::unique_ptr<CVideoPlayerVideo> m_VideoPlayerVideo;
   std::unique_ptr<IDVDStreamPlayerAudio> m_VideoPlayerAudio;
   std::unique_ptr<CVideoPlayerSubtitle> m_VideoPlayerSubtitle;
@@ -471,8 +492,11 @@ protected:
   std::unique_ptr<IRenderManager> m_renderManager;
 
   SPlayerState m_State;
+  double m_stateClock{0.0}; // 22.0：写 m_State.time 时的 GetCaughtUpClock() 值
   mutable CCriticalSection m_StateSection;
   XbmcThreads::EndTime<> m_syncTimer;
+  // 22.0：视频起播时间戳待定（SStartMsg::timestampPending）时的等待起点（ShouldDeferSync）
+  std::optional<std::chrono::steady_clock::time_point> m_syncStartPtsWait;
 
   bool m_HasVideo{false};
   bool m_HasAudio{false};

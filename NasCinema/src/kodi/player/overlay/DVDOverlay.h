@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// 移植自 Kodi 21.1-Omega cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h（a 类：原样复制）。
+// 移植自 Kodi 21.1-Omega → 22.0rc2-Piers cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h（a 类：原样复制）。
+// 22.0 对齐（#138 S5a）：DVDOverlayStereoView、m_stereoView、m_discMenu、operator==、SetDiscMenu/IsDiscMenu。
 //
 // 剪裁：无。字幕 overlay 的基类，纯数据 + 引用计数语义，player（产出）与
 // render（消费）共用。所以放在 player/overlay/ 而不是 player/ 或 render/ 下 ——
 // 否则 render 会反向依赖 player 的内部头。
 #pragma once
 
-#include <atomic>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -20,6 +21,14 @@ enum DVDOverlayType
   DVDOVERLAY_TYPE_IMAGE   = 3,
   DVDOVERLAY_TYPE_SSA     = 4,
   DVDOVERLAY_TYPE_GROUP   = 5,
+};
+
+// 22.0 新增（DVDOverlay.h:26-32）：立体字幕拆成左右视图后，每条 overlay 标明自己属于哪一侧
+enum class DVDOverlayStereoView
+{
+  BOTH,
+  LEFT,
+  RIGHT,
 };
 
 class CDVDOverlay : public std::enable_shared_from_this<CDVDOverlay>
@@ -37,6 +46,8 @@ public:
     m_enableTextAlign = false;
     m_overlayContainerFlushable = true;
     m_setForcedMargins = false;
+    m_discMenu = false;
+    m_stereoView = DVDOverlayStereoView::BOTH;
   }
 
   CDVDOverlay(const CDVDOverlay& src) : std::enable_shared_from_this<CDVDOverlay>(src)
@@ -50,9 +61,22 @@ public:
     m_enableTextAlign = src.m_enableTextAlign;
     m_overlayContainerFlushable = src.m_overlayContainerFlushable;
     m_setForcedMargins = src.m_setForcedMargins;
+    m_discMenu = src.m_discMenu;
+    m_stereoView = src.m_stereoView;
   }
 
   virtual ~CDVDOverlay() = default;
+
+  // 22.0 新增（DVDOverlay.h:68-77）：两条 overlay 是否「同一显示窗口」（同起点/终点/forced/replace/
+  // 可 flush 标记）；VideoPlayerSubtitle 用它把连续的相同 overlay 合并成 CDVDOverlayGroup。
+  bool operator==(const CDVDOverlay& other) const
+  {
+    constexpr double epsilon{0.1};
+    return std::abs(iPTSStartTime - other.iPTSStartTime) < epsilon &&
+           std::abs(iPTSStopTime - other.iPTSStopTime) < epsilon && bForced == other.bForced &&
+           replace == other.replace &&
+           m_overlayContainerFlushable == other.m_overlayContainerFlushable;
+  }
 
   bool IsOverlayType(DVDOverlayType type) const { return (m_type == type); }
 
@@ -95,17 +119,24 @@ public:
    */
   bool IsForcedMargins() const { return m_setForcedMargins; }
 
+  // 22.0 新增（DVDOverlay.h:118-128）：盘片菜单（DVD/BD 导航画出、由输入流管理）而非字幕；
+  // 清字幕时不清它、显示时排在字幕上方。本项目没有盘片导航，字段照留（恒 false）。
+  void SetDiscMenu(bool discMenu) { m_discMenu = discMenu; }
+  bool IsDiscMenu() const { return m_discMenu; }
+
   double iPTSStartTime;
   double iPTSStopTime;
   bool bForced; // display, no matter what
   bool replace; // replace by next nomatter what stoptime it has
   unsigned long m_textureid;
+  DVDOverlayStereoView m_stereoView;
 
 protected:
   DVDOverlayType m_type;
   bool m_enableTextAlign;
   bool m_overlayContainerFlushable;
   bool m_setForcedMargins;
+  bool m_discMenu;
 };
 
 using VecOverlays = std::vector<std::shared_ptr<CDVDOverlay>>;

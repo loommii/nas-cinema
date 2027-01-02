@@ -1,6 +1,6 @@
 # 播放核心（player/）与时钟（clock/）
 
-蓝本：`tmp/kodi-xbmc`（tag `21.1-Omega`）。剪裁了什么、偏离在哪，见各文件头与下文「与 Kodi 的偏离」。
+蓝本：`tmp/参考项目/kodi-xbmc-22.0rc2-Piers`（tag `22.0rc2-Piers`；2.0.0 起基线，原 `kodi-xbmc-21.1-Omega`；#138 S5 已对齐 22.0 的 ProcessInfo/字幕 overlay/VideoPlayer 主循环/字幕解析链）。剪裁了什么、偏离在哪，见各文件头与下文「与 Kodi 的偏离」。
 
 ## 一、文件
 
@@ -77,29 +77,34 @@ demux ──DemuxPacket──► CVideoPlayer::Process（ProcessVideoData：检�
 
 ```powershell
 # 一次编成控制台程序跑状态机：起播三态 → 出帧 → 时间前进 → 暂停/恢复 → seek → 变速 → EOF → 关掉再开
-# 【音频 TU 与 ffmpeg 库不能省】VideoPlayer.cpp 的 CreatePlayers 会 new CVideoPlayerAudio，
-# 链接期需要 ActiveAE/AESinkXAudio/AEResampler/AETempoFilter 的符号；swresample/avfilter 由它们引入。
-cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /DFNT_PLAYER_SELFCHECK_MAIN ^
-   /I NasCinema\src /I tmp\ffmpeg-uwp\include ^
+# 【音频/字幕 TU 与 ffmpeg 库不能省】VideoPlayer.cpp 会 new CVideoPlayerAudio 与 CVideoPlayerSubtitle，
+# 链接期需要 ActiveAE/AESinkXAudio/AEResampler/AETempoFilter、overlay/字幕解析链（含 libass）的符号。
+cl /nologo /std:c++17 /permissive- /utf-8 /EHsc /MD /DFNT_PLAYER_SELFCHECK_MAIN ^
+   /I NasCinema\src /I tmp\ffmpeg-uwp-9.0.2\include /I tmp\libass-uwp\include ^
    NasCinema\src\kodi\platform\{CriticalSection,DVDMessage,DVDMessageQueue,DemuxPacketUtils,Event,KodiLog,ServiceBroker,StringUtils,Thread}.cpp ^
    NasCinema\src\kodi\clock\{DVDClock,VideoReferenceClock}.cpp ^
    NasCinema\src\kodi\audio\{AudioFormat,ActiveAE,AESinkXAudio,AEResampler,AETempoFilter,AudioSinkAE}.cpp ^
-   NasCinema\src\kodi\player\{ProcessInfo,PTSTracker,VideoPlayerVideo,VideoPlayerAudio,VideoPlayer}.cpp ^
+   NasCinema\src\kodi\player\{ProcessInfo,PTSTracker,VideoPlayerVideo,VideoPlayerAudio,VideoPlayerSubtitle,VideoPlayer}.cpp ^
+   NasCinema\src\kodi\player\overlay\{DVDOverlayContainer,DVDOverlayCodec,DVDOverlayCodecText,DVDOverlayCodecSSA,DVDOverlayCodecFFmpeg,OverlayCodecWebVTT}.cpp ^
+   NasCinema\src\kodi\player\subtitles\{DVDSubtitlesLibass,SubtitlesAdapter,DVDSubtitleTagSami,DVDSubtitleLineCollection,DVDSubtitleStream,CharArrayParser,DVDSubtitleParserSubrip,DVDSubtitleParserSSA,DVDSubtitleParserMicroDVD,DVDSubtitleParserMPL2,DVDSubtitleParserVplayer,DVDSubtitleParserSami,DVDSubtitleParserWebVTT,DVDSubtitleTagMicroDVD,DVDFactorySubtitle}.cpp ^
+   NasCinema\src\kodi\player\subtitles\webvtt\WebVTTHandler.cpp ^
+   NasCinema\src\kodi\player\subtitles\hls\HlsSubtitleSource.cpp ^
+   NasCinema\src\kodi\input\{FileInputStream,Url}.cpp ^
+   NasCinema\src\kodi\demux\HlsPlaylistStrip.cpp ^
    NasCinema\src\kodi\player\selfcheck\PlayerSelfCheck.cpp ^
-   tmp\ffmpeg-uwp\lib\{libavutil,libswresample,libavcodec,libavfilter,libswscale,libavformat}.lib ^
-   /link /SUBSYSTEM:CONSOLE xaudio2.lib ole32.lib ws2_32.lib bcrypt.lib secur32.lib crypt32.lib
+   tmp\libass-uwp\lib\{libass.a,libharfbuzz.a,freetype.lib,libfribidi.a} ^
+   tmp\ffmpeg-uwp-9.0.2\lib\{avformat,avcodec,swresample,swscale,avfilter,avutil,avcodec,avformat}.lib ^
+   /link /SUBSYSTEM:CONSOLE dwrite.lib xaudio2.lib ole32.lib uuid.lib ws2_32.lib bcrypt.lib secur32.lib crypt32.lib mfplat.lib mfuuid.lib mf.lib strmiids.lib d3d11.lib dxgi.lib d3d12.lib
 ```
 
-> 注：`.lib` 那一行实际要用 `tmp\ffmpeg-uwp\lib\*.a`（本机脚本里以引号路径逐个传）。
-> `av_packet_alloc` 等符号在自测桩里另有实现，会与 `libavcodec.a` 撞名（LNK2005），
-> 本机做法是只把用到的 ffmpeg 库放在 `/link` 之后、并接受这条已知告警；若链接报重复定义，
-> 改用 `player/selfcheck` 的最小 TU（只 `#include "kodi/bridge/PlayerEventRelay.h"`）单独验证回调接线。
+> 历史注记：S8 之前 PlayerSelfCheck.cpp 自带 `av_packet_alloc/free` 桩（当时不链 ffmpeg 库），
+> 与真实 `avcodec.lib(packet.o)` 撞名 LNK2005；现在链真实 FFmpeg 9.0.2 库，桩已删除（`#138 S8`）。
 
 桩提供：`IInputStream`/`IDemuxer`（按 25fps 供假包，可 seek）/`IVideoCodec`（每包出一帧）/
 `IRenderManager`（永远有空缓冲，统计进帧数）/`VideoPicture`/`CDVDStreamInfo`/`FnTv::Log*`。
 音频工厂不注入 → 播放器走「没有音频流」分支（此时起播时钟由视频决定）。
 
-最近一次结果：**PASS，23 项断言全过**（2026-11-29）。关键证据行：
+最近一次结果：**PASS，49 项断言全过**（2027-01-02，FFmpeg 9.0.2 库）。关键证据行：
 
 ```
 [kodi/DEBUG] VideoPlayer::Sync - Video - pts: 40040.000000, cache: 50000.000000, totalcache: 100000.000000

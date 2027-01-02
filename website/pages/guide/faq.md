@@ -12,7 +12,7 @@ Not for the Store edition — install it straight from the [Microsoft Store](htt
 
 **Q: Decoding capability?**
 
-The playback layer is a port of the Kodi 21.1 player core (ffmpeg demuxing + D3D11VA/DXVA hardware decoding). Decoding capability depends on the console's hardware decoder:
+The playback layer is a port of the Kodi 22.0 player core (2.0.0 baseline: 22.0rc2-Piers, upgraded from 21.1-Omega; ffmpeg demuxing + D3D11VA/DXVA hardware decoding). Decoding capability depends on the console's hardware decoder:
 
 | Codec | Max resolution and frame rate | Highest profile | Console support |
 |---|---|---|---|
